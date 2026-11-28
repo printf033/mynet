@@ -581,6 +581,7 @@ namespace mynet
             return inboundStage_ == handler::InboundStage::STREAMING ||
                    outboundStage_ == handler::OutboundStage::STREAMING;
         }
+        [[nodiscard]] virtual bool requiresHandshakeBeforePayload() const noexcept { return false; }
         [[nodiscard]] inline uint8_t command() const noexcept { return command_; }
         [[nodiscard]] inline const std::optional<Address> &targetAddress() const noexcept
         {

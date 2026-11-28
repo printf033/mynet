@@ -353,15 +353,28 @@ namespace mynet
 } // namespace mynet
 
 // 拆分到各协议独立目录下的具体出站端点实现
+#include "anytls/outbound.hpp"
 #include "block/outbound.hpp"
 #include "direct/outbound.hpp"
 #include "http/outbound.hpp"
+#include "hysteria/outbound.hpp"
 #include "hysteria2/outbound.hpp"
+#include "masque/outbound.hpp"
+#include "naive/outbound.hpp"
+#include "openconnect/outbound.hpp"
+#include "openvpn/outbound.hpp"
 #include "shadowsocks/outbound.hpp"
+#include "shadowtls/outbound.hpp"
+#include "snell/outbound.hpp"
 #include "socks/outbound.hpp"
+#include "ssh/outbound.hpp"
+#include "tailscale/outbound.hpp"
+#include "tor/outbound.hpp"
 #include "trojan/outbound.hpp"
+#include "tuic/outbound.hpp"
 #include "vless/outbound.hpp"
 #include "vmess/outbound.hpp"
+#include "wireguard/outbound.hpp"
 
 namespace mynet
 {

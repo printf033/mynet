@@ -1587,7 +1587,7 @@ namespace mynet
         std::array<std::unique_ptr<Handler>, (kProtocolCount > 0 ? kProtocolCount : 1)> udpHandlers_{};
         Handler *externalUdpHandler_{nullptr};
         std::unordered_map<int, Connection *> connections_{};
-        size_t maxConnections_{1024};
+        size_t maxConnections_{getServerConfig().maxConnections};
 
         EventLoop loop_{};
         std::chrono::seconds idleTimeout_{0};

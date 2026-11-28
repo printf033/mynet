@@ -188,13 +188,21 @@ namespace mynet::handler::vless::reality
 
         std::memcpy(plainSessionId.data() + 8, config.shortId.data(), 8);
 
-        // 4. AES-256-GCM 加密 (Nonce 取 clientRandom 后 12 字节: random[20..32])
+        // 4. AES-256-GCM 加密 (Nonce 取 clientRandom 后 12 字节: random[20..32], AAD 为 SessionID 归零后的 ClientHello 握手体)
         std::array<uint8_t, 12> nonce{};
         std::memcpy(nonce.data(), info->clientRandom.data() + 20, 12);
 
+        const size_t aadStart = (clientHelloRaw.size() > 5 && clientHelloRaw[0] == 0x16) ? 5 : 0;
+        std::vector<uint8_t> aadBuf(clientHelloRaw.begin() + static_cast<ptrdiff_t>(aadStart), clientHelloRaw.end());
+        const size_t relSidOff = info->sessionIdOffset - aadStart;
+        if (relSidOff + 32 <= aadBuf.size())
+        {
+            std::memset(aadBuf.data() + relSidOff, 0, 32);
+        }
+
         std::vector<uint8_t> ciphertext;
         std::array<uint8_t, 16> tag{};
-        if (!cipher::aeadEncryptWithAad(EVP_aes_256_gcm(), derivedKey, nonce, {}, plainSessionId, ciphertext, tag))
+        if (!cipher::aeadEncryptWithAad(EVP_aes_256_gcm(), derivedKey, nonce, aadBuf, plainSessionId, ciphertext, tag))
         {
             return false;
         }
@@ -280,7 +288,15 @@ namespace mynet::handler::vless::reality
         std::span<const uint8_t, 16> tagSpan(info->sessionId.data() + 16, 16);
         std::vector<uint8_t> plain;
 
-        if (!cipher::aeadDecryptWithAad(EVP_aes_256_gcm(), derivedKey, nonce, {}, cipherSpan, tagSpan, plain) ||
+        const size_t aadStart = (clientHelloRaw.size() > 5 && clientHelloRaw[0] == 0x16) ? 5 : 0;
+        std::vector<uint8_t> aadBuf(clientHelloRaw.begin() + static_cast<ptrdiff_t>(aadStart), clientHelloRaw.end());
+        const size_t relSidOff = info->sessionIdOffset - aadStart;
+        if (relSidOff + 32 <= aadBuf.size())
+        {
+            std::memset(aadBuf.data() + relSidOff, 0, 32);
+        }
+
+        if (!cipher::aeadDecryptWithAad(EVP_aes_256_gcm(), derivedKey, nonce, aadBuf, cipherSpan, tagSpan, plain) ||
             plain.size() != 16)
         {
             // 解密失败或 Tag 校验不匹配 -> 非合法 Reality 客户端，转入目标站点回落

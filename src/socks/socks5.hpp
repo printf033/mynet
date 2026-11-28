@@ -415,6 +415,16 @@ namespace mynet::handler
         {
         }
 
+        [[nodiscard]] bool canSplice() const noexcept override
+        {
+            return outboundStage() == OutboundStage::STREAMING;
+        }
+
+        [[nodiscard]] bool requiresHandshakeBeforePayload() const noexcept override
+        {
+            return outboundStage() != OutboundStage::STREAMING;
+        }
+
         void reset() noexcept override
         {
             HandlerOutbound::reset();

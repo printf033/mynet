@@ -23,13 +23,25 @@ OPENSSL_PREFIX="${OPENSSL_ANDROID_PREFIX:-/tmp/openssl-android-arm64}"
 
 echo "Building libmynetd.so with 16 KB page-size alignment..."
 
+if [ -f "$OPENSSL_PREFIX/lib/libssl.a" ] && [ -f "$OPENSSL_PREFIX/lib/libcrypto.a" ]; then
+  OPENSSL_INC="$OPENSSL_PREFIX/include"
+  OPENSSL_LIBS=("$OPENSSL_PREFIX/lib/libssl.a" "$OPENSSL_PREFIX/lib/libcrypto.a")
+  RPATH_FLAGS=()
+else
+  OPENSSL_INC="thirdparty/openssl/include"
+  cp -f "thirdparty/android-libs/$TARGET_ARCH/libssl.so" "$OUTPUT_DIR/libssl.so"
+  cp -f "thirdparty/android-libs/$TARGET_ARCH/libcrypto.so" "$OUTPUT_DIR/libcrypto.so"
+  OPENSSL_LIBS=("$OUTPUT_DIR/libssl.so" "$OUTPUT_DIR/libcrypto.so")
+  RPATH_FLAGS=("-Wl,-rpath,\$ORIGIN")
+fi
+
 "$CLANG" \
-  -std=c++26 -fno-exceptions -static-libstdc++ \
-  -Wl,-z,max-page-size=16384 \
-  -I src -I thirdparty/mylog/src -I "$OPENSSL_PREFIX/include" -I thirdparty/llhttp/include \
+  -O3 -std=c++26 -fno-exceptions -static-libstdc++ \
+  -Wl,-z,max-page-size=16384 "${RPATH_FLAGS[@]}" \
+  -I src -I thirdparty/mylog/src -I "$OPENSSL_INC" -I thirdparty/llhttp/include \
   -DMYNET_DEBUG=0 -Wno-defaulted-function-deleted -Wno-inconsistent-missing-override \
   src/mynetd.cpp "$LLHTTP_OBJ_DIR"/*.o \
-  "$OPENSSL_PREFIX/lib/libssl.a" "$OPENSSL_PREFIX/lib/libcrypto.a" -lz -llog \
+  "${OPENSSL_LIBS[@]}" -lz -llog \
   -o "$OUTPUT_DIR/libmynetd.so"
 
 echo "Verifying ELF LOAD segment alignment:"

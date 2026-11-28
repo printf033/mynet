@@ -15,6 +15,7 @@
 #include "../cipher.hpp"
 #include "../connection.hpp"
 #include "../kdf.hpp"
+#include "ss2022.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -57,6 +58,7 @@ namespace mynet::handler
     struct ShadowsocksCodecCore
     {
         ShadowsocksCipher cipherType{ShadowsocksCipher::AES_128_GCM};
+        bool isSs2022{false};
         size_t keyLen{16};
         size_t saltLen{16};
         std::vector<uint8_t> masterKey{};
@@ -74,7 +76,15 @@ namespace mynet::handler
 
         void setMethod(std::string_view method, std::string_view password)
         {
-            cipherType = cipher::parseAeadAlgorithm(method).value_or(ShadowsocksCipher::AES_128_GCM);
+            isSs2022 = ss2022::isSs2022Method(method);
+            if (isSs2022)
+            {
+                cipherType = ss2022::parseSs2022Cipher(method);
+            }
+            else
+            {
+                cipherType = cipher::parseAeadAlgorithm(method).value_or(ShadowsocksCipher::AES_128_GCM);
+            }
             keyLen = cipher::aeadKeySize(cipherType);
             saltLen = keyLen;
             deriveMasterKey(password);
@@ -85,6 +95,21 @@ namespace mynet::handler
             if (keyLen == 0)
             {
                 masterKey.clear();
+                return;
+            }
+            if (isSs2022)
+            {
+                std::string pskDecoded;
+                if (encoding::base64Decode(password, pskDecoded) && pskDecoded.size() >= keyLen)
+                {
+                    masterKey.assign(reinterpret_cast<const uint8_t *>(pskDecoded.data()),
+                                     reinterpret_cast<const uint8_t *>(pskDecoded.data()) + keyLen);
+                    return;
+                }
+                masterKey.assign(keyLen, 0);
+                const size_t n = std::min(keyLen, password.size());
+                if (n > 0)
+                    std::memcpy(masterKey.data(), password.data(), n);
                 return;
             }
             masterKey.resize(keyLen);
@@ -126,7 +151,10 @@ namespace mynet::handler
             static constexpr uint8_t kInfo[] = {'s', 's', '-', 's', 'u', 'b', 'k', 'e', 'y'};
             txSubkey.resize(keyLen);
             std::span<const uint8_t> saltSpan(reinterpret_cast<const uint8_t *>(outSalt.data()), outSalt.size());
-            if (!kdf::hkdfSha1(masterKey, saltSpan, kInfo, txSubkey))
+            const bool kdfOk = isSs2022
+                                   ? ss2022::deriveSessionSubkey(masterKey, saltSpan, txSubkey)
+                                   : kdf::hkdfSha1(masterKey, saltSpan, kInfo, txSubkey);
+            if (!kdfOk)
             {
                 return false;
             }
@@ -183,7 +211,10 @@ namespace mynet::handler
                     std::span<const uint8_t> salt(data, saltLen);
                     static constexpr uint8_t kInfo[] = {'s', 's', '-', 's', 'u', 'b', 'k', 'e', 'y'};
                     rxSubkey.resize(keyLen);
-                    if (!kdf::hkdfSha1(masterKey, salt, kInfo, rxSubkey) ||
+                    const bool kdfOk = isSs2022
+                                           ? ss2022::deriveSessionSubkey(masterKey, salt, rxSubkey)
+                                           : kdf::hkdfSha1(masterKey, salt, kInfo, rxSubkey);
+                    if (!kdfOk ||
                         !rxCtx.init(evpCipher(), rxSubkey, false, rxNonce.size()))
                     {
                         onError("Shadowsocks: HKDF subkey derivation failed");
@@ -484,9 +515,8 @@ namespace mynet::handler
             setCodecMode(codec_.cipherType != ShadowsocksCipher::NONE);
         }
 
-        void onParseError(const char *reason) noexcept override
+        void onParseError([[maybe_unused]] const char *reason) noexcept override
         {
-            (void)reason;
             setStage(OutboundStage::ERROR);
             codec_.rxStage = ShadowsocksStage::ERROR;
         }

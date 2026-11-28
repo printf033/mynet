@@ -36,16 +36,29 @@
 #include <vector>
 
 // 拆分到各协议独立目录下的具体接收器端点实现
+#include "anytls/inbound.hpp"
+#include "cloudflared/inbound.hpp"
 #include "direct/inbound.hpp"
 #include "http/inbound.hpp"
+#include "hysteria/inbound.hpp"
 #include "hysteria2/inbound.hpp"
+#include "masque/inbound.hpp"
+#include "naive/inbound.hpp"
+#include "openconnect/inbound.hpp"
+#include "openvpn/inbound.hpp"
 #include "shadowsocks/inbound.hpp"
+#include "shadowtls/inbound.hpp"
+#include "snell/inbound.hpp"
 #include "socks/inbound.hpp"
+#include "ssh/inbound.hpp"
+#include "tailscale/inbound.hpp"
 #include "transparent.hpp"
 #include "trojan/inbound.hpp"
+#include "tuic/inbound.hpp"
 #include "tun/inbound.hpp"
 #include "vless/inbound.hpp"
 #include "vmess/inbound.hpp"
+#include "wireguard/inbound.hpp"
 
 namespace mynet
 {

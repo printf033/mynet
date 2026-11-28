@@ -679,6 +679,26 @@ namespace mynet
                 const lua_Integer v = clampValue<lua_Integer>(num, 1024, 16 << 20);
                 cfg.spliceChunkSize = static_cast<size_t>(v);
             }
+            if (readNumberField(L, idx, "splicePipeSize", num, valid))
+            {
+                const lua_Integer v = clampValue<lua_Integer>(num, 4096, 16 << 20);
+                cfg.splicePipeSize = static_cast<size_t>(v);
+            }
+            if (readNumberField(L, idx, "spliceBatchSize", num, valid))
+            {
+                const lua_Integer v = clampValue<lua_Integer>(num, 4096, 64 << 20);
+                cfg.spliceBatchSize = static_cast<size_t>(v);
+            }
+            if (readNumberField(L, idx, "spliceMaxRounds", num, valid))
+            {
+                const lua_Integer v = clampValue<lua_Integer>(num, 1, 1024);
+                cfg.spliceMaxRounds = static_cast<size_t>(v);
+            }
+            if (readNumberField(L, idx, "pumpReadMaxRounds", num, valid))
+            {
+                const lua_Integer v = clampValue<lua_Integer>(num, 1, 1024);
+                cfg.pumpReadMaxRounds = static_cast<size_t>(v);
+            }
             if (readNumberField(L, idx, "bufferChunkSize", num, valid))
             {
                 const lua_Integer v = clampValue<lua_Integer>(num, 512, 16 << 20);

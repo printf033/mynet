@@ -29,7 +29,10 @@ namespace mynet::transport
         TCP = 0,
         TLS = 1,
         WEBSOCKET = 2,
-        GRPC = 3
+        GRPC = 3,
+        HTTPUPGRADE = 4,
+        HTTP2 = 5,
+        QUIC = 6
     };
 
     [[nodiscard]] constexpr std::string_view toString(TransportType type) noexcept
@@ -44,6 +47,12 @@ namespace mynet::transport
             return "websocket";
         case TransportType::GRPC:
             return "grpc";
+        case TransportType::HTTPUPGRADE:
+            return "httpupgrade";
+        case TransportType::HTTP2:
+            return "http";
+        case TransportType::QUIC:
+            return "quic";
         default:
             return "unknown";
         }
@@ -78,6 +87,15 @@ namespace mynet::transport
         std::string certFile{""};            ///< 服务端 TLS 证书路径
         std::string keyFile{""};             ///< 服务端 TLS 私钥路径
         std::string caFile{""};              ///< CA 根证书路径（可选）
+        std::string utlsFingerprint{""};     ///< uTLS 客户端指纹 ("chrome", "firefox", "safari", "ios", "random")
+        bool enableReality{false};           ///< 是否启用 REALITY 伪装传输
+        std::string realityPublicKey{""};    ///< REALITY 服务端 X25519 公钥 (Base64url)
+        std::string realityPrivateKey{""};   ///< REALITY 服务端 X25519 私钥 (Base64url)
+        std::string realityShortId{""};      ///< REALITY ShortID (Hex, 0-16 hex chars)
+        std::string realityServerName{""};   ///< REALITY 伪装目标域名
+        bool acmeEnabled{false};             ///< 是否启用 ACME 自动证书
+        std::vector<std::string> acmeDomains{};
+        std::string acmeEmail{""};
 
         TransportConfig() = default;
     };
@@ -102,6 +120,9 @@ namespace mynet::transport
         [[nodiscard]] virtual void *nativeSslHandle() const noexcept { return nullptr; }
         [[nodiscard]] virtual bool ktlsRxActive() const noexcept { return false; }
         [[nodiscard]] virtual bool ktlsTxActive() const noexcept { return false; }
+        virtual void setDirectRxPassthrough(bool) noexcept {}
+        virtual void setDirectTxPassthrough(bool) noexcept {}
+        [[nodiscard]] virtual Result<> flushBufferedRx(RequestBuffer &, ResponseQueue &) { return {}; }
 
         /**
          * @brief 客户端主动发起传输层握手时产出初始发送字节（例如 TLS ClientHello / HTTP Upgrade）
@@ -243,6 +264,33 @@ namespace mynet::transport
                 }
             }
             return true;
+        }
+
+        inline void setDirectTxPassthrough(bool enabled) noexcept
+        {
+            for (auto &l : layers_)
+            {
+                if (l != nullptr)
+                {
+                    l->setDirectTxPassthrough(enabled);
+                }
+            }
+        }
+
+        [[nodiscard]] inline Result<> enableDirectRxPassthrough(RequestBuffer &appOut, ResponseQueue &wireOut) noexcept
+        {
+            for (auto &l : layers_)
+            {
+                if (l != nullptr)
+                {
+                    l->setDirectRxPassthrough(true);
+                    if (auto r = l->flushBufferedRx(appOut, wireOut); !r)
+                    {
+                        return r;
+                    }
+                }
+            }
+            return {};
         }
 
         [[nodiscard]] inline bool hasFailed() const noexcept

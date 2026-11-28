@@ -141,7 +141,8 @@ namespace mynet
     namespace detail
     {
         [[nodiscard]] inline SpliceResult splicePipes(int srcFd, int dstFd, int pipeWriteFd, int pipeReadFd,
-                                                      size_t maxBytes, size_t *pipePending) noexcept
+                                                      size_t maxBytes, size_t *pipePending,
+                                                      size_t batchSize = (4u << 20)) noexcept
         {
             if (srcFd < 0 || dstFd < 0 || pipeWriteFd < 0 || pipeReadFd < 0)
             {
@@ -188,36 +189,39 @@ namespace mynet
                 return *stopRes;
             }
 
-            // 1. 从源端摄入管道
-            ssize_t sIn = -1;
-            for (;;)
+            // 循环摄入并刷出（单次 splice 由 spliceChunkSize 控制，单轮批量上限由 spliceBatchSize 控制）
+            const size_t batchBudget = std::max<size_t>(maxBytes, batchSize);
+            while (written < batchBudget)
             {
-                sIn = ::splice(srcFd, nullptr, pipeWriteFd, nullptr, maxBytes, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
-                if (sIn < 0 && errno == EINTR)
+                ssize_t sIn = -1;
+                for (;;)
                 {
-                    continue;
+                    sIn = ::splice(srcFd, nullptr, pipeWriteFd, nullptr, maxBytes, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
+                    if (sIn < 0 && errno == EINTR)
+                    {
+                        continue;
+                    }
+                    break;
                 }
-                break;
-            }
-            if (sIn < 0)
-            {
-                if (errno == EAGAIN || errno == EWOULDBLOCK)
+                if (sIn < 0)
                 {
-                    return {.bytesSpliced = static_cast<ssize_t>(written), .eof = false, .err = EAGAIN};
+                    if (errno == EAGAIN || errno == EWOULDBLOCK)
+                    {
+                        return {.bytesSpliced = static_cast<ssize_t>(written), .eof = false, .err = EAGAIN};
+                    }
+                    return {.bytesSpliced = static_cast<ssize_t>(written), .eof = false, .err = errno};
                 }
-                return {.bytesSpliced = static_cast<ssize_t>(written), .eof = false, .err = errno};
-            }
-            if (sIn == 0)
-            {
-                return {.bytesSpliced = static_cast<ssize_t>(written), .eof = true, .err = 0};
-            }
+                if (sIn == 0)
+                {
+                    return {.bytesSpliced = static_cast<ssize_t>(written), .eof = true, .err = 0};
+                }
 
-            pending += static_cast<size_t>(sIn);
+                pending += static_cast<size_t>(sIn);
 
-            // 2. 从管道刷出至目的端
-            if (auto stopRes = drainPipeOut(); stopRes.has_value())
-            {
-                return *stopRes;
+                if (auto stopRes = drainPipeOut(); stopRes.has_value())
+                {
+                    return *stopRes;
+                }
             }
 
             return {.bytesSpliced = static_cast<ssize_t>(written), .eof = false, .err = 0};
@@ -913,7 +917,23 @@ namespace mynet
 
         inline void flushInboundResponses() noexcept
         {
-            flushSideResponses(inbound_, inboundChannel_.get(), inboundPending_, false);
+            if (inboundChannel_ != nullptr)
+            {
+                flushSideResponses(inbound_, inboundChannel_.get(), inboundPending_, false);
+            }
+            else if (inbound_ != nullptr && inbound_->connection() != nullptr && !inboundClosed_ &&
+                     (inbound_->hasResponse() || inbound_->connection()->hasQueuedWrite()))
+            {
+                auto *conn = inbound_->connection();
+                conn->pump();
+                if (conn->hasQueuedWrite() || conn->closeAfterWrite())
+                {
+                    if (conn->handleWrite() == IO_STATUS::CLOSE)
+                    {
+                        markInboundClosed();
+                    }
+                }
+            }
         }
 
         [[nodiscard]] inline bool hasOutboundSink() const noexcept { return outboundChannel_ != nullptr; }
@@ -927,8 +947,9 @@ namespace mynet
         size_t flushPrebuffered() noexcept
         {
             size_t total = 0;
-            // 上行预读数据冲刷：入站残余 -> 出站业务外发管线
-            if (inbound_ != nullptr && outbound_ != nullptr && inbound_->requestBytes() > 0 && !outboundClosed_)
+            // 上行预读数据冲刷：若出站需先完成多步协议握手 (如 SOCKS5)，暂留待握手完成后再推入
+            if (inbound_ != nullptr && outbound_ != nullptr && !outbound_->requiresHandshakeBeforePayload() &&
+                inbound_->requestBytes() > 0 && !outboundClosed_)
             {
                 const size_t n = inbound_->requestBytes();
                 std::string_view payload(inbound_->requestBegin(), n);
@@ -979,6 +1000,9 @@ namespace mynet
                     disableSpliceForSession_ = true;
                     return false;
                 }
+#ifdef F_SETPIPE_SZ
+                (void)::fcntl(pipeUp_[1], F_SETPIPE_SZ, static_cast<int>(config_.splicePipeSize));
+#endif
             }
             if (pipeDown_[0] < 0)
             {
@@ -989,6 +1013,9 @@ namespace mynet
                     disableSpliceForSession_ = true;
                     return false;
                 }
+#ifdef F_SETPIPE_SZ
+                (void)::fcntl(pipeDown_[1], F_SETPIPE_SZ, static_cast<int>(config_.splicePipeSize));
+#endif
             }
             return true;
         }
@@ -1417,7 +1444,8 @@ namespace mynet
             PumpResult result{};
 
             // 1. 上行泵送：Inbound RequestBuffer -> Outbound sendPayload()
-            if (inbound_ != nullptr && outbound_ != nullptr && !outboundClosed_)
+            if (inbound_ != nullptr && outbound_ != nullptr && !outbound_->requiresHandshakeBeforePayload() &&
+                !outboundClosed_)
             {
                 const size_t avail = inbound_->requestBytes();
                 if (avail > 0)
@@ -1681,7 +1709,7 @@ namespace mynet
 
                 if (ch != nullptr && (isOutbound || inboundChannelDriven_))
                 {
-                    for (int iter = 0; iter < 64 && !closedFlag; ++iter)
+                    for (size_t iter = 0; iter < config_.pumpReadMaxRounds && !closedFlag; ++iter)
                     {
                         const size_t credit = h->readCredit();
                         if (credit == 0)
@@ -1801,7 +1829,7 @@ namespace mynet
 
                 auto drainSpliceLoop = [&](bool isDown) noexcept
                 {
-                    for (int iter = 0; iter < 16; ++iter)
+                    for (size_t iter = 0; iter < config_.spliceMaxRounds; ++iter)
                     {
                         if (activeMode_ != ForwardMode::ZERO_COPY_SPLICE)
                         {
@@ -1861,7 +1889,8 @@ namespace mynet
         inline void markInboundClosed() noexcept
         {
             inboundClosed_ = true;
-            if (config_.propagateClose && outbound_ != nullptr)
+            if (config_.propagateClose && outbound_ != nullptr &&
+                (inbound_ == nullptr || inbound_->requestBytes() == 0))
             {
                 outbound_->setCloseAfterResponse(true);
             }
@@ -1873,9 +1902,9 @@ namespace mynet
          */
         inline void markOutboundClosed() noexcept
         {
-            LOG_WARN("markOutboundClosed: session {} outbound closed", id_);
             outboundClosed_ = true;
-            if (config_.propagateClose && inbound_ != nullptr)
+            if (config_.propagateClose && inbound_ != nullptr &&
+                (outbound_ == nullptr || outbound_->requestBytes() == 0))
             {
                 inbound_->setCloseAfterResponse(true);
             }
@@ -1991,8 +2020,8 @@ namespace mynet
                 return TransferResult::UNSUPPORTED;
             }
 
-            auto res =
-                detail::splicePipes(inFd, outFd, pipeUp_[1], pipeUp_[0], config_.spliceChunkSize, &pipeUpPending_);
+            auto res = detail::splicePipes(inFd, outFd, pipeUp_[1], pipeUp_[0], config_.spliceChunkSize,
+                                           &pipeUpPending_, config_.spliceBatchSize);
             if (res.bytesSpliced > 0)
             {
                 stats_.bytesUp += static_cast<size_t>(res.bytesSpliced);
@@ -2033,8 +2062,8 @@ namespace mynet
                 return TransferResult::UNSUPPORTED;
             }
 
-            auto res =
-                detail::splicePipes(outFd, inFd, pipeDown_[1], pipeDown_[0], config_.spliceChunkSize, &pipeDownPending_);
+            auto res = detail::splicePipes(outFd, inFd, pipeDown_[1], pipeDown_[0], config_.spliceChunkSize,
+                                           &pipeDownPending_, config_.spliceBatchSize);
             if (res.bytesSpliced > 0)
             {
                 stats_.bytesDown += static_cast<size_t>(res.bytesSpliced);
@@ -2064,19 +2093,25 @@ namespace mynet
     private:
         inline void checkCloseCascade() noexcept
         {
-            if (inbound_ != nullptr && inbound_->closeAfterResponse())
+            if (inbound_ != nullptr && (inboundClosed_ || inbound_->closeAfterResponse()))
             {
-                inboundClosed_ = true;
-                if (config_.propagateClose && outbound_ != nullptr)
+                if (inbound_->closeAfterResponse() && (outbound_ == nullptr || outbound_->requestBytes() == 0))
+                {
+                    inboundClosed_ = true;
+                }
+                if (config_.propagateClose && outbound_ != nullptr && inbound_->requestBytes() == 0)
                 {
                     outbound_->setCloseAfterResponse(true);
                 }
             }
 
-            if (outbound_ != nullptr && outbound_->closeAfterResponse())
+            if (outbound_ != nullptr && (outboundClosed_ || outbound_->closeAfterResponse()))
             {
-                outboundClosed_ = true;
-                if (config_.propagateClose && inbound_ != nullptr)
+                if (outbound_->closeAfterResponse() && (inbound_ == nullptr || inbound_->requestBytes() == 0))
+                {
+                    outboundClosed_ = true;
+                }
+                if (config_.propagateClose && inbound_ != nullptr && outbound_->requestBytes() == 0)
                 {
                     inbound_->setCloseAfterResponse(true);
                 }

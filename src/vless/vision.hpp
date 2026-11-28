@@ -35,6 +35,8 @@ namespace mynet::handler::vless::vision
         bool isTls_{false};
         bool isTls13_{false};
         bool xtlsDirect_{false};
+        bool writePaddingEnded_{false};
+        bool writeDirect_{false};
         int packetsToFilter_{8};
 
         // 解包状态
@@ -62,6 +64,8 @@ namespace mynet::handler::vless::vision
         [[nodiscard]] bool isTls() const noexcept { return isTls_; }
         [[nodiscard]] bool isTls13() const noexcept { return isTls13_; }
         [[nodiscard]] bool isDirectSpliceEnabled() const noexcept { return xtlsDirect_; }
+        [[nodiscard]] bool isWritePaddingEnded() const noexcept { return writePaddingEnded_; }
+        [[nodiscard]] bool isWriteDirect() const noexcept { return writeDirect_; }
 
         void reset() noexcept
         {
@@ -69,6 +73,8 @@ namespace mynet::handler::vless::vision
             isTls_ = false;
             isTls13_ = false;
             xtlsDirect_ = false;
+            writePaddingEnded_ = false;
+            writeDirect_ = false;
             packetsToFilter_ = 8;
             withinPadding_ = true;
             remainingContent_ = -1;
@@ -107,7 +113,6 @@ namespace mynet::handler::vless::vision
                         if (std::memcmp(buffer.data() + i, kSupportedVersionsTls13, 6) == 0)
                         {
                             isTls13_ = true;
-                            xtlsDirect_ = true; // 允许内核 splice 直通
                             packetsToFilter_ = 0;
                             break;
                         }
@@ -122,6 +127,11 @@ namespace mynet::handler::vless::vision
         [[nodiscard]] std::vector<uint8_t> pad(std::span<const uint8_t> payload,
                                                uint8_t command = kCommandPaddingContinue)
         {
+            if (writePaddingEnded_)
+            {
+                return std::vector<uint8_t>(payload.begin(), payload.end());
+            }
+
             filterTls(payload);
 
             const size_t contentLen = payload.size();
@@ -181,6 +191,15 @@ namespace mynet::handler::vless::vision
                 }
             }
 
+            if (command == kCommandPaddingEnd || command == kCommandPaddingDirect)
+            {
+                writePaddingEnded_ = true;
+            }
+            if (command == kCommandPaddingDirect)
+            {
+                writeDirect_ = true;
+            }
+
             return out;
         }
 
@@ -202,8 +221,13 @@ namespace mynet::handler::vless::vision
             // 判定首包 UUID
             if (remainingContent_ == -1 && remainingPadding_ == -1)
             {
-                if (in.size() >= 21 && std::memcmp(in.data(), uuid_.data(), 16) == 0)
+                const size_t prefixLen = std::min<size_t>(in.size(), 16);
+                if (std::memcmp(in.data(), uuid_.data(), prefixLen) == 0)
                 {
+                    if (in.size() < 21)
+                    {
+                        return 0;
+                    }
                     offset = 16;
                     remainingContent_ = 0;
                     remainingPadding_ = 0;
@@ -221,7 +245,7 @@ namespace mynet::handler::vless::vision
             {
                 if (remainingContent_ <= 0 && remainingPadding_ <= 0)
                 {
-                    if (currentCommand_ == kCommandPaddingEnd)
+                    if (currentCommand_ == kCommandPaddingEnd || currentCommand_ == kCommandPaddingDirect)
                     {
                         // 填充已彻底结束，后续全部为纯明文流
                         outPayload.insert(outPayload.end(), in.begin() + offset, in.end());
@@ -252,7 +276,9 @@ namespace mynet::handler::vless::vision
                 else if (remainingContent_ > 0)
                 {
                     size_t toExtract = std::min<size_t>(remainingContent_, in.size() - offset);
-                    outPayload.insert(outPayload.end(), in.data() + offset, in.data() + offset + toExtract);
+                    std::span<const uint8_t> contentSpan(in.data() + offset, toExtract);
+                    filterTls(contentSpan);
+                    outPayload.insert(outPayload.end(), contentSpan.begin(), contentSpan.end());
                     remainingContent_ -= static_cast<int>(toExtract);
                     offset += toExtract;
                 }

@@ -51,6 +51,7 @@ mynet_unit_test(test_acceptor_dialer)
 mynet_unit_test(test_datagram)
 mynet_unit_test(test_nekobox_ipc)
 mynet_unit_test(test_tun)
+mynet_unit_test(test_all_protocols)
 
 if(MYNET_ENABLE_LUA)
     add_executable(test_config_lua test_config_lua.cpp)

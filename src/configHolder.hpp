@@ -372,12 +372,16 @@ namespace mynet
      */
     struct ForwarderConfig
     {
-        bool enableSplice = true;          ///< 是否启用 Linux splice(2) 内核零拷贝
-        bool propagateClose = true;        ///< 单向关闭是否自动级联至对端
-        size_t spliceChunkSize = 64 << 10; ///< Linux splice(2) 单次移动分块大小 (64 KiB)
-        size_t bufferChunkSize = 16 << 10; ///< 用户态缓冲回退双向泵送分块大小 (16 KiB)
-        int sessionIdleTimeoutSecs = 300;  ///< 流式转发会话空闲超时 (秒)
-        int udpSessionTimeoutSecs = 60;    ///< 数据报转发会话空闲超时 (秒)
+        bool enableSplice = true;           ///< 是否启用 Linux splice(2) 内核零拷贝
+        bool propagateClose = true;         ///< 单向关闭是否自动级联至对端
+        size_t spliceChunkSize = 1024 << 10; ///< Linux splice(2) 单次移动分块大小 (1 MiB)
+        size_t splicePipeSize = 1024 << 10;  ///< Linux splice(2) 管道缓冲区容量 F_SETPIPE_SZ (1 MiB)
+        size_t spliceBatchSize = 4 << 20;    ///< Linux splice(2) 单轮批量移动上限 (4 MiB)
+        size_t spliceMaxRounds = 16;         ///< 单次事件唤醒最多执行的 splice 循环轮次
+        size_t pumpReadMaxRounds = 64;       ///< BUFFER_PUMP 模式下单次事件唤醒最多读取轮次
+        size_t bufferChunkSize = 16 << 10;  ///< 用户态缓冲回退双向泵送分块大小 (16 KiB)
+        int sessionIdleTimeoutSecs = 300;   ///< 流式转发会话空闲超时 (秒)
+        int udpSessionTimeoutSecs = 60;     ///< 数据报转发会话空闲超时 (秒)
     };
 
     /**
@@ -434,6 +438,7 @@ namespace mynet
         std::string password{};            ///< 鉴权密码或密钥 (可选)
         bool enableSniffing = true;        ///< 是否启用首包域名与协议嗅探
         std::string uuid{};                ///< VLESS 用户 UUID (可选)
+        std::string flow{};                ///< VLESS 流控 (如 "xtls-rprx-vision")
         std::string ifName = "tun0";       ///< TUN 设备名称 (TUN 专用)
         std::string inetIp = "172.19.0.1"; ///< TUN 本地 IPv4 (TUN 专用)
         std::string inetMask = "255.255.255.0"; ///< TUN 掩码 (TUN 专用)
@@ -473,7 +478,16 @@ namespace mynet
         std::vector<std::string> outbounds{}; ///< 选择器子出站节点标签列表 (Selector / UrlTest / Fallback 专用)
         std::string defaultTag{};             ///< 选择器默认活动节点 (Selector 专用)
         std::string uuid{};                   ///< VLESS / VMess 用户 UUID
+        std::string flow{};                   ///< VLESS 流控 (如 "xtls-rprx-vision")
         std::string security = "auto";        ///< VMess 加密方式 (VMess 专用)
+        bool multiplexEnabled = false;        ///< 是否启用 sing-mux 多路复用
+        std::string multiplexProtocol{"h2mux"};
+        bool multiplexPadding = false;
+        std::string privateKey{};             ///< WireGuard 本地私钥 (Base64)
+        std::string peerPublicKey{};          ///< WireGuard 对端公钥 (Base64)
+        std::string preSharedKey{};           ///< WireGuard 预共享密钥 (Base64)
+        std::vector<std::string> localAddresses{}; ///< WireGuard / OpenVPN / Tailscale 本地网段
+        std::string serverName{};             ///< ShadowTLS / AnyTLS / Naive 伪装域名
         std::string url = "http://cp.cloudflare.com/generate_204"; ///< 测速 URL (UrlTest 专用)
         uint32_t intervalSecs = 300;                               ///< 测速周期 (秒, UrlTest 专用)
         uint32_t toleranceMs = 50;                                 ///< 延迟抖动容差 (毫秒, UrlTest 专用)
@@ -649,6 +663,10 @@ namespace mynet
         {"forwarder.enableSplice", ReloadMode::Hot},
         {"forwarder.propagateClose", ReloadMode::Hot},
         {"forwarder.spliceChunkSize", ReloadMode::Hot},
+        {"forwarder.splicePipeSize", ReloadMode::Hot},
+        {"forwarder.spliceBatchSize", ReloadMode::Hot},
+        {"forwarder.spliceMaxRounds", ReloadMode::Hot},
+        {"forwarder.pumpReadMaxRounds", ReloadMode::Hot},
         {"forwarder.bufferChunkSize", ReloadMode::Hot},
         {"forwarder.sessionIdleTimeoutSecs", ReloadMode::Hot},
         {"forwarder.udpSessionTimeoutSecs", ReloadMode::Hot},
@@ -827,8 +845,9 @@ namespace mynet
      */
     [[nodiscard]] constexpr bool validForwarderConfig(const ForwarderConfig &cfg) noexcept
     {
-        return cfg.spliceChunkSize >= 1 && cfg.bufferChunkSize >= 1 && cfg.sessionIdleTimeoutSecs >= 0 &&
-               cfg.udpSessionTimeoutSecs >= 0;
+        return cfg.spliceChunkSize >= 1 && cfg.splicePipeSize >= 4096 && cfg.spliceBatchSize >= 1 &&
+               cfg.spliceMaxRounds >= 1 && cfg.pumpReadMaxRounds >= 1 && cfg.bufferChunkSize >= 1 &&
+               cfg.sessionIdleTimeoutSecs >= 0 && cfg.udpSessionTimeoutSecs >= 0;
     }
 
     /**

@@ -122,20 +122,25 @@ namespace
 
     std::string findSingBoxBinary()
     {
+        auto isExecFile = [](const std::string &p) -> bool
+        {
+            std::error_code ec;
+            return !std::filesystem::is_directory(p, ec) && access(p.c_str(), X_OK) == 0;
+        };
         const char *home = std::getenv("HOME");
         if (home != nullptr)
         {
-            std::string userPath = std::string(home) + "/misc/sing-box";
-            if (access(userPath.c_str(), X_OK) == 0)
+            std::string userPath = std::string(home) + "/misc/sing-box/sing-box";
+            if (isExecFile(userPath))
             {
                 return userPath;
             }
         }
-        if (access("/usr/bin/sing-box", X_OK) == 0)
+        if (isExecFile("/usr/bin/sing-box"))
         {
             return "/usr/bin/sing-box";
         }
-        if (access("/usr/local/bin/sing-box", X_OK) == 0)
+        if (isExecFile("/usr/local/bin/sing-box"))
         {
             return "/usr/local/bin/sing-box";
         }

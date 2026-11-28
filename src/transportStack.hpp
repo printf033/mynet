@@ -10,7 +10,12 @@
 
 #include "connection.hpp"
 #include "grpc/grpc.hpp"
+#include "http/h2_transport.hpp"
+#include "http/httpupgrade.hpp"
+#include "quic/transport.hpp"
+#include "tls/reality_transport.hpp"
 #include "tls/transport.hpp"
+#include "tls/utls.hpp"
 #include "websocket/websocket.hpp"
 #include <memory>
 #include <string>
@@ -73,12 +78,37 @@ namespace mynet::transport
             else
             {
                 std::string sni = !cfg.sni.empty() ? cfg.sni : cfg.host;
-                auto tlsRes = mynet::tls::TlsTransport::createClient(std::move(sni), sec);
-                if (!tlsRes)
+                if (cfg.enableReality && !cfg.realityPublicKey.empty())
                 {
-                    return std::unexpected(tlsRes.error());
+                    auto pubOpt = mynet::handler::vless::reality::decodeBase64RawUrl(cfg.realityPublicKey);
+                    if (!pubOpt.has_value() || pubOpt->size() != 32)
+                    {
+                        return std::unexpected(ERR::SSL_CONFIG_FAILED);
+                    }
+                    mynet::handler::vless::reality::ClientConfig rCfg{};
+                    rCfg.serverName = sni;
+                    std::memcpy(rCfg.publicKey.data(), pubOpt->data(), 32);
+                    if (!cfg.realityShortId.empty())
+                    {
+                        auto sidOpt = mynet::handler::vless::reality::parseShortId(cfg.realityShortId);
+                        if (!sidOpt.has_value())
+                        {
+                            return std::unexpected(ERR::SSL_CONFIG_FAILED);
+                        }
+                        rCfg.shortId = *sidOpt;
+                    }
+                    handler.addTransportLayer(std::make_unique<mynet::tls::RealityTlsTransport>(
+                        std::move(sni), std::move(rCfg), cfg.alpnProtocols));
                 }
-                handler.addTransportLayer(std::move(*tlsRes));
+                else
+                {
+                    auto tlsRes = mynet::tls::TlsTransport::createClient(std::move(sni), sec);
+                    if (!tlsRes)
+                    {
+                        return std::unexpected(tlsRes.error());
+                    }
+                    handler.addTransportLayer(std::move(*tlsRes));
+                }
             }
         }
 
@@ -97,6 +127,27 @@ namespace mynet::transport
             std::string authority = !cfg.host.empty() ? cfg.host : cfg.sni;
             handler.addTransportLayer(
                 std::make_unique<mynet::grpc::GrpcSession>(isServer, std::move(svc), std::move(authority)));
+        }
+        else if (cfg.type == TransportType::HTTPUPGRADE)
+        {
+            std::string huHost = !cfg.host.empty() ? cfg.host : cfg.sni;
+            std::string huPath = cfg.path.empty() ? "/" : cfg.path;
+            handler.addTransportLayer(
+                std::make_unique<mynet::http::HttpUpgradeTransport>(isServer, std::move(huPath), std::move(huHost)));
+        }
+        else if (cfg.type == TransportType::HTTP2)
+        {
+            std::string h2Host = !cfg.host.empty() ? cfg.host : cfg.sni;
+            std::string h2Path = cfg.path.empty() ? "/" : cfg.path;
+            handler.addTransportLayer(
+                std::make_unique<mynet::http::Http2Transport>(isServer, std::move(h2Path), std::move(h2Host)));
+        }
+        else if (cfg.type == TransportType::QUIC)
+        {
+            std::string qSni = !cfg.sni.empty() ? cfg.sni : cfg.host;
+            std::string qAlpn = cfg.alpnProtocols.empty() ? "h3" : cfg.alpnProtocols;
+            handler.addTransportLayer(
+                std::make_unique<mynet::quic::QuicTransport>(isServer, std::move(qSni), std::move(qAlpn)));
         }
 
         return {};

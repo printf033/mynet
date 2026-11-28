@@ -1336,8 +1336,9 @@ namespace mynet
                     return;
 
                 auto &d = st.spliceDirs[dir];
+                const size_t pipeCap = std::max<size_t>(4096u, st.session->config().splicePipeSize);
                 const unsigned chunk =
-                    static_cast<unsigned>(std::clamp<size_t>(st.session->config().spliceChunkSize, 4096u, 65536u));
+                    static_cast<unsigned>(std::clamp<size_t>(st.session->config().spliceChunkSize, 4096u, pipeCap));
 
                 if (d.pipePending > 0)
                 {
@@ -1423,8 +1424,9 @@ namespace mynet
                 }
 
                 const auto ep = getSpliceEndpoints(*st.session, dir);
+                const size_t pipeCap = std::max<size_t>(4096u, st.session->config().splicePipeSize);
                 const unsigned chunk =
-                    static_cast<unsigned>(std::clamp<size_t>(st.session->config().spliceChunkSize, 4096u, 65536u));
+                    static_cast<unsigned>(std::clamp<size_t>(st.session->config().spliceChunkSize, 4096u, pipeCap));
 
                 auto fallbackSpliceSessionToBufferPump = [&]()
                 {

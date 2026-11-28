@@ -255,6 +255,33 @@ TEST(VisionTest, PaddingAndUnpaddingRoundtrip)
     EXPECT_EQ(std::string(reinterpret_cast<const char *>(unpacked2.data()), unpacked2.size()), payload2);
 }
 
+#include "../src/tls/reality_transport.hpp"
+
+TEST(RealityTest, RealityTlsTransportClientHelloAuth)
+{
+    auto srvKp = mynet::x25519::generateKeyPair();
+    ASSERT_TRUE(srvKp.has_value());
+
+    reality::ClientConfig cCfg{};
+    cCfg.serverName = "www.apple.com";
+    cCfg.publicKey = srvKp->pubKey;
+    cCfg.shortId = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08};
+
+    mynet::tls::RealityTlsTransport tr("www.apple.com", cCfg);
+    auto chOpt = tr.startHandshake();
+    ASSERT_TRUE(chOpt.has_value());
+
+    reality::ServerConfig sCfg{};
+    sCfg.serverName = "www.apple.com";
+    sCfg.privateKey = srvKp->privKey;
+    sCfg.shortIds = {cCfg.shortId};
+
+    auto auth = reality::verifyClientHello(
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(chOpt->data()), chOpt->size()), sCfg);
+    EXPECT_EQ(auth.status, reality::AuthStatus::AUTHENTICATED);
+    EXPECT_EQ(auth.sni, "www.apple.com");
+}
+
 TEST(VisionTest, DirectSpliceSignaling)
 {
     std::array<uint8_t, 16> testUuid = {0xAA, 0xBB, 0xCC, 0xDD, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};

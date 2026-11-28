@@ -116,6 +116,53 @@ namespace mynet::config::singbox
                     out.alpnProtocols = std::move(joined);
                 }
             }
+            if (tlsObj.contains("ca_path"))
+            {
+                out.caFile = std::string(tlsObj["ca_path"].asString());
+            }
+            if (tlsObj.contains("utls") && tlsObj["utls"].isObject())
+            {
+                const auto &utlsObj = tlsObj["utls"];
+                if (utlsObj["enabled"].asBool(false))
+                {
+                    out.utlsFingerprint = std::string(utlsObj["fingerprint"].asString("chrome"));
+                }
+            }
+            if (tlsObj.contains("reality") && tlsObj["reality"].isObject())
+            {
+                const auto &rObj = tlsObj["reality"];
+                out.enableReality = rObj["enabled"].asBool(false);
+                if (rObj.contains("public_key"))
+                {
+                    out.realityPublicKey = std::string(rObj["public_key"].asString());
+                }
+                if (rObj.contains("private_key"))
+                {
+                    out.realityPrivateKey = std::string(rObj["private_key"].asString());
+                }
+                if (rObj.contains("short_id"))
+                {
+                    out.realityShortId = std::string(rObj["short_id"].asString());
+                }
+                if (rObj.contains("handshake") && rObj["handshake"].isObject() &&
+                    rObj["handshake"].contains("server"))
+                {
+                    out.realityServerName = std::string(rObj["handshake"]["server"].asString());
+                }
+            }
+            if (tlsObj.contains("acme") && tlsObj["acme"].isObject())
+            {
+                const auto &aObj = tlsObj["acme"];
+                out.acmeEnabled = aObj["enabled"].asBool(false);
+                if (aObj.contains("email"))
+                {
+                    out.acmeEmail = std::string(aObj["email"].asString());
+                }
+                if (aObj.contains("domain"))
+                {
+                    appendStringOrArray(out.acmeDomains, aObj["domain"]);
+                }
+            }
             if (out.enableTls && out.type == transport::TransportType::TCP)
             {
                 out.type = transport::TransportType::TLS;
@@ -133,6 +180,18 @@ namespace mynet::config::singbox
             else if (trType == "grpc")
             {
                 out.type = transport::TransportType::GRPC;
+            }
+            else if (trType == "httpupgrade")
+            {
+                out.type = transport::TransportType::HTTPUPGRADE;
+            }
+            else if (trType == "http" || trType == "h2")
+            {
+                out.type = transport::TransportType::HTTP2;
+            }
+            else if (trType == "quic")
+            {
+                out.type = transport::TransportType::QUIC;
             }
             else if (trType == "tls")
             {
@@ -269,6 +328,10 @@ namespace mynet::config::singbox
                     {
                         inCfg.password = inObj["password"].asString();
                     }
+                    if (inObj.contains("method") && inCfg.username.empty())
+                    {
+                        inCfg.username = inObj["method"].asString();
+                    }
 
                     // TUN 专属参数
                     if (inObj.contains("interface_name"))
@@ -386,7 +449,19 @@ namespace mynet::config::singbox
                     outCfg.username = outObj["username"].asString();
                     outCfg.password = outObj["password"].asString();
                     outCfg.uuid = outObj["uuid"].asString();
+                    outCfg.flow = outObj["flow"].asString();
                     outCfg.method = outObj["method"].asString();
+                    outCfg.privateKey = outObj["private_key"].asString();
+                    outCfg.peerPublicKey = outObj["peer_public_key"].asString();
+                    outCfg.preSharedKey = outObj["pre_shared_key"].asString();
+                    outCfg.serverName = outObj["server_name"].asString();
+                    if (outObj.contains("multiplex") && outObj["multiplex"].isObject())
+                    {
+                        const auto &mObj = outObj["multiplex"];
+                        outCfg.multiplexEnabled = mObj["enabled"].asBool(false);
+                        outCfg.multiplexProtocol = mObj["protocol"].asString("h2mux");
+                        outCfg.multiplexPadding = mObj["padding"].asBool(false);
+                    }
 
                     // selector / urltest / fallback 子出站标签列表
                     if (outObj.contains("outbounds") && outObj["outbounds"].isArray())

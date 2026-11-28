@@ -202,6 +202,67 @@ namespace mynet
                     acc = std::make_shared<AcceptorVmess>(inCfg.tag, inCfg.host, inCfg.port, inCfg.uuid,
                                                          inCfg.enableSniffing);
                 }
+                else if (inCfg.protocol == "tuic")
+                {
+                    acc = std::make_shared<AcceptorTuic>(inCfg.tag, inCfg.host, inCfg.port, inCfg.uuid,
+                                                        inCfg.password, inCfg.enableSniffing);
+                }
+                else if (inCfg.protocol == "shadowtls")
+                {
+                    acc = std::make_shared<AcceptorShadowTls>(inCfg.tag, inCfg.host, inCfg.port, inCfg.password,
+                                                             handler::ShadowTlsVersion::V3, inCfg.enableSniffing);
+                }
+                else if (inCfg.protocol == "snell")
+                {
+                    acc = std::make_shared<AcceptorSnell>(inCfg.tag, inCfg.host, inCfg.port, inCfg.enableSniffing);
+                }
+                else if (inCfg.protocol == "anytls")
+                {
+                    acc = std::make_shared<AcceptorAnyTls>(inCfg.tag, inCfg.host, inCfg.port, inCfg.password,
+                                                          inCfg.enableSniffing);
+                }
+                else if (inCfg.protocol == "naive")
+                {
+                    acc = std::make_shared<AcceptorNaive>(inCfg.tag, inCfg.host, inCfg.port, inCfg.username,
+                                                         inCfg.password, inCfg.enableSniffing);
+                }
+                else if (inCfg.protocol == "hysteria")
+                {
+                    acc = std::make_shared<AcceptorHysteria>(inCfg.tag, inCfg.host, inCfg.port, inCfg.password,
+                                                            inCfg.enableSniffing);
+                }
+                else if (inCfg.protocol == "ssh")
+                {
+                    acc = std::make_shared<AcceptorSsh>(inCfg.tag, inCfg.host, inCfg.port, inCfg.username,
+                                                       inCfg.enableSniffing);
+                }
+                else if (inCfg.protocol == "wireguard")
+                {
+                    acc = std::make_shared<AcceptorWireGuard>(inCfg.tag, inCfg.host, inCfg.port, inCfg.password,
+                                                             inCfg.enableSniffing);
+                }
+                else if (inCfg.protocol == "masque")
+                {
+                    acc = std::make_shared<AcceptorMasque>(inCfg.tag, inCfg.host, inCfg.port, inCfg.enableSniffing);
+                }
+                else if (inCfg.protocol == "openvpn")
+                {
+                    acc = std::make_shared<AcceptorOpenVpn>(inCfg.tag, inCfg.host, inCfg.port, inCfg.enableSniffing);
+                }
+                else if (inCfg.protocol == "openconnect")
+                {
+                    acc = std::make_shared<AcceptorOpenConnect>(inCfg.tag, inCfg.host, inCfg.port,
+                                                               inCfg.enableSniffing);
+                }
+                else if (inCfg.protocol == "tailscale")
+                {
+                    acc = std::make_shared<AcceptorTailscale>(inCfg.tag, inCfg.host, inCfg.port, inCfg.enableSniffing);
+                }
+                else if (inCfg.protocol == "cloudflared")
+                {
+                    acc = std::make_shared<AcceptorCloudflared>(inCfg.tag, inCfg.host, inCfg.port, inCfg.password,
+                                                               inCfg.enableSniffing);
+                }
                 else if (inCfg.protocol == "datagram" || inCfg.protocol == "udp")
                 {
                     acc = std::make_shared<AcceptorDatagram>(inCfg.tag, inCfg.host, inCfg.port);
@@ -257,7 +318,8 @@ namespace mynet
                 }
                 else if (outCfg.type == "vless")
                 {
-                    dl = std::make_shared<DialerVless>(outCfg.tag, outCfg.host, outCfg.port, outCfg.uuid);
+                    dl = std::make_shared<DialerVless>(outCfg.tag, outCfg.host, outCfg.port, outCfg.uuid,
+                                                       outCfg.dialer, outCfg.flow);
                 }
                 else if (outCfg.type == "vmess")
                 {
@@ -267,6 +329,64 @@ namespace mynet
                 else if (outCfg.type == "hysteria2")
                 {
                     dl = std::make_shared<DialerHysteria2>(outCfg.tag, outCfg.host, outCfg.port, outCfg.password);
+                }
+                else if (outCfg.type == "hysteria")
+                {
+                    dl = std::make_shared<DialerHysteria>(outCfg.tag, outCfg.host, outCfg.port, outCfg.password);
+                }
+                else if (outCfg.type == "tuic")
+                {
+                    dl = std::make_shared<DialerTuic>(outCfg.tag, outCfg.host, outCfg.port, outCfg.uuid,
+                                                      outCfg.password);
+                }
+                else if (outCfg.type == "shadowtls")
+                {
+                    dl = std::make_shared<DialerShadowTls>(outCfg.tag, outCfg.host, outCfg.port, outCfg.password,
+                                                           outCfg.serverName);
+                }
+                else if (outCfg.type == "snell")
+                {
+                    dl = std::make_shared<DialerSnell>(outCfg.tag, outCfg.host, outCfg.port);
+                }
+                else if (outCfg.type == "anytls")
+                {
+                    dl = std::make_shared<DialerAnyTls>(outCfg.tag, outCfg.host, outCfg.port, outCfg.password);
+                }
+                else if (outCfg.type == "naive")
+                {
+                    dl = std::make_shared<DialerNaive>(outCfg.tag, outCfg.host, outCfg.port, outCfg.username,
+                                                       outCfg.password);
+                }
+                else if (outCfg.type == "ssh")
+                {
+                    dl = std::make_shared<DialerSsh>(outCfg.tag, outCfg.host, outCfg.port, outCfg.username,
+                                                     outCfg.password);
+                }
+                else if (outCfg.type == "wireguard")
+                {
+                    dl = std::make_shared<DialerWireGuard>(outCfg.tag, outCfg.host, outCfg.port, outCfg.privateKey,
+                                                           outCfg.peerPublicKey);
+                }
+                else if (outCfg.type == "masque")
+                {
+                    dl = std::make_shared<DialerMasque>(outCfg.tag, outCfg.host, outCfg.port);
+                }
+                else if (outCfg.type == "openvpn")
+                {
+                    dl = std::make_shared<DialerOpenVpn>(outCfg.tag, outCfg.host, outCfg.port);
+                }
+                else if (outCfg.type == "openconnect")
+                {
+                    dl = std::make_shared<DialerOpenConnect>(outCfg.tag, outCfg.host, outCfg.port);
+                }
+                else if (outCfg.type == "tor")
+                {
+                    dl = std::make_shared<DialerTor>(outCfg.tag, outCfg.host, outCfg.port, outCfg.username,
+                                                     outCfg.password);
+                }
+                else if (outCfg.type == "tailscale")
+                {
+                    dl = std::make_shared<DialerTailscale>(outCfg.tag, outCfg.host, outCfg.port);
                 }
                 else if (outCfg.type == "shadowsocks")
                 {
