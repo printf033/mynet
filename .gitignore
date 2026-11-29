@@ -1,4 +1,8 @@
 build/
+Testing/
+cmake-build-*/
+.cache/
+compile_commands.json
 
 .codewhale/
 
@@ -7,3 +11,5 @@ build/
 /build_apk/lib/
 /nekobox-mynetd.apk
 /nekobox-mynetd.apk.idsig
+*.apk
+*.apk.idsig
