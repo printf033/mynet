@@ -75,5 +75,6 @@
         "shared_mutex": "cpp",
         "chrono": "cpp",
         "iomanip": "cpp"
-    }
+    },
+    "java.configuration.updateBuildConfiguration": "interactive"
 }

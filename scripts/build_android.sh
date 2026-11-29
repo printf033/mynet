@@ -8,7 +8,7 @@ TOOLCHAIN="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
 CLANG="$TOOLCHAIN/aarch64-linux-android${API_LEVEL}-clang++"
 CLANG_C="$TOOLCHAIN/aarch64-linux-android${API_LEVEL}-clang"
 
-OUTPUT_DIR="thirdparty/nekobox/app/src/main/jniLibs/$TARGET_ARCH"
+OUTPUT_DIR="thirdparty/ThroneForAndroid/app/src/main/jniLibs/$TARGET_ARCH"
 mkdir -p "$OUTPUT_DIR"
 
 echo "Building llhttp for $TARGET_ARCH..."
@@ -19,11 +19,15 @@ for cfile in thirdparty/llhttp/src/*.c; do
   "$CLANG_C" -O3 -fPIC -I thirdparty/llhttp/include -c "$cfile" -o "$LLHTTP_OBJ_DIR/${base}.o"
 done
 
-OPENSSL_PREFIX="${OPENSSL_ANDROID_PREFIX:-/tmp/openssl-android-arm64}"
+OPENSSL_PREFIX="${OPENSSL_ANDROID_PREFIX:-thirdparty/android-libs/$TARGET_ARCH}"
 
 echo "Building libmynetd.so with 16 KB page-size alignment..."
 
-if [ -f "$OPENSSL_PREFIX/lib/libssl.a" ] && [ -f "$OPENSSL_PREFIX/lib/libcrypto.a" ]; then
+if [ -f "thirdparty/android-libs/$TARGET_ARCH/libssl.a" ] && [ -f "thirdparty/android-libs/$TARGET_ARCH/libcrypto.a" ]; then
+  OPENSSL_INC="thirdparty/openssl/include"
+  OPENSSL_LIBS=("thirdparty/android-libs/$TARGET_ARCH/libssl.a" "thirdparty/android-libs/$TARGET_ARCH/libcrypto.a")
+  RPATH_FLAGS=()
+elif [ -f "$OPENSSL_PREFIX/lib/libssl.a" ] && [ -f "$OPENSSL_PREFIX/lib/libcrypto.a" ]; then
   OPENSSL_INC="$OPENSSL_PREFIX/include"
   OPENSSL_LIBS=("$OPENSSL_PREFIX/lib/libssl.a" "$OPENSSL_PREFIX/lib/libcrypto.a")
   RPATH_FLAGS=()
@@ -36,11 +40,12 @@ else
 fi
 
 "$CLANG" \
+  -shared -fPIC \
   -O3 -std=c++26 -fno-exceptions -static-libstdc++ \
   -Wl,-z,max-page-size=16384 "${RPATH_FLAGS[@]}" \
   -I src -I thirdparty/mylog/src -I "$OPENSSL_INC" -I thirdparty/llhttp/include \
   -DMYNET_DEBUG=0 -Wno-defaulted-function-deleted -Wno-inconsistent-missing-override \
-  src/mynetd.cpp "$LLHTTP_OBJ_DIR"/*.o \
+  src/mynetd.cpp src/throne/android_jni.cpp "$LLHTTP_OBJ_DIR"/*.o \
   "${OPENSSL_LIBS[@]}" -lz -llog \
   -o "$OUTPUT_DIR/libmynetd.so"
 

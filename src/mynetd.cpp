@@ -13,7 +13,7 @@
 #include "clash/controller.hpp"
 #include "core.hpp"
 #include "reactor.hpp"
-#include "nekobox/service.hpp"
+#include "throne/service.hpp"
 #if defined(MYNET_ENABLE_URING)
 #include "proactor.hpp"
 #endif
@@ -284,13 +284,13 @@ int main(int argc, char *argv[])
         if (subcmd == "version")
         {
             printBanner();
-            std::cout << "mynet core version 1.0.0 (sing-box / nekobox compatible)\n";
+            std::cout << "mynet core version 1.0.0 (sing-box / throne compatible)\n";
             return 0;
         }
     }
 
     std::string configPath = "config/config.lua";
-    std::string nekoboxSocket = mynet::nekobox::NekoBoxIpcService::getSocketPathFromEnv();
+    std::string throneSocket = mynet::throne::ThroneIpcService::getSocketPathFromEnv();
     bool testConfigOnly = false;
     bool runDaemon = false;
 
@@ -318,14 +318,14 @@ int main(int argc, char *argv[])
             configPath = optarg;
             break;
         case 's':
-            nekoboxSocket = optarg;
+            throneSocket = optarg;
             break;
         case 't':
             testConfigOnly = true;
             break;
         case 'v':
             printBanner();
-            std::cout << "mynet core version 1.0.0 (sing-box / nekobox compatible)\n";
+            std::cout << "mynet core version 1.0.0 (sing-box / throne compatible)\n";
             return 0;
         case 'h':
             printBanner();
@@ -340,32 +340,32 @@ int main(int argc, char *argv[])
         }
     }
 
-    // 2. 优先检测 NekoBox UDS IPC 环境变量与启动参数 (彻底解耦本地配置文件依赖)
-    if (!nekoboxSocket.empty())
+    // 2. 优先检测 Throne UDS IPC 环境变量与启动参数 (彻底解耦本地配置文件依赖)
+    if (!throneSocket.empty())
     {
         LOG_INFO("==================================================================");
-        LOG_INFO(" mynet proxy kernel running in NekoBox IPC Core mode");
-        LOG_INFO(" Connecting to NekoBox UDS: {}", nekoboxSocket);
+        LOG_INFO(" mynet proxy kernel running in Throne IPC Core mode");
+        LOG_INFO(" Connecting to Throne UDS: {}", throneSocket);
         LOG_INFO("==================================================================");
 
         auto core = std::make_shared<mynet::Core>();
-        mynet::nekobox::NekoBoxIpcService service(core);
+        mynet::throne::ThroneIpcService service(core);
 
-        static mynet::nekobox::NekoBoxIpcService *g_nekoboxPtr = nullptr;
-        g_nekoboxPtr = &service;
+        static mynet::throne::ThroneIpcService *g_thronePtr = nullptr;
+        g_thronePtr = &service;
 
         std::signal(SIGINT, [](int) {
-            if (g_nekoboxPtr != nullptr)
-                g_nekoboxPtr->stop();
+            if (g_thronePtr != nullptr)
+                g_thronePtr->stop();
         });
         std::signal(SIGTERM, [](int) {
-            if (g_nekoboxPtr != nullptr)
-                g_nekoboxPtr->stop();
+            if (g_thronePtr != nullptr)
+                g_thronePtr->stop();
         });
 
-        // 阻塞同步接入 NekoBox UDS 守护循环，等待 GUI 调度生命周期
-        service.runSync(nekoboxSocket);
-        LOG_INFO("NekoBox IPC Core stopped cleanly");
+        // 阻塞同步接入 Throne UDS 守护循环，等待 GUI 调度生命周期
+        service.runSync(throneSocket);
+        LOG_INFO("Throne IPC Core stopped cleanly");
         return 0;
     }
 
@@ -577,14 +577,14 @@ int main(int argc, char *argv[])
         }
     }
 
-    // 启动可选的 NekoBox UDS RPC 服务
-    std::unique_ptr<mynet::nekobox::NekoBoxIpcService> nekoboxService{nullptr};
-    if (!nekoboxSocket.empty())
+    // 启动可选的 Throne UDS RPC 服务
+    std::unique_ptr<mynet::throne::ThroneIpcService> throneService{nullptr};
+    if (!throneSocket.empty())
     {
-        LOG_INFO("Starting NekoBox UDS IPC service on: {}", nekoboxSocket);
-        nekoboxService = std::make_unique<mynet::nekobox::NekoBoxIpcService>(
+        LOG_INFO("Starting Throne UDS IPC service on: {}", throneSocket);
+        throneService = std::make_unique<mynet::throne::ThroneIpcService>(
             std::shared_ptr<mynet::Core>(&core, [](auto *) {}));
-        nekoboxService->start(nekoboxSocket);
+        throneService->start(throneSocket);
     }
 
     // 根据配置调度执行选定的 I/O 运行引擎 (Reactor 或 Proactor)
@@ -609,9 +609,9 @@ int main(int argc, char *argv[])
     // 优雅关断
     LOG_INFO("Shutting down mynet proxy kernel gracefully...");
     g_reloadHandler = nullptr;
-    if (nekoboxService != nullptr)
+    if (throneService != nullptr)
     {
-        nekoboxService->stop();
+        throneService->stop();
     }
     if (apiController != nullptr)
     {
