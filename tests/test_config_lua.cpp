@@ -1142,6 +1142,7 @@ TEST(ConfigLua, EveryConfigFieldIsRegisteredWithAReloadMode)
     collectFieldPaths<mynet::FakeIPConfig>("fakeip", actual);
     collectFieldPaths<mynet::GeoConfig>("geo", actual);
     collectFieldPaths<mynet::ControllerConfig>("controller", actual);
+    collectFieldPaths<mynet::AgentConfig>("agent", actual);
 
     std::vector<std::string> registered;
     registered.reserve(std::size(mynet::kConfigReloadMap));
@@ -1155,6 +1156,55 @@ TEST(ConfigLua, EveryConfigFieldIsRegisteredWithAReloadMode)
     // 每条登记项都必须能给出明确时机，而不是落到 reloadModeOf 的兜底分支。
     std::set<std::string> unique(registered.begin(), registered.end());
     EXPECT_EQ(unique.size(), registered.size()) << "duplicate entries in kConfigReloadMap";
+}
+
+TEST(ConfigLua, LoadsAgentSection)
+{
+    const auto path = std::filesystem::temp_directory_path() / "mynet_test_agent_cfg.lua";
+    {
+        std::ofstream f(path);
+        f << "agent = {\n"
+          << "  enabled = true,\n"
+          << "  workspace = \"/tmp/ws\",\n"
+          << "  model = \"deepseek-v4.1-flash-1017\",\n"
+          << "  upstreamUrl = \"https://api.howtofix.id/v1\",\n"
+          << "  upstreamApiKey = \"sk-test\",\n"
+          << "  upstreamModel = \"deepseek-v4.1-flash-1017\",\n"
+          << "  maxTurns = 12,\n"
+          << "  maxParallelToolCalls = 4,\n"
+          << "  compactThresholdRatio = 0.75,\n"
+          << "  effort = \"high\",\n"
+          << "  autoApprove = false,\n"
+          << "  maxContinuations = 3,\n"
+          << "  maxEmptyRetries = 1,\n"
+          << "  members = {\n"
+          << "    { id = \"router-ops\", role = \"routing\", model = \"router-agent\", upstreamModel = \"deepseek-v4.1-flash-1017\", inboundTags = { \"ai-ops\" } }\n"
+          << "  }\n"
+          << "}\n";
+    }
+    ASSERT_TRUE(mynet::reloadConfig(path, false));
+    const auto &ac = mynet::getAgentConfig();
+    EXPECT_TRUE(ac.enabled);
+    EXPECT_EQ(ac.workspace, "/tmp/ws");
+    EXPECT_EQ(ac.model, "deepseek-v4.1-flash-1017");
+    EXPECT_EQ(ac.upstreamUrl, "https://api.howtofix.id/v1");
+    EXPECT_EQ(ac.upstreamApiKey, "sk-test");
+    EXPECT_EQ(ac.upstreamModel, "deepseek-v4.1-flash-1017");
+    EXPECT_EQ(ac.maxTurns, 12u);
+    EXPECT_EQ(ac.maxParallelToolCalls, 4u);
+    EXPECT_DOUBLE_EQ(ac.compactThresholdRatio, 0.75);
+    EXPECT_EQ(ac.effort, "high");
+    EXPECT_FALSE(ac.autoApprove);
+    EXPECT_EQ(ac.maxContinuations, 3u);
+    EXPECT_EQ(ac.maxEmptyRetries, 1u);
+    ASSERT_EQ(ac.members.size(), 1u);
+    EXPECT_EQ(ac.members[0].id, "router-ops");
+    EXPECT_EQ(ac.members[0].role, "routing");
+    EXPECT_EQ(ac.members[0].model, "router-agent");
+    ASSERT_EQ(ac.members[0].inboundTags.size(), 1u);
+    EXPECT_EQ(ac.members[0].inboundTags[0], "ai-ops");
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
 }
 
 TEST(ConfigLua, HotAndStartupAreBothRepresented)

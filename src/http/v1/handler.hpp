@@ -92,6 +92,7 @@ namespace mynet
              * @brief 流式 Body 数据到达钩子（在 streamingBody_ 开启时由 llhttp cbBody 触发）
              * @param chunk 当前直接指向接收缓冲区的零拷贝数据切片
              */
+            virtual void onHeadersComplete() noexcept {}
             virtual void onBodyChunk([[maybe_unused]] std::string_view chunk) noexcept {}
 
             /**
@@ -147,6 +148,7 @@ namespace mynet
             {
                 return headers_;
             }
+            [[nodiscard]] inline int statusCode() const noexcept { return static_cast<int>(parser_.status_code); }
             [[nodiscard]] inline int httpMajor() const noexcept { return parser_.http_major; }
             [[nodiscard]] inline int httpMinor() const noexcept { return parser_.http_minor; }
             [[nodiscard]] inline bool keepAlive() const noexcept { return llhttp_should_keep_alive(&parser_) != 0; }
@@ -171,6 +173,18 @@ namespace mynet
                     }
                 }
                 return {};
+            }
+
+            void onEof() noexcept override
+            {
+                if constexpr (Mode == HTTP_MODE::RESPONSE)
+                {
+                    const auto err = llhttp_finish(&parser_);
+                    if (err != HPE_OK && err != HPE_PAUSED)
+                    {
+                        onParseError(llhttp_get_error_reason(&parser_));
+                    }
+                }
             }
 
             void onMessageComplete() noexcept override
@@ -377,6 +391,7 @@ namespace mynet
                     self->currentField_.clear();
                     self->currentValue_.clear();
                 }
+                self->onHeadersComplete();
                 return HPE_OK;
             }
 

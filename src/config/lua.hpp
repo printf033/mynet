@@ -98,6 +98,27 @@ namespace mynet
             return true;
         }
 
+        inline bool readDoubleField(lua_State *L, int tableIdx, const char *key, double &out, bool &valid)
+        {
+            lua_getfield(L, tableIdx, key);
+            const int type = lua_type(L, -1);
+            if (type == LUA_TNIL)
+            {
+                lua_pop(L, 1);
+                return false;
+            }
+            if (type != LUA_TNUMBER)
+            {
+                printError("field '{}' expected number, got {}", key, lua_typename(L, type));
+                valid = false;
+                lua_pop(L, 1);
+                return false;
+            }
+            out = static_cast<double>(lua_tonumber(L, -1));
+            lua_pop(L, 1);
+            return true;
+        }
+
         inline bool readBoolField(lua_State *L, int tableIdx, const char *key, bool &out, bool &valid)
         {
             lua_getfield(L, tableIdx, key);
@@ -1012,11 +1033,14 @@ namespace mynet
                         const lua_Integer v = clampValue<lua_Integer>(num, 0, 65535);
                         inCfg.port = static_cast<uint16_t>(v);
                     }
-                    if (readStringField(L, itemIdx, "username", s, valid))
+                    if (readStringField(L, itemIdx, "username", s, valid) ||
+                        readStringField(L, itemIdx, "model", s, valid))
                     {
                         inCfg.username = std::move(s);
                     }
-                    if (readStringField(L, itemIdx, "password", s, valid))
+                    if (readStringField(L, itemIdx, "password", s, valid) ||
+                        readStringField(L, itemIdx, "apiKey", s, valid) ||
+                        readStringField(L, itemIdx, "api_key", s, valid))
                     {
                         inCfg.password = std::move(s);
                     }
@@ -1047,6 +1071,11 @@ namespace mynet
                     }
 
                     loadTransportSection(L, itemIdx, inCfg.transport, valid);
+                    if (readStringField(L, itemIdx, "basePath", s, valid) ||
+                        readStringField(L, itemIdx, "base_path", s, valid))
+                    {
+                        inCfg.transport.path = std::move(s);
+                    }
                     inbounds.push_back(std::move(inCfg));
                 }
                 lua_pop(L, 1);
@@ -1096,11 +1125,14 @@ namespace mynet
                         const lua_Integer v = clampValue<lua_Integer>(num, 0, 65535);
                         outCfg.port = static_cast<uint16_t>(v);
                     }
-                    if (readStringField(L, itemIdx, "username", s, valid))
+                    if (readStringField(L, itemIdx, "username", s, valid) ||
+                        readStringField(L, itemIdx, "model", s, valid))
                     {
                         outCfg.username = std::move(s);
                     }
-                    if (readStringField(L, itemIdx, "password", s, valid))
+                    if (readStringField(L, itemIdx, "password", s, valid) ||
+                        readStringField(L, itemIdx, "apiKey", s, valid) ||
+                        readStringField(L, itemIdx, "api_key", s, valid))
                     {
                         outCfg.password = std::move(s);
                     }
@@ -1179,6 +1211,11 @@ namespace mynet
                     }
                     lua_pop(L, 1);
 
+                    if (readStringField(L, itemIdx, "basePath", s, valid) ||
+                        readStringField(L, itemIdx, "base_path", s, valid))
+                    {
+                        outCfg.transport.path = std::move(s);
+                    }
                     outbounds.push_back(std::move(outCfg));
                 }
                 lua_pop(L, 1);
@@ -1244,6 +1281,100 @@ namespace mynet
             readStringField(L, idx, "geoIpPath", cfg.geoIpPath, valid);
             readStringField(L, idx, "geoSitePath", cfg.geoSitePath, valid);
             readBoolField(L, idx, "autoReload", cfg.autoReload, valid);
+            return valid;
+        }
+
+        inline bool loadAgentSection(lua_State *L, int idx, AgentConfig &cfg)
+        {
+            bool valid = true;
+            readBoolField(L, idx, "enabled", cfg.enabled, valid);
+            readStringField(L, idx, "workspace", cfg.workspace, valid);
+            readStringField(L, idx, "apiKey", cfg.apiKey, valid);
+            readStringField(L, idx, "model", cfg.model, valid);
+            readStringField(L, idx, "upstreamUrl", cfg.upstreamUrl, valid);
+            readStringField(L, idx, "upstreamApiKey", cfg.upstreamApiKey, valid);
+            readStringField(L, idx, "upstreamModel", cfg.upstreamModel, valid);
+            readStringField(L, idx, "systemPrompt", cfg.systemPrompt, valid);
+
+            lua_Integer v = 0;
+            if (readNumberField(L, idx, "maxTurns", v, valid))
+                cfg.maxTurns = static_cast<size_t>(clampValue<lua_Integer>(v, 1, 256));
+            if (readNumberField(L, idx, "maxParallelToolCalls", v, valid))
+                cfg.maxParallelToolCalls = static_cast<size_t>(clampValue<lua_Integer>(v, 1, 64));
+            if (readNumberField(L, idx, "maxContextTokens", v, valid))
+                cfg.maxContextTokens = static_cast<size_t>(clampValue<lua_Integer>(v, 1024, 2000000));
+            double d = 0.0;
+            if (readDoubleField(L, idx, "compactThresholdRatio", d, valid))
+                cfg.compactThresholdRatio = std::clamp(d, 0.1, 0.99);
+            if (readNumberField(L, idx, "keepRecentMessages", v, valid))
+                cfg.keepRecentMessages = static_cast<size_t>(clampValue<lua_Integer>(v, 1, 128));
+            if (readNumberField(L, idx, "toolSpilloverLimit", v, valid))
+                cfg.toolSpilloverLimit = static_cast<size_t>(clampValue<lua_Integer>(v, 1024, 1048576));
+            if (readNumberField(L, idx, "bashTimeoutMs", v, valid))
+                cfg.bashTimeoutMs = static_cast<int>(clampValue<lua_Integer>(v, 100, 600000));
+            if (readNumberField(L, idx, "modelTimeoutMs", v, valid))
+                cfg.modelTimeoutMs = static_cast<int>(clampValue<lua_Integer>(v, 100, 600000));
+            if (readNumberField(L, idx, "maxTokens", v, valid))
+                cfg.maxTokens = static_cast<uint32_t>(clampValue<lua_Integer>(v, 0, 1048576));
+
+            readStringField(L, idx, "effort", cfg.effort, valid);
+            readBoolField(L, idx, "autoApprove", cfg.autoApprove, valid);
+            readBoolField(L, idx, "enableStreaming", cfg.enableStreaming, valid);
+            readBoolField(L, idx, "enableCompaction", cfg.enableCompaction, valid);
+            readBoolField(L, idx, "enableRepeatGuard", cfg.enableRepeatGuard, valid);
+            readBoolField(L, idx, "enablePrefixStability", cfg.enablePrefixStability, valid);
+            if (readNumberField(L, idx, "maxContinuations", v, valid))
+                cfg.maxContinuations = static_cast<size_t>(clampValue<lua_Integer>(v, 0, 32));
+            if (readNumberField(L, idx, "maxEmptyRetries", v, valid))
+                cfg.maxEmptyRetries = static_cast<size_t>(clampValue<lua_Integer>(v, 0, 16));
+
+            lua_getfield(L, idx, "members");
+            if (lua_istable(L, -1))
+            {
+                const int arrIdx = lua_gettop(L);
+                const size_t n = tableLength(L, arrIdx);
+                for (size_t i = 1; i <= n; ++i)
+                {
+                    lua_rawgeti(L, arrIdx, static_cast<int>(i));
+                    if (lua_istable(L, -1))
+                    {
+                        const int mIdx = lua_gettop(L);
+                        AgentMemberConfig m;
+                        readStringField(L, mIdx, "id", m.id, valid);
+                        readStringField(L, mIdx, "role", m.role, valid);
+                        readBoolField(L, mIdx, "enabled", m.enabled, valid);
+                        readStringField(L, mIdx, "workspace", m.workspace, valid);
+                        readStringField(L, mIdx, "apiKey", m.apiKey, valid);
+                        readStringField(L, mIdx, "model", m.model, valid);
+                        readStringField(L, mIdx, "upstreamUrl", m.upstreamUrl, valid);
+                        readStringField(L, mIdx, "upstreamApiKey", m.upstreamApiKey, valid);
+                        readStringField(L, mIdx, "upstreamModel", m.upstreamModel, valid);
+                        readStringField(L, mIdx, "systemPrompt", m.systemPrompt, valid);
+                        lua_Integer mt = 0;
+                        if (readNumberField(L, mIdx, "maxTurns", mt, valid))
+                            m.maxTurns = static_cast<size_t>(clampValue<lua_Integer>(mt, 1, 256));
+                        readStringField(L, mIdx, "effort", m.effort, valid);
+                        readStringList(L, mIdx, "inboundTags", m.inboundTags, valid);
+                        readStringList(L, mIdx, "modelAliases", m.modelAliases, valid);
+                        if (!m.id.empty())
+                        {
+                            cfg.members.push_back(std::move(m));
+                        }
+                    }
+                    else
+                    {
+                        printError("agent.members[{}] must be a table", i);
+                        valid = false;
+                    }
+                    lua_pop(L, 1);
+                }
+            }
+            else if (!lua_isnil(L, -1))
+            {
+                printError("field 'members' expected table, got {}", lua_typename(L, lua_type(L, -1)));
+                valid = false;
+            }
+            lua_pop(L, 1);
             return valid;
         }
 
@@ -1606,6 +1737,22 @@ namespace mynet
         else if (lua_type(L, -1) != LUA_TNIL)
         {
             detail::printError("global 'controller' must be a table");
+            valid = false;
+        }
+        lua_pop(L, 1);
+
+        lua_getglobal(L, "agent");
+        if (lua_istable(L, -1))
+        {
+            const int idx = lua_gettop(L);
+            if (!detail::loadAgentSection(L, idx, newCfg.agent))
+            {
+                valid = false;
+            }
+        }
+        else if (lua_type(L, -1) != LUA_TNIL)
+        {
+            detail::printError("global 'agent' must be a table");
             valid = false;
         }
         lua_pop(L, 1);

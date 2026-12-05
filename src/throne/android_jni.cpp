@@ -15,7 +15,7 @@ constexpr const char *kLogTag = "mynetd-jni";
 
 struct AndroidRuntimeState {
     std::mutex mu;
-    std::shared_ptr<mynet::Core> core;
+    std::shared_ptr<mynet::Core<>> core;
     std::string workDir;
     std::string cacheDir;
     bool running{false};
@@ -93,7 +93,7 @@ Java_io_throneproj_mobile_NativeBridge_nativeStart(
         return -1;
     }
 
-    auto core = std::make_shared<mynet::Core>();
+    auto core = std::make_shared<mynet::Core<>>();
     core->applyConfig(*parsed);
 
     if (auto res = core->start(); !res) {

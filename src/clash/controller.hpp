@@ -39,10 +39,11 @@
 namespace mynet::clash
 {
 
+    template <typename CoreT = Core<>>
     class Controller
     {
     private:
-        Core *core_{nullptr};
+        CoreT *core_{nullptr};
         std::string listenHost_{"127.0.0.1"};
         uint16_t listenPort_{9090};
         std::string secret_{};
@@ -51,7 +52,8 @@ namespace mynet::clash
         std::unique_ptr<std::thread> workerThread_{nullptr};
 
     public:
-        explicit Controller(Core *core, std::string host = "127.0.0.1", uint16_t port = 9090, std::string secret = "")
+        explicit Controller(CoreT *core, std::string host = "127.0.0.1", uint16_t port = 9090,
+                            std::string secret = "")
             : core_(core),
               listenHost_(std::move(host)),
               listenPort_(port),
@@ -59,7 +61,7 @@ namespace mynet::clash
         {
         }
 
-        explicit Controller(Core *core, const ControllerConfig &cfg)
+        explicit Controller(CoreT *core, const ControllerConfig &cfg)
             : Controller(core, cfg.host, cfg.port, cfg.secret)
         {
         }
@@ -260,6 +262,27 @@ namespace mynet::clash
             else if (path == "/connections")
             {
                 sendHttpResponse(clientFd, parser, 200, "application/json", handleConnections());
+            }
+            else if (path == "/agents")
+            {
+                sendHttpResponse(clientFd, parser, 200, "application/json", handleAgents());
+            }
+            else if (path == "/agent/sessions")
+            {
+                sendHttpResponse(clientFd, parser, 200, "application/json", handleAgentSessions());
+            }
+            else if (path == "/agent/events")
+            {
+                const std::string_view accept = parser.headerValue("Accept");
+                if (accept.find("text/event-stream") != std::string_view::npos ||
+                    query.find("stream=true") != std::string_view::npos)
+                {
+                    streamAgentEventsSse(clientFd, query);
+                }
+                else
+                {
+                    sendHttpResponse(clientFd, parser, 200, "application/json", handleAgentEvents(query));
+                }
             }
             else
             {
@@ -536,14 +559,121 @@ namespace mynet::clash
         {
             uint64_t up = 0;
             uint64_t down = 0;
+            std::vector<std::shared_ptr<ForwarderStreamSession>> activeSessions;
             if (core_ != nullptr)
             {
                 up = core_->totalBytesUp();
                 down = core_->totalBytesDown();
+                if (auto fwd = core_->forwarder())
+                {
+                    activeSessions = fwd->streamSessions();
+                }
             }
             std::ostringstream ss;
-            ss << R"({"downloadTotal":)" << down << R"(,"uploadTotal":)" << up << R"(,"connections":[]})";
+            ss << R"({"downloadTotal":)" << down << R"(,"uploadTotal":)" << up << R"(,"connections":[)";
+            bool first = true;
+            for (const auto &s : activeSessions)
+            {
+                if (s == nullptr || s->isClosed())
+                {
+                    continue;
+                }
+                if (!first)
+                {
+                    ss << ',';
+                }
+                first = false;
+                ss << R"({"id":")" << s->id() << R"(","upload":)" << s->stats().bytesUp
+                   << R"(,"download":)" << s->stats().bytesDown
+                   << R"(,"chains":[)" << json::quote(s->outboundTag().empty() ? "direct" : s->outboundTag()) << "]"
+                   << R"(,"rule":)" << json::quote(s->outboundTag())
+                   << R"(,"metadata":{"network":"tcp","host":)" << json::quote(s->target().host)
+                   << R"(,"destinationPort":")" << s->target().port << R"("}})";
+            }
+            ss << "]}";
             return ss.str();
+        }
+
+        [[nodiscard]] std::string handleAgents() const
+        {
+            if (core_ == nullptr || core_->agentGroup() == nullptr)
+            {
+                return R"({"enabled":false,"defaultAgent":"default","agents":[]})";
+            }
+            return core_->agentGroup()->snapshotAgentsJson();
+        }
+
+        [[nodiscard]] std::string handleAgentSessions() const
+        {
+            if (core_ == nullptr || core_->agentGroup() == nullptr)
+            {
+                return R"({"sessions":[]})";
+            }
+            return core_->agentGroup()->snapshotRunsJson();
+        }
+
+        [[nodiscard]] static inline uint64_t parseSinceQuery(std::string_view query) noexcept
+        {
+            const size_t pos = query.find("since=");
+            if (pos == std::string_view::npos)
+            {
+                return 0;
+            }
+            uint64_t val = 0;
+            for (size_t i = pos + 6; i < query.size() && query[i] >= '0' && query[i] <= '9'; ++i)
+            {
+                val = val * 10 + static_cast<uint64_t>(query[i] - '0');
+            }
+            return val;
+        }
+
+        [[nodiscard]] std::string handleAgentEvents(std::string_view query) const
+        {
+            if (core_ == nullptr || core_->agentGroup() == nullptr)
+            {
+                return R"({"latestSeq":0,"events":[]})";
+            }
+            return core_->agentGroup()->snapshotEventsJson(parseSinceQuery(query));
+        }
+
+        void streamAgentEventsSse(int clientFd, std::string_view query) const
+        {
+            std::string head = "HTTP/1.1 200 OK\r\n"
+                               "Content-Type: text/event-stream\r\n"
+                               "Cache-Control: no-cache\r\n"
+                               "Access-Control-Allow-Origin: *\r\n"
+                               "Connection: close\r\n\r\n";
+            if (::send(clientFd, head.data(), head.size(), MSG_NOSIGNAL) <= 0)
+            {
+                return;
+            }
+            if (core_ == nullptr || core_->agentGroup() == nullptr)
+            {
+                return;
+            }
+            uint64_t cursor = parseSinceQuery(query);
+            for (int iter = 0; iter < 50 && running_.load(std::memory_order_acquire); ++iter)
+            {
+                const std::string snap = core_->agentGroup()->snapshotEventsJson(cursor);
+                if (auto parsed = json::parse(snap); parsed.has_value())
+                {
+                    const uint64_t latest = static_cast<uint64_t>(std::max<int64_t>(0, (*parsed)["latestSeq"].asInt(0)));
+                    if (latest > cursor)
+                    {
+                        cursor = latest;
+                        std::string frame = "data: " + snap + "\n\n";
+                        if (::send(clientFd, frame.data(), frame.size(), MSG_NOSIGNAL) <= 0)
+                        {
+                            return;
+                        }
+                        if (query.find("once=true") != std::string_view::npos)
+                        {
+                            return;
+                        }
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
         }
     };
 

@@ -556,6 +556,60 @@ namespace mynet
     };
 
     /**
+     * @brief 核内多 Agent 协作组中单个命名成员配置
+     */
+    struct AgentMemberConfig
+    {
+        std::string id{};
+        std::string role{};
+        bool enabled = true;
+        std::string workspace{};
+        std::string apiKey{};
+        std::string model{};
+        std::string upstreamUrl{};
+        std::string upstreamApiKey{};
+        std::string upstreamModel{};
+        std::string systemPrompt{};
+        size_t maxTurns = 0;
+        std::string effort{};
+        std::vector<std::string> inboundTags{};
+        std::vector<std::string> modelAliases{};
+    };
+
+    /**
+     * @brief 核内 AI Agent 运行时与安全策略配置
+     */
+    struct AgentConfig
+    {
+        bool enabled = true;
+        std::string workspace = ".";
+        std::string apiKey{};
+        std::string model = "mynet-agent";
+        std::string upstreamUrl{};
+        std::string upstreamApiKey{};
+        std::string upstreamModel{};
+        std::string systemPrompt{};
+        size_t maxTurns = 24;
+        size_t maxParallelToolCalls = 8;
+        size_t maxContextTokens = 64000;
+        double compactThresholdRatio = 0.80;
+        size_t keepRecentMessages = 8;
+        size_t toolSpilloverLimit = 32768;
+        int bashTimeoutMs = 30000;
+        int modelTimeoutMs = 120000;
+        uint32_t maxTokens = 0;
+        std::string effort = "auto";
+        bool autoApprove = true;
+        bool enableStreaming = true;
+        bool enableCompaction = true;
+        bool enableRepeatGuard = true;
+        bool enablePrefixStability = true;
+        size_t maxContinuations = 2;
+        size_t maxEmptyRetries = 2;
+        std::vector<AgentMemberConfig> members{};
+    };
+
+    /**
      * @brief mynet 全局综合网络配置
      */
     struct MynetConfig
@@ -577,6 +631,7 @@ namespace mynet
         FakeIPConfig fakeip{};
         GeoConfig geo{};
         ControllerConfig controller{};
+        AgentConfig agent{};
         std::vector<InboundConfig> inbounds{};
         std::vector<OutboundConfig> outbounds{};
     };
@@ -714,6 +769,33 @@ namespace mynet
         {"controller.host", ReloadMode::Startup},
         {"controller.port", ReloadMode::Startup},
         {"controller.secret", ReloadMode::Startup},
+        // ---- agent ----
+        {"agent.enabled", ReloadMode::Hot},
+        {"agent.workspace", ReloadMode::Hot},
+        {"agent.apiKey", ReloadMode::Hot},
+        {"agent.model", ReloadMode::Hot},
+        {"agent.upstreamUrl", ReloadMode::Hot},
+        {"agent.upstreamApiKey", ReloadMode::Hot},
+        {"agent.upstreamModel", ReloadMode::Hot},
+        {"agent.systemPrompt", ReloadMode::Hot},
+        {"agent.maxTurns", ReloadMode::Hot},
+        {"agent.maxParallelToolCalls", ReloadMode::Hot},
+        {"agent.maxContextTokens", ReloadMode::Hot},
+        {"agent.compactThresholdRatio", ReloadMode::Hot},
+        {"agent.keepRecentMessages", ReloadMode::Hot},
+        {"agent.toolSpilloverLimit", ReloadMode::Hot},
+        {"agent.bashTimeoutMs", ReloadMode::Hot},
+        {"agent.modelTimeoutMs", ReloadMode::Hot},
+        {"agent.maxTokens", ReloadMode::Hot},
+        {"agent.effort", ReloadMode::Hot},
+        {"agent.autoApprove", ReloadMode::Hot},
+        {"agent.enableStreaming", ReloadMode::Hot},
+        {"agent.enableCompaction", ReloadMode::Hot},
+        {"agent.enableRepeatGuard", ReloadMode::Hot},
+        {"agent.enablePrefixStability", ReloadMode::Hot},
+        {"agent.maxContinuations", ReloadMode::Hot},
+        {"agent.maxEmptyRetries", ReloadMode::Hot},
+        {"agent.members", ReloadMode::Hot},
     };
 
     /**
@@ -896,6 +978,15 @@ namespace mynet
     [[nodiscard]] inline bool validControllerConfig(const ControllerConfig &cfg) noexcept
     {
         return !cfg.host.empty();
+    }
+
+    /**
+     * @brief 校验 Agent 运行时配置是否合法
+     */
+    [[nodiscard]] inline bool validAgentConfig(const AgentConfig &cfg) noexcept
+    {
+        return cfg.maxTurns >= 1 && cfg.maxParallelToolCalls >= 1 && cfg.bashTimeoutMs >= 100 &&
+               cfg.modelTimeoutMs >= 100;
     }
 
     /**
@@ -1125,6 +1216,15 @@ namespace mynet
     }
 
     /**
+     * @brief 获取当前全局 Agent 运行时配置的无锁快照
+     */
+    [[nodiscard]] inline const AgentConfig &getAgentConfig() noexcept
+    {
+        thread_local MynetConfigSnapshot snapshot(MynetConfigHolder::getInstance());
+        return snapshot.refConfig().agent;
+    }
+
+    /**
      * @brief 获取当前全局入站监听节点列表的无锁快照
      */
     [[nodiscard]] inline const std::vector<InboundConfig> &getInboundsConfig() noexcept
@@ -1344,6 +1444,17 @@ namespace mynet
         contract_assert(validControllerConfig(cfg));
         auto mynetCfg = getMynetConfig();
         mynetCfg.controller = std::move(cfg);
+        publishMynetConfig(std::move(mynetCfg));
+    }
+
+    /**
+     * @brief 原子发布新的 Agent 运行时配置
+     */
+    inline void publishAgentConfig(AgentConfig cfg)
+    {
+        contract_assert(validAgentConfig(cfg));
+        auto mynetCfg = getMynetConfig();
+        mynetCfg.agent = std::move(cfg);
         publishMynetConfig(std::move(mynetCfg));
     }
 

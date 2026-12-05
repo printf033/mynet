@@ -996,3 +996,134 @@ TEST(CoreIntegration, DnsReverseCacheFallbackForOpaqueTraffic)
     EXPECT_EQ(res.outboundTag, "block");
     EXPECT_EQ(res.sniffedDomain, "api.ech-secret.org");
 }
+
+TEST(CoreIntegration, CoreOwnsReactorAndRunsAcceptorsEndToEnd)
+{
+    // 1. 启动本地回环目标服务端（接收并回显）
+    int targetListenFd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    ASSERT_GE(targetListenFd, 0);
+    int opt = 1;
+    ::setsockopt(targetListenFd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    sockaddr_in targetAddr{};
+    targetAddr.sin_family = AF_INET;
+    targetAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    targetAddr.sin_port = 0;
+    ASSERT_EQ(::bind(targetListenFd, reinterpret_cast<sockaddr *>(&targetAddr), sizeof(targetAddr)), 0);
+    ASSERT_EQ(::listen(targetListenFd, 4), 0);
+    socklen_t tlen = sizeof(targetAddr);
+    ASSERT_EQ(::getsockname(targetListenFd, reinterpret_cast<sockaddr *>(&targetAddr), &tlen), 0);
+    const uint16_t targetPort = ntohs(targetAddr.sin_port);
+
+    // 2. 配置 Core：使用内置 Reactor，注册一个 port=0 的 mixed 入站
+    MynetConfig cfg;
+    cfg.server.engine = "reactor";
+    InboundConfig inCfg;
+    inCfg.tag = "mixed-in";
+    inCfg.protocol = "mixed";
+    inCfg.host = "127.0.0.1";
+    inCfg.port = 0;
+    cfg.inbounds.push_back(inCfg);
+
+    Core core(cfg);
+    ASSERT_TRUE(core.start().has_value());
+    ASSERT_EQ(core.acceptors().acceptors().size(), 1u);
+    const uint16_t proxyPort = core.acceptors().acceptors()[0]->port();
+    ASSERT_GT(proxyPort, 0);
+
+    std::atomic<bool> echoDone{false};
+    std::string echoedData;
+
+    // 在 Core 自带 Reactor 上注册目标服务端 watch 与客户端测试任务
+    core.engine().loop().runInLoop(
+        [&]()
+        {
+            // 接受目标服务端连接并回显
+            [[maybe_unused]] bool w1 = core.engine().loop().addWatch(
+                targetListenFd, EPOLLIN,
+                [&](uint32_t)
+                {
+                    sockaddr_in peer{};
+                    socklen_t plen = sizeof(peer);
+                    int sfd = ::accept4(targetListenFd, reinterpret_cast<sockaddr *>(&peer), &plen,
+                                        SOCK_NONBLOCK | SOCK_CLOEXEC);
+                    if (sfd >= 0)
+                    {
+                        [[maybe_unused]] bool w2 = core.engine().loop().addWatch(
+                            sfd, EPOLLIN,
+                            [&, sfd](uint32_t)
+                            {
+                                char buf[256];
+                                ssize_t n = ::recv(sfd, buf, sizeof(buf), 0);
+                                if (n > 0)
+                                {
+                                    (void)::send(sfd, buf, static_cast<size_t>(n), MSG_NOSIGNAL);
+                                }
+                                else if (n == 0)
+                                {
+                                    core.engine().loop().delWatch(sfd);
+                                    ::close(sfd);
+                                }
+                            });
+                    }
+                });
+        });
+
+    core.engine().loop().runAfter(std::chrono::milliseconds(1500), [&]() { core.quit(); });
+
+    std::thread clientThread(
+        [&]()
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            int cfd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            if (cfd < 0)
+                return;
+            sockaddr_in paddr{};
+            paddr.sin_family = AF_INET;
+            paddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            paddr.sin_port = htons(proxyPort);
+            if (::connect(cfd, reinterpret_cast<sockaddr *>(&paddr), sizeof(paddr)) == 0)
+            {
+                // SOCKS5 greeting: version 5, 1 method, no-auth (0)
+                const uint8_t greeting[3] = {0x05, 0x01, 0x00};
+                (void)::send(cfd, greeting, sizeof(greeting), 0);
+                uint8_t methodResp[2]{};
+                if (::recv(cfd, methodResp, sizeof(methodResp), 0) == 2 && methodResp[1] == 0x00)
+                {
+                    // SOCKS5 CONNECT 127.0.0.1:targetPort
+                    uint8_t req[10] = {0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1,
+                                       static_cast<uint8_t>((targetPort >> 8) & 0xff),
+                                       static_cast<uint8_t>(targetPort & 0xff)};
+                    (void)::send(cfd, req, sizeof(req), 0);
+                    uint8_t rep[10]{};
+                    if (::recv(cfd, rep, sizeof(rep), 0) == 10 && rep[1] == 0x00)
+                    {
+                        constexpr char kMsg[] = "hello-core-reactor";
+                        (void)::send(cfd, kMsg, sizeof(kMsg) - 1, 0);
+                        char rbuf[64]{};
+                        ssize_t rn = ::recv(cfd, rbuf, sizeof(rbuf), 0);
+                        if (rn > 0)
+                        {
+                            echoedData.assign(rbuf, static_cast<size_t>(rn));
+                            echoDone.store(true, std::memory_order_release);
+                        }
+                    }
+                }
+            }
+            ::close(cfd);
+            core.quit();
+        });
+
+    EXPECT_TRUE(core.run().has_value());
+    clientThread.join();
+    core.engine().loop().delWatch(targetListenFd);
+    ::close(targetListenFd);
+    core.stop();
+
+    EXPECT_TRUE(echoDone.load(std::memory_order_acquire));
+    EXPECT_EQ(echoedData, "hello-core-reactor");
+
+#if defined(MYNET_ENABLE_URING)
+    static_assert(std::is_same_v<Core<Proactor>::Engine, Proactor<>>);
+    static_assert(std::is_same_v<Core<Reactor>::Engine, Reactor<>>);
+#endif
+}

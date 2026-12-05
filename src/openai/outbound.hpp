@@ -1,0 +1,192 @@
+#pragma once
+
+#include "../connection.hpp"
+#include "../dialerManager.hpp"
+#include "../http/client.hpp"
+#include "../reactor.hpp"
+#include "openai.hpp"
+
+#include <chrono>
+#include <cstdlib>
+#include <memory>
+#include <mutex>
+#include <stop_token>
+#include <string>
+#include <string_view>
+#include <utility>
+
+namespace mynet
+{
+
+    /**
+     * @brief OpenAI 兼容协议出站拨号器 (DialerOpenAi / OutboundOpenAi)
+     *
+     * 与 DialerVless / DialerHttp 对等：
+     *  - 复用 Dialer/Connector 完成非阻塞 TCP 建连、SO_MARK / bindInterface / StickyIpCache；
+     *  - 复用 TransportPipeline (TlsTransport) 完成 HTTPS/TLS 握手；
+     *  - 复用 HandlerOutboundOpenAi (HandlerHttp<RESPONSE> + llhttp + SseDecoder) 与 Reactor<>
+     *    实现流式与非流式 Chat Completions 调用。
+     */
+    class DialerOpenAi : public Dialer
+    {
+    private:
+        std::string serverHost_{};
+        uint16_t serverPort_{443};
+        std::string basePath_{std::string(openai::kDefaultBasePath)};
+        std::string apiKey_{};
+        std::string defaultModel_{std::string(openai::kDefaultModel)};
+        http::ClientLoopHooks loopHooks_{};
+
+    public:
+        DialerOpenAi(std::string tag, std::string serverHost, uint16_t serverPort, std::string apiKey = "",
+                     std::string defaultModel = std::string(openai::kDefaultModel),
+                     std::string basePath = std::string(openai::kDefaultBasePath), DialerOptions options = {})
+            : Dialer(std::move(tag), "openai", std::move(options)),
+              serverHost_(std::move(serverHost)),
+              serverPort_(serverPort == 0 ? 443 : serverPort),
+              basePath_(basePath.empty() ? std::string(openai::kDefaultBasePath) : std::move(basePath)),
+              apiKey_(std::move(apiKey)),
+              defaultModel_(defaultModel.empty() ? std::string(openai::kDefaultModel) : std::move(defaultModel))
+        {
+            while (basePath_.size() > 1 && basePath_.back() == '/')
+            {
+                basePath_.pop_back();
+            }
+            if (serverPort_ == 443)
+            {
+                transportConfig_.enableTls = true;
+                transportConfig_.sni = serverHost_;
+            }
+        }
+
+        /**
+         * @brief 从 URL（如 https://api.openai.com/v1 或 http://127.0.0.1:8080/v1）构造拨号器
+         */
+        [[nodiscard]] static Result<std::shared_ptr<DialerOpenAi>>
+        fromUrl(std::string tag, std::string_view baseUrl, std::string apiKey = "",
+                std::string defaultModel = std::string(openai::kDefaultModel), DialerOptions options = {})
+        {
+            auto parsed = http::parseHttpUrl(baseUrl);
+            if (!parsed)
+            {
+                return std::unexpected(ERR::ADDR_INVALID);
+            }
+            std::string bp = parsed->path;
+            while (bp.size() > 1 && bp.back() == '/')
+            {
+                bp.pop_back();
+            }
+            if (bp.empty())
+            {
+                bp = "/";
+            }
+            auto dl = std::make_shared<DialerOpenAi>(std::move(tag), parsed->host, parsed->port, std::move(apiKey),
+                                                     std::move(defaultModel), std::move(bp), std::move(options));
+            transport::TransportConfig tCfg = dl->transportConfig();
+            tCfg.enableTls = parsed->https;
+            if (parsed->https && tCfg.sni.empty())
+            {
+                tCfg.sni = parsed->host;
+            }
+            dl->setTransportConfig(std::move(tCfg));
+            return dl;
+        }
+
+        [[nodiscard]] std::string_view serverHost() const noexcept override { return serverHost_; }
+        [[nodiscard]] uint16_t serverPort() const noexcept override { return serverPort_; }
+        [[nodiscard]] std::string_view basePath() const noexcept { return basePath_; }
+        [[nodiscard]] std::string_view apiKey() const noexcept { return apiKey_; }
+        [[nodiscard]] std::string_view defaultModel() const noexcept { return defaultModel_; }
+
+        inline void setApiKey(std::string apiKey) { apiKey_ = std::move(apiKey); }
+        inline void setDefaultModel(std::string model) { defaultModel_ = std::move(model); }
+        inline void setLoopHooks(http::ClientLoopHooks hooks) { loopHooks_ = std::move(hooks); }
+        [[nodiscard]] inline const http::ClientLoopHooks &loopHooks() const noexcept { return loopHooks_; }
+        inline void setBasePath(std::string basePath)
+        {
+            basePath_ = basePath.empty() ? std::string(openai::kDefaultBasePath) : std::move(basePath);
+            while (basePath_.size() > 1 && basePath_.back() == '/')
+            {
+                basePath_.pop_back();
+            }
+        }
+
+        Result<OutboundDialResult> dialForwarder(const Address &target, DialContext ctx = {}) override
+        {
+            return dialForwarderHelper<handler::HandlerOutboundOpenAi>(serverHost_, serverPort_, target, ctx);
+        }
+
+        Result<int> dialDatagram(const Address &target) override
+        {
+            (void)target;
+            return std::unexpected(ERR::CONNECT_FAILED);
+        }
+
+        /**
+         * @brief 通过 mynet 连接与协议栈向 OpenAI 兼容上游发起一次 Chat Completions 调用（支持实时 SSE 流式）
+         */
+        [[nodiscard]] openai::ChatCompletionOutcome
+        dialChat(openai::ChatCompletionRequest req,
+                 handler::HandlerOutboundOpenAi::DeltaCallback onDelta = nullptr,
+                 std::stop_token stopToken = {},
+                 std::chrono::milliseconds timeout = std::chrono::seconds(120))
+        {
+            openai::ChatCompletionOutcome errOut;
+            if (serverHost_.empty() || serverPort_ == 0)
+            {
+                errOut.error = "OpenAI upstream host/port is not configured";
+                return errOut;
+            }
+            if (stopToken.stop_requested())
+            {
+                errOut.error = "request cancelled";
+                return errOut;
+            }
+            if (req.model.empty())
+            {
+                req.model = defaultModel_;
+            }
+
+            const Address target = Address::fromHostPort(serverHost_, serverPort_);
+            int dialFd = -1;
+            sockaddr_in peerAddr{};
+            if (!loopHooks_.canLaunchForwardSession())
+            {
+                auto dialRes = dialTcp(serverHost_, serverPort_);
+                if (!dialRes)
+                {
+                    errOut.error = "cannot connect to " + serverHost_ + ":" + std::to_string(serverPort_);
+                    return errOut;
+                }
+                dialFd = dialRes->fd;
+                peerAddr = dialRes->peerAddr;
+            }
+
+            auto state = std::make_shared<handler::HandlerOutboundOpenAi::SharedState>();
+            auto wait = std::make_shared<http::ClientWaitBlock>();
+
+            auto h = std::make_unique<handler::HandlerOutboundOpenAi>(
+                serverHost_, serverPort_, basePath_, apiKey_, std::move(req), target, state, std::move(onDelta),
+                [wait](openai::ChatCompletionOutcome)
+                {
+                    std::function<void()> notify;
+                    {
+                        std::lock_guard<std::mutex> lk(wait->mu);
+                        notify = wait->onDoneNotify;
+                    }
+                    if (notify)
+                    {
+                        notify();
+                    }
+                });
+
+            const bool useTransport =
+                transportConfig_.enableTls || transportConfig_.type != transport::TransportType::TCP;
+            http::runClientHandlerOnEngine(dialFd, peerAddr, std::move(h), state, state->outcome.error,
+                                           useTransport ? &transportConfig_ : nullptr, serverHost_, loopHooks_, wait,
+                                           timeout, stopToken, "incomplete OpenAI response");
+            return std::move(state->outcome);
+        }
+    };
+
+} // namespace mynet

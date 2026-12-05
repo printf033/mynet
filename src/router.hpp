@@ -606,6 +606,31 @@ namespace mynet
         }
 
         /**
+         * @brief 按索引删除单条策略分流规则
+         */
+        inline bool removeRuleAt(size_t index)
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (index >= rules_.size())
+            {
+                return false;
+            }
+            domainMatchCache_.clear();
+            rules_.erase(rules_.begin() + static_cast<std::ptrdiff_t>(index));
+            bool anyProc = false;
+            for (const auto &r : rules_)
+            {
+                if (!r.processName.empty())
+                {
+                    anyProc = true;
+                    break;
+                }
+            }
+            hasProcessRules_.store(anyProc, std::memory_order_release);
+            return true;
+        }
+
+        /**
          * @brief 清空全部规则
          */
         inline void clearRules()

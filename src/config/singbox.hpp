@@ -328,6 +328,14 @@ namespace mynet::config::singbox
                     {
                         inCfg.password = inObj["password"].asString();
                     }
+                    else if (inObj.contains("api_key"))
+                    {
+                        inCfg.password = inObj["api_key"].asString();
+                    }
+                    if (inObj.contains("model") && inCfg.username.empty())
+                    {
+                        inCfg.username = inObj["model"].asString();
+                    }
                     if (inObj.contains("method") && inCfg.username.empty())
                     {
                         inCfg.username = inObj["method"].asString();
@@ -363,6 +371,10 @@ namespace mynet::config::singbox
                     }
 
                     parseSingBoxTransport(inObj, inCfg.transport);
+                    if (inObj.contains("base_path") && inCfg.transport.path.empty())
+                    {
+                        inCfg.transport.path = inObj["base_path"].asString();
+                    }
                     cfg.inbounds.push_back(std::move(inCfg));
                 }
             }
@@ -447,7 +459,11 @@ namespace mynet::config::singbox
                     outCfg.host = outObj["server"].asString();
                     outCfg.port = static_cast<uint16_t>(outObj["server_port"].asInt(0));
                     outCfg.username = outObj["username"].asString();
+                    if (outCfg.username.empty() && outObj.contains("model"))
+                        outCfg.username = outObj["model"].asString();
                     outCfg.password = outObj["password"].asString();
+                    if (outCfg.password.empty() && outObj.contains("api_key"))
+                        outCfg.password = outObj["api_key"].asString();
                     outCfg.uuid = outObj["uuid"].asString();
                     outCfg.flow = outObj["flow"].asString();
                     outCfg.method = outObj["method"].asString();
@@ -501,6 +517,10 @@ namespace mynet::config::singbox
                     }
 
                     parseSingBoxTransport(outObj, outCfg.transport);
+                    if (outObj.contains("base_path") && outCfg.transport.path.empty())
+                    {
+                        outCfg.transport.path = outObj["base_path"].asString();
+                    }
 
                     if (outObj.contains("routing_mark"))
                     {

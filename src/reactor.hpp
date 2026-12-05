@@ -786,6 +786,11 @@ namespace mynet
             wakeup();
         }
 
+        [[nodiscard]] inline bool isInLoopThread() const noexcept
+        {
+            return threadId_ != std::thread::id{} && std::this_thread::get_id() == threadId_;
+        }
+
         inline void runInLoop(Task task)
         {
             if (std::this_thread::get_id() == threadId_)
@@ -1312,7 +1317,14 @@ namespace mynet
             return loop_.run();
         }
 
+        [[nodiscard]] inline bool isInLoopThread() const noexcept { return loop_.isInLoopThread(); }
         inline void runInLoop(EventLoop::Task task) { loop_.runInLoop(std::move(task)); }
+        inline void queueInLoop(EventLoop::Task task) { loop_.queueInLoop(std::move(task)); }
+        inline uint64_t runAfter(std::chrono::milliseconds delay, EventLoop::TimerCallback cb)
+        {
+            return loop_.runAfter(delay, std::move(cb));
+        }
+        [[nodiscard]] inline Result<> cancelTimer(uint64_t id) { return loop_.cancelTimer(id); }
 
         inline void runOnConnection(int fd, std::function<void(Connection &)> task)
         {
@@ -1327,6 +1339,19 @@ namespace mynet
                     Connection *conn = it->second;
                     task(*conn);
                 });
+        }
+
+        inline void flushConnection(int fd)
+        {
+            auto it = connections_.find(fd);
+            if (it == connections_.end() || it->second == nullptr)
+            {
+                return;
+            }
+            if (it->second->handleWrite() == IO_STATUS::CLOSE)
+            {
+                closeConn(it->second);
+            }
         }
 
         [[nodiscard]] inline Connection *find(int fd) noexcept
@@ -1386,6 +1411,11 @@ namespace mynet
             }
             const int clientFd = conn->fd();
             connections_[clientFd] = conn;
+            if (Handler *h = conn->handler(); h != nullptr && !h->hasLoopScheduler())
+            {
+                h->setLoopScheduler([this](std::function<void()> t) { loop_.queueInLoop(std::move(t)); },
+                                    [this, clientFd]() { flushConnection(clientFd); });
+            }
             uint32_t evMask = EPOLLIN | EPOLLOUT | EPOLLET;
 #ifdef EPOLLRDHUP
             evMask |= EPOLLRDHUP;
@@ -1481,6 +1511,11 @@ namespace mynet
             conn->setPeerAddr(clientAddr);
             conn->setTransport(TransportType::TCP);
             connections_[clientFd] = conn;
+            if (Handler *h = conn->handler(); h != nullptr && !h->hasLoopScheduler())
+            {
+                h->setLoopScheduler([this](std::function<void()> t) { loop_.queueInLoop(std::move(t)); },
+                                    [this, clientFd]() { flushConnection(clientFd); });
+            }
 
             uint32_t evMask = EPOLLIN | EPOLLOUT | EPOLLET;
 #ifdef EPOLLRDHUP
@@ -1534,7 +1569,7 @@ namespace mynet
                 conn->handle();
             }
 
-            if (events & EPOLLOUT)
+            if ((events & EPOLLOUT) || conn->hasPendingWrite())
             {
                 if (conn->handleWrite() == IO_STATUS::CLOSE) [[unlikely]]
                 {

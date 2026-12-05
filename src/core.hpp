@@ -28,8 +28,13 @@
 #include "acceptorManager.hpp"
 #include "dialerManager.hpp"
 #include "process.hpp"
+#include "reactor.hpp"
+#if defined(MYNET_ENABLE_URING)
+#include "proactor.hpp"
+#endif
 #include "router.hpp"
 #include "sniffer.hpp"
+#include "agentGroup.hpp"
 #include <atomic>
 #include <chrono>
 #include <memory>
@@ -72,15 +77,23 @@ namespace mynet
 
     /**
      * @brief 统一代理内核主体 (Core)
+     *
+     * 编译期通过模板参数绑定 I/O 引擎（默认 Reactor，可选 Proactor），无多余基类或引擎指针开销。
      */
+    template <template <typename...> class EngineTpl = Reactor>
     class Core
     {
+    public:
+        using Engine = EngineTpl<>;
+
     private:
+        Engine engine_{};
         std::shared_ptr<AcceptorManager> acceptorManager_{nullptr};
         std::shared_ptr<DialerManager> dialerManager_{nullptr};
         std::shared_ptr<Router> router_{nullptr};
         std::shared_ptr<Forwarder> forwarder_{nullptr};
         std::shared_ptr<ebpf::EbpfEngine> ebpfEngine_{nullptr};
+        std::shared_ptr<agent::AgentGroup> agentGroup_{std::make_shared<agent::AgentGroup>()};
 
         mutable std::mutex mutex_{};
         std::shared_ptr<const MynetConfig> mynetConfig_{std::make_shared<const MynetConfig>()};
@@ -263,6 +276,18 @@ namespace mynet
                     acc = std::make_shared<AcceptorCloudflared>(inCfg.tag, inCfg.host, inCfg.port, inCfg.password,
                                                                inCfg.enableSniffing);
                 }
+                else if (inCfg.protocol == "openai")
+                {
+                    const std::string basePath =
+                        (!inCfg.transport.path.empty() && inCfg.transport.path != "/") ? inCfg.transport.path : "/v1";
+                    auto openaiAcc = std::make_shared<AcceptorOpenAi>(
+                        inCfg.tag, inCfg.host, inCfg.port, inCfg.password, basePath, inCfg.enableSniffing);
+                    if (!inCfg.username.empty())
+                    {
+                        openaiAcc->setModels({inCfg.username});
+                    }
+                    acc = std::move(openaiAcc);
+                }
                 else if (inCfg.protocol == "datagram" || inCfg.protocol == "udp")
                 {
                     acc = std::make_shared<AcceptorDatagram>(inCfg.tag, inCfg.host, inCfg.port);
@@ -394,6 +419,13 @@ namespace mynet
                         outCfg.tag, outCfg.host, outCfg.port, outCfg.method.empty() ? "aes-128-gcm" : outCfg.method,
                         outCfg.password);
                 }
+                else if (outCfg.type == "openai")
+                {
+                    const std::string basePath =
+                        (!outCfg.transport.path.empty() && outCfg.transport.path != "/") ? outCfg.transport.path : "/v1";
+                    dl = std::make_shared<DialerOpenAi>(outCfg.tag, outCfg.host, outCfg.port, outCfg.password,
+                                                        outCfg.username, basePath, outCfg.dialer);
+                }
                 else if (outCfg.type == "urltest")
                 {
                     dl = std::make_shared<DialerUrlTest>(outCfg.tag, outCfg.outbounds, dialerManager_.get(),
@@ -426,6 +458,13 @@ namespace mynet
                     dialerManager_->registerDialer(std::move(dl));
                 }
             }
+
+            if (agentGroup_ != nullptr)
+            {
+                agentGroup_->applyConfig(cfg.agent);
+            }
+
+            syncAgentBindingsLocked();
 
             // 装配策略路由规则
             if (!cfg.router.defaultOutbound.empty())
@@ -568,6 +607,66 @@ namespace mynet
             }
         }
 
+        [[nodiscard]] inline Engine &engine() noexcept { return engine_; }
+        [[nodiscard]] inline const Engine &engine() const noexcept { return engine_; }
+
+        /**
+         * @brief 信号安全地请求停止内置 I/O 引擎事件循环
+         */
+        inline void quit() noexcept { engine_.stop(); }
+
+        /**
+         * @brief 启动并运行编译期绑定的 I/O 引擎事件循环
+         */
+        [[nodiscard]] inline Result<> run()
+        {
+            const MynetConfig cfg = mynetConfig();
+            if (!isRunning())
+            {
+                if (auto res = start(cfg.server.backlog); !res)
+                {
+                    return res;
+                }
+            }
+
+            if constexpr (requires { engine_.serve(cfg.server, cfg.reactor); })
+            {
+                LOG_INFO("I/O Engine active: Reactor (epoll)");
+            }
+            else
+            {
+                LOG_INFO("I/O Engine active: Proactor (io_uring)");
+            }
+
+            attachEventLoop(engine_.loop());
+            std::vector<int> watchedAcceptors;
+            attachAcceptorsToEngine(watchedAcceptors);
+            const uint64_t loopSweepTimerId =
+                engine_.loop().runEvery(std::chrono::seconds(1), [this]() { sweepIdleSessions(60); });
+
+            Result<> res{};
+            if constexpr (requires { engine_.serve(cfg.server, cfg.reactor); })
+            {
+                res = engine_.serve(cfg.server, cfg.reactor);
+            }
+            else
+            {
+                res = engine_.serve(cfg.server, cfg.proactor);
+            }
+            engine_.reset();
+
+            for (int fd : watchedAcceptors)
+            {
+                engine_.loop().delWatch(fd);
+            }
+            if (loopSweepTimerId != 0)
+            {
+                [[maybe_unused]] auto _ = engine_.loop().cancelTimer(loopSweepTimerId);
+            }
+            clearEventLoop();
+            return res;
+        }
+
         ~Core() noexcept { stop(); }
 
         Core(const Core &) = delete;
@@ -589,6 +688,41 @@ namespace mynet
         [[nodiscard]] inline const Router &router() const noexcept { return *router_; }
 
         [[nodiscard]] inline std::shared_ptr<Forwarder> forwarder() const noexcept { return forwarder_; }
+
+        [[nodiscard]] inline AgentGroup &agents() noexcept { return *agentGroup_; }
+        [[nodiscard]] inline const AgentGroup &agents() const noexcept { return *agentGroup_; }
+        [[nodiscard]] inline const std::shared_ptr<agent::AgentGroup> &agentGroup() const noexcept
+        {
+            return agentGroup_;
+        }
+        inline void setAgentGroup(std::shared_ptr<agent::AgentGroup> grp)
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            agentGroup_ = grp != nullptr ? std::move(grp) : std::make_shared<agent::AgentGroup>();
+            syncAgentBindingsLocked();
+        }
+
+        [[nodiscard]] inline std::shared_ptr<agent::AgentRuntime> agentRuntime() const noexcept
+        {
+            return agentGroup_ != nullptr ? agentGroup_->defaultRuntime() : nullptr;
+        }
+        inline void setAgentRuntime(std::shared_ptr<agent::AgentRuntime> rt)
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (agentGroup_ == nullptr)
+            {
+                agentGroup_ = std::make_shared<agent::AgentGroup>();
+            }
+            if (rt != nullptr)
+            {
+                if (rt->id.empty())
+                {
+                    rt->id = agentGroup_->defaultAgentId();
+                }
+                agentGroup_->registerAgent(std::move(rt));
+            }
+            syncAgentBindingsLocked();
+        }
 
         [[nodiscard]] inline std::shared_ptr<ebpf::EbpfEngine> ebpf() const noexcept { return ebpfEngine_; }
         inline void setEbpf(std::shared_ptr<ebpf::EbpfEngine> engine) noexcept
@@ -650,9 +784,11 @@ namespace mynet
             }
 
             // 1. 拓扑闭包校验 (Fail-Fast: 检查路由默认出站与各规则目标出站是否均已注册)
+            auto isKnownOutbound = [this](std::string_view tag) -> bool
+            { return dialerManager_ != nullptr && dialerManager_->has(tag); };
             if (router_ != nullptr && dialerManager_ != nullptr)
             {
-                if (!router_->defaultOutbound().empty() && !dialerManager_->has(router_->defaultOutbound()))
+                if (!router_->defaultOutbound().empty() && !isKnownOutbound(router_->defaultOutbound()))
                 {
                     LOG_ERROR("Core start failed: default outbound '{}' not registered in DialerManager",
                               router_->defaultOutbound());
@@ -660,13 +796,17 @@ namespace mynet
                 }
                 for (const auto &rule : router_->rules())
                 {
-                    if (!rule.outboundTag.empty() && !dialerManager_->has(rule.outboundTag))
+                    if (!rule.outboundTag.empty() && !isKnownOutbound(rule.outboundTag))
                     {
                         LOG_ERROR("Core start failed: route rule outbound '{}' not registered in DialerManager",
                                   rule.outboundTag);
                         return std::unexpected(ERR::CONNECT_FAILED);
                     }
                 }
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                syncAgentBindingsLocked();
             }
 
             // 2. 出站系统启动 (生命周期就绪与活动选择器装配)
@@ -726,8 +866,14 @@ namespace mynet
 
         inline void stop() noexcept
         {
+            quit();
             if (running_.exchange(false, std::memory_order_acq_rel))
             {
+                // 0. 停止核内 Agent 组活动工作线程（在拆毁连接与 Forwarder 前协同取消）
+                if (agentGroup_ != nullptr)
+                {
+                    agentGroup_->shutdown();
+                }
                 // 1. 关断入站监听 (停止接入新流量)
                 if (acceptorManager_ != nullptr)
                 {
@@ -1150,6 +1296,383 @@ namespace mynet
         [[nodiscard]] inline uint64_t totalBytesDown() const noexcept { return forwarder_->totalBytesDown(); }
 
         [[nodiscard]] inline uint64_t totalBytes() const noexcept { return totalBytesUp() + totalBytesDown(); }
+
+    private:
+        inline void attachAcceptorsToEngine(std::vector<int> &watchedAcceptors)
+        {
+            if (acceptorManager_ == nullptr)
+            {
+                return;
+            }
+            for (const auto &acc : acceptorManager_->acceptors())
+            {
+                if (acc == nullptr || !acc->isRunning() || acc->listenFd() < 0 || acc->type() == "tun")
+                {
+                    continue;
+                }
+
+                const int listenFd = acc->listenFd();
+                if (acc->type() == "datagram" || acc->type() == "udp")
+                {
+                    auto *dgramAcc = static_cast<AcceptorDatagram *>(acc.get());
+                    auto dgramHandler = std::make_shared<Handler>();
+                    dgramHandler->onConnect(listenFd);
+                    const std::string tag = acc->tag();
+                    const bool sniff = acc->isSniffingEnabled();
+                    if (engine_.loop().addWatch(
+                            listenFd, EPOLLIN,
+                            [this, dgramAcc, dgramHandler, tag, sniff](uint32_t events)
+                            {
+                                if (!(events & EPOLLIN))
+                                {
+                                    return;
+                                }
+                                char buf[4096];
+                                for (;;)
+                                {
+                                    sockaddr_in peer{};
+                                    sockaddr_in origDst{};
+                                    auto r = dgramAcc->datagram().recvWithDst(buf, sizeof(buf), peer, origDst);
+                                    if (!r || *r == 0)
+                                    {
+                                        break;
+                                    }
+                                    if (origDst.sin_port != 0)
+                                    {
+                                        const auto target =
+                                            Address::fromIPv4(origDst.sin_addr.s_addr, ntohs(origDst.sin_port));
+                                        [[maybe_unused]] auto tx = dispatchDatagram(
+                                            *dgramHandler, peer, target, std::string_view(buf, *r), tag, sniff);
+                                    }
+                                }
+                            }))
+                    {
+                        watchedAcceptors.push_back(listenFd);
+                    }
+                    continue;
+                }
+
+                if (engine_.loop().addWatch(
+                        listenFd, EPOLLIN,
+                        [this, acc](uint32_t events)
+                        {
+                            if (!(events & EPOLLIN))
+                            {
+                                return;
+                            }
+                            for (;;)
+                            {
+                                auto accRes = acc->acceptOne();
+                                if (!accRes)
+                                {
+                                    break;
+                                }
+                                const int clientFd = accRes->first;
+                                const sockaddr_in clientAddr = accRes->second;
+                                Connection *conn = nullptr;
+                                if (acc->acceptConnection(clientFd, conn) != HandshakeStatus::SUCCESS ||
+                                    conn == nullptr)
+                                {
+                                    ::close(clientFd);
+                                    continue;
+                                }
+
+                                conn->setFd(clientFd);
+                                conn->setPeerAddr(clientAddr);
+                                conn->setTransport(TransportType::TCP);
+
+                                if (Handler *h = conn->handler(); h != nullptr)
+                                {
+                                    if (!h->hasLoopScheduler())
+                                    {
+                                        h->setLoopScheduler(
+                                            [this](std::function<void()> task) { engine_.loop().queueInLoop(std::move(task)); },
+                                            [this, clientFd]() { engine_.flushConnection(clientFd); });
+                                    }
+                                    const std::string inboundTag = acc->tag();
+                                    auto dispatched = std::make_shared<bool>(false);
+                                    h->setOnRequest(
+                                        [this, h, inboundTag, dispatched](uint8_t cmd, const Address &target)
+                                        {
+                                            (void)cmd;
+                                            (void)target;
+                                            if (*dispatched || h->fd() < 0)
+                                            {
+                                                return;
+                                            }
+                                            *dispatched = true;
+                                            auto res = dispatch(*h, h->fd(), inboundTag, true, true);
+                                            if (res.ok() && res.session != nullptr)
+                                            {
+                                                LOG_INFO(
+                                                    "Acceptor [{}]: Dispatched target '{}' to outbound '{}' (mode: {})",
+                                                    inboundTag,
+                                                    h->targetAddress().has_value() ? h->targetAddress()->toString()
+                                                                                   : "unknown",
+                                                    res.outboundTag, forwardModeName(res.session->activeMode()));
+                                            }
+                                            else
+                                            {
+                                                LOG_ERROR("Acceptor [{}]: Failed to dispatch target: status {}",
+                                                          inboundTag, static_cast<int>(res.status));
+                                                h->setCloseAfterResponse(true);
+                                            }
+                                        });
+
+                                    // 核内 Agent 组与 Router 同级：OpenAI 入站流量在 Connection 阶段直接交付 AgentGroup，
+                                    // 无需绕经 Router + Forwarder；未启用或未命中 Agent 时再回落到上述 Router 原路由
+                                    if (auto *openAiIn = dynamic_cast<handler::HandlerInboundOpenAi *>(h);
+                                        openAiIn != nullptr && !openAiIn->hasChatCallback())
+                                    {
+                                        auto *openAiAcc = dynamic_cast<AcceptorOpenAi *>(acc.get());
+                                        if (openAiAcc != nullptr && openAiAcc->apiKey().empty() &&
+                                            agentGroup_ != nullptr)
+                                        {
+                                            if (auto def = agentGroup_->defaultRuntime();
+                                                def != nullptr && !def->apiKey.empty())
+                                            {
+                                                openAiIn->setApiKey(def->apiKey);
+                                            }
+                                        }
+                                        openAiIn->setModelsProvider(
+                                            [this]() -> std::vector<std::string>
+                                            {
+                                                return (agentGroup_ != nullptr && agentGroup_->enabled())
+                                                           ? agentGroup_->listModelIds()
+                                                           : std::vector<std::string>{};
+                                            });
+                                        openAiIn->setOnChatRequest(
+                                            [this, openAiIn, inboundTag](const openai::ChatCompletionRequest &req,
+                                                                         handler::OpenAiResponseSink sink)
+                                            {
+                                                if (agentGroup_ != nullptr && !openAiIn->targetAddress().has_value() &&
+                                                    agentGroup_->canHandleRequest(inboundTag, req.model))
+                                                {
+                                                    {
+                                                        std::lock_guard<std::mutex> lock(mutex_);
+                                                        syncAgentBindingsLocked();
+                                                    }
+                                                    agentGroup_->handleOpenAiRequest(inboundTag, req, std::move(sink));
+                                                    return;
+                                                }
+                                                if (openAiIn->prepareRouterFallback() && openAiIn->hasRequestCallback())
+                                                {
+                                                    openAiIn->triggerRequestCallback();
+                                                    return;
+                                                }
+                                                sink.sendJson(503, "Service Unavailable",
+                                                              openai::renderErrorJson(
+                                                                  "no active agent or route available",
+                                                                  "service_unavailable"),
+                                                              true);
+                                            });
+                                    }
+                                }
+
+                                if (!engine_.adoptConnection(conn))
+                                {
+                                    continue;
+                                }
+                                // 立即驱动一次状态机（使 tproxy !enableSniffing / direct 零等待进入出站拨号）
+                                conn->handle();
+                            }
+                        }))
+                {
+                    watchedAcceptors.push_back(listenFd);
+                }
+            }
+        }
+
+        inline void syncAgentBindingsLocked()
+        {
+            if (agentGroup_ == nullptr)
+            {
+                return;
+            }
+            http::ClientLoopHooks hooks = http::makeClientLoopHooks(engine_);
+            hooks.isForwardReady = [fwd = forwarder_]() noexcept
+            { return fwd != nullptr && fwd->loopHooks().active(); };
+            hooks.launchForwardSession =
+                [this](const Address &target, std::unique_ptr<Handler> clientInboundAdapter,
+                       const std::shared_ptr<http::ClientWaitBlock> &wait, std::string &errOut)
+            {
+                return openClientForwardSession(target, std::move(clientInboundAdapter), wait, errOut);
+            };
+
+            agent::CoreKernelBridge bridge;
+            bridge.router = router_;
+            bridge.forwarder = forwarder_;
+            bridge.dialers = dialerManager_;
+            bridge.onRouterChanged = [this]()
+            {
+                if (ebpfEngine_ != nullptr && router_ != nullptr)
+                {
+                    ebpfEngine_->syncFromRouter(*router_);
+                }
+            };
+
+            std::shared_ptr<DialerOpenAi> fallbackDialer;
+            if (dialerManager_ != nullptr)
+            {
+                for (const auto &dl : dialerManager_->dialers())
+                {
+                    if (auto *oai = dynamic_cast<DialerOpenAi *>(dl.get()))
+                    {
+                        oai->setLoopHooks(hooks);
+                        if (fallbackDialer == nullptr)
+                        {
+                            fallbackDialer = std::static_pointer_cast<DialerOpenAi>(dl);
+                        }
+                    }
+                }
+            }
+            agentGroup_->syncBindings(hooks, bridge, fallbackDialer);
+        }
+
+        /**
+         * @brief 将核内 Agent 发起的外部请求（大模型 API / HTTP 等）经由 Router + DialerManager + Forwarder 会话出站
+         */
+        inline std::function<void()>
+        openClientForwardSession(const Address &target, std::unique_ptr<Handler> clientInboundAdapter,
+                                 const std::shared_ptr<http::ClientWaitBlock> &wait, std::string &errOut)
+        {
+            if (forwarder_ == nullptr || dialerManager_ == nullptr || router_ == nullptr ||
+                clientInboundAdapter == nullptr || wait == nullptr)
+            {
+                errOut = "Core kernel components not initialized";
+                return {};
+            }
+
+            RouteContext ctx;
+            ctx.network = NetworkType::TCP;
+            ctx.inboundTag = "agent";
+            ctx.target = target;
+            if (target.type == AddressType::DOMAIN)
+            {
+                ctx.sniffedDomain = target.host;
+            }
+            std::string outboundTag(router_->match(ctx));
+            if (outboundTag == "block")
+            {
+                errOut = "blocked by Core Router policy";
+                return {};
+            }
+
+            const bool deferConnect = forwarder_->loopHooks().deferOutboundConnect;
+            auto dialRes = dialerManager_->dialForwarder(outboundTag, target, DialContext{deferConnect});
+            if (!dialRes)
+            {
+                errOut = "DialerManager failed to dial `" + outboundTag + "` -> " + target.toString();
+                return {};
+            }
+            if (dialRes->handler == nullptr || dialRes->handler->outboundStage() == handler::OutboundStage::ERROR)
+            {
+                if (dialRes->fd >= 0)
+                {
+                    ::close(dialRes->fd);
+                }
+                errOut = "outbound `" + outboundTag + "` blocked or unavailable";
+                return {};
+            }
+
+            struct SessionHolder
+            {
+                std::shared_ptr<ForwarderStreamSession> session{};
+                std::unique_ptr<Handler> adapter{};
+                std::unique_ptr<Handler> outbound{};
+                int outFd{-1};
+                bool immediateConnected{false};
+                bool connectDeferred{false};
+                sockaddr_in peerAddr{};
+                Address target{};
+                std::string outboundTag{};
+                std::atomic<bool> handedOff{false};
+                ~SessionHolder()
+                {
+                    if (!handedOff.load(std::memory_order_acquire) && outFd >= 0)
+                    {
+                        ::close(outFd);
+                        outFd = -1;
+                    }
+                }
+            };
+
+            auto holder = std::make_shared<SessionHolder>();
+            holder->adapter = std::move(clientInboundAdapter);
+            holder->outbound = std::move(dialRes->handler);
+            holder->outFd = dialRes->fd;
+            holder->immediateConnected = dialRes->immediateConnected;
+            holder->connectDeferred = dialRes->connectDeferred;
+            holder->peerAddr = dialRes->peerAddr;
+            holder->target = target;
+            holder->outboundTag = std::move(outboundTag);
+
+            engine_.loop().queueInLoop(
+                [this, holder, wait]()
+                {
+                    {
+                        std::lock_guard<std::mutex> lk(wait->mu);
+                        if (wait->cancelRequested || wait->finished)
+                        {
+                            wait->handler = nullptr;
+                            wait->finished = true;
+                            wait->cv.notify_all();
+                            return;
+                        }
+                    }
+
+                    holder->handedOff.store(true, std::memory_order_release);
+                    auto sess = forwarder_->bridgeClient(
+                        std::move(holder->adapter), std::move(holder->outbound), holder->outFd, true,
+                        !holder->immediateConnected, holder->connectDeferred, holder->peerAddr, holder->target,
+                        std::move(holder->outboundTag));
+                    holder->session = sess;
+                    if (sess == nullptr)
+                    {
+                        {
+                            std::lock_guard<std::mutex> lk(wait->mu);
+                            wait->handler = nullptr;
+                            wait->asyncError = "Forwarder failed to bridge client session";
+                            wait->finished = true;
+                        }
+                        wait->cv.notify_all();
+                        return;
+                    }
+
+                    sess->setOnClose(
+                        [wait](ForwarderStreamSession &)
+                        {
+                            {
+                                std::lock_guard<std::mutex> lk(wait->mu);
+                                wait->handler = nullptr;
+                                if (!wait->finished && wait->asyncError.empty())
+                                {
+                                    wait->asyncError = wait->cancelRequested ? "request cancelled"
+                                                                             : "forwarder session closed";
+                                }
+                                wait->finished = true;
+                            }
+                            wait->cv.notify_all();
+                        });
+                });
+
+            return [this, holder, wait]()
+            {
+                engine_.loop().queueInLoop(
+                    [holder, wait]()
+                    {
+                        {
+                            std::lock_guard<std::mutex> lk(wait->mu);
+                            wait->cancelRequested = true;
+                            wait->handler = nullptr;
+                        }
+                        if (holder->session != nullptr)
+                        {
+                            holder->session->close(true);
+                        }
+                    });
+            };
+        }
     };
 
 } // namespace mynet

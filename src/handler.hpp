@@ -125,6 +125,8 @@ namespace mynet
             std::function<void()> onData{};
             std::function<int(uint32_t)> onReactorIo{};
             std::function<bool()> suppressConnRecv{};
+            std::function<void(std::function<void()>)> postTask{};
+            std::function<void()> flushWrite{};
             uint64_t nextDetachToken{1};
             std::vector<std::pair<uint64_t, std::function<void()>>> detachHooks{};
         };
@@ -481,6 +483,7 @@ namespace mynet
         // ---- 业务生命周期与钩子 ----
         virtual void handle() {}
         virtual void onConnect(int fd) noexcept { fd_ = fd; }
+        virtual void onEof() noexcept {}
         virtual void onUpgrade() noexcept {}
         virtual void onMessageComplete() noexcept {}
         virtual void onParseError([[maybe_unused]] const char *reason) noexcept
@@ -777,6 +780,48 @@ namespace mynet
             std::erase_if(extDataPlane_->detachHooks, [token](const auto &kv) { return kv.first == token; });
         }
 
+        inline void setLoopScheduler(std::function<void(std::function<void()>)> postTask,
+                                      std::function<void()> flushWrite)
+        {
+            if (extDataPlane_ == nullptr)
+            {
+                extDataPlane_ = std::make_unique<ExternalDataPlaneState>();
+            }
+            extDataPlane_->postTask = std::move(postTask);
+            extDataPlane_->flushWrite = std::move(flushWrite);
+        }
+
+        [[nodiscard]] inline bool hasLoopScheduler() const noexcept
+        {
+            return extDataPlane_ != nullptr && static_cast<bool>(extDataPlane_->postTask);
+        }
+
+        [[nodiscard]] inline std::function<void(std::function<void()>)> loopSchedulerPost() const
+        {
+            return extDataPlane_ != nullptr ? extDataPlane_->postTask
+                                            : std::function<void(std::function<void()>)>{};
+        }
+
+        inline void postToLoop(std::function<void()> task) const
+        {
+            if (extDataPlane_ != nullptr && extDataPlane_->postTask)
+            {
+                extDataPlane_->postTask(std::move(task));
+            }
+            else if (task)
+            {
+                task();
+            }
+        }
+
+        inline void flushAsyncWrite() const
+        {
+            if (extDataPlane_ != nullptr && extDataPlane_->flushWrite)
+            {
+                extDataPlane_->flushWrite();
+            }
+        }
+
         inline void clearExternalDataPlane() noexcept
         {
             if (extDataPlane_ != nullptr)
@@ -784,6 +829,8 @@ namespace mynet
                 extDataPlane_->onData = nullptr;
                 extDataPlane_->onReactorIo = nullptr;
                 extDataPlane_->suppressConnRecv = nullptr;
+                extDataPlane_->postTask = nullptr;
+                extDataPlane_->flushWrite = nullptr;
             }
         }
 

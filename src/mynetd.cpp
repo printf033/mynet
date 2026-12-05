@@ -12,11 +12,7 @@
 
 #include "clash/controller.hpp"
 #include "core.hpp"
-#include "reactor.hpp"
 #include "throne/service.hpp"
-#if defined(MYNET_ENABLE_URING)
-#include "proactor.hpp"
-#endif
 #include "config/log.hpp"
 #if defined(MYNET_HAVE_LUA)
 #include "config/lua.hpp"
@@ -96,178 +92,134 @@ namespace
                   << "  SIGHUP                  Live reload Lua configuration without service interruption\n\n";
     }
 
-    template <typename Server>
-    void attachCoreAcceptorsToServer(Server &server, mynet::Core &core, std::vector<int> &watchedAcceptors)
+    template <template <typename...> class EngineTpl>
+    int runDaemonCore(const mynet::MynetConfig &cfg, const std::string &configPath, const std::string &throneSocket)
     {
-        for (const auto &acc : core.acceptors().acceptors())
-        {
-            if (acc == nullptr || !acc->isRunning() || acc->listenFd() < 0 || acc->type() == "tun")
-            {
-                continue;
-            }
+        mynet::Core<EngineTpl> core(cfg);
 
-            const int listenFd = acc->listenFd();
-            if (acc->type() == "datagram" || acc->type() == "udp")
+        g_reloadHandler = [&core, &configPath]()
+        {
+            LOG_INFO("SIGHUP received: live reloading Lua configuration from '{}'...", configPath);
+#ifdef MYNET_HAVE_LUA
+            if (mynet::reloadConfig(configPath, false))
             {
-                auto *dgramAcc = static_cast<mynet::AcceptorDatagram *>(acc.get());
-                auto dgramHandler = std::make_shared<mynet::Handler>();
-                dgramHandler->onConnect(listenFd);
-                const std::string tag = acc->tag();
-                const bool sniff = acc->isSniffingEnabled();
-                if (server.loop().addWatch(
-                        listenFd, EPOLLIN,
-                        [&core, dgramAcc, dgramHandler, tag, sniff](uint32_t events)
-                        {
-                            if (!(events & EPOLLIN))
-                            {
-                                return;
-                            }
-                            char buf[4096];
-                            for (;;)
-                            {
-                                sockaddr_in peer{};
-                                sockaddr_in origDst{};
-                                auto r = dgramAcc->datagram().recvWithDst(buf, sizeof(buf), peer, origDst);
-                                if (!r || *r == 0)
-                                {
-                                    break;
-                                }
-                                if (origDst.sin_port != 0)
-                                {
-                                    const auto target = mynet::Address::fromIPv4(
-                                        origDst.sin_addr.s_addr, ntohs(origDst.sin_port));
-                                    [[maybe_unused]] auto tx = core.dispatchDatagram(
-                                        *dgramHandler, peer, target, std::string_view(buf, *r), tag, sniff);
-                                }
-                            }
-                        }))
+                const auto reloadedCfg = mynet::getMynetConfig();
+                core.applyConfig(reloadedCfg);
+                LOG_INFO("Configuration live reloaded successfully");
+            }
+            else
+            {
+                LOG_ERROR("Configuration reload failed, keeping current running config");
+            }
+#endif
+        };
+
+        if (core.ebpf() != nullptr)
+        {
+            LOG_INFO("dae eBPF Engine: initialized on interface '{}' (Kernel BPF: {}, Mode: {})",
+                     cfg.ebpf.wanInterface, core.ebpf()->isKernelBpfActive() ? "ACTIVE" : "EMULATION",
+                     core.ebpf()->isKernelBpfActive() ? "Kernel TC Hook" : "User-space LPM Trie");
+        }
+
+        // 若配置未显式占用 cfg.server.port，则由 Core 自动补齐默认 mixed 入站，彻底统一到单一事件循环分发路径
+        {
+            bool hasMainTcpInbound = false;
+            for (const auto &inbound : core.acceptors().acceptors())
+            {
+                if (inbound == nullptr)
                 {
-                    watchedAcceptors.push_back(listenFd);
+                    continue;
                 }
-                continue;
+                const bool sameHost = (cfg.server.host == "0.0.0.0" || inbound->host() == "0.0.0.0" ||
+                                       inbound->host() == cfg.server.host);
+                if (inbound->type() != "datagram" && inbound->type() != "udp" && inbound->type() != "tun" &&
+                    sameHost && inbound->port() == cfg.server.port)
+                {
+                    hasMainTcpInbound = true;
+                    break;
+                }
             }
-
-            if (server.loop().addWatch(
-                    listenFd, EPOLLIN,
-                    [&server, &core, acc](uint32_t events)
-                    {
-                        if (!(events & EPOLLIN))
-                        {
-                            return;
-                        }
-                        for (;;)
-                        {
-                            auto accRes = acc->acceptOne();
-                            if (!accRes)
-                            {
-                                break;
-                            }
-                            const int clientFd = accRes->first;
-                            const sockaddr_in clientAddr = accRes->second;
-                            mynet::Connection *conn = nullptr;
-                            if (acc->acceptConnection(clientFd, conn) != mynet::HandshakeStatus::SUCCESS ||
-                                conn == nullptr)
-                            {
-                                ::close(clientFd);
-                                continue;
-                            }
-
-                            conn->setFd(clientFd);
-                            conn->setPeerAddr(clientAddr);
-                            conn->setTransport(mynet::TransportType::TCP);
-
-                            if (mynet::Handler *h = conn->handler(); h != nullptr)
-                            {
-                                const std::string inboundTag = acc->tag();
-                                auto dispatched = std::make_shared<bool>(false);
-                                h->setOnRequest(
-                                    [&core, h, inboundTag, dispatched](uint8_t cmd,
-                                                                       const mynet::Address &target)
-                                    {
-                                        (void)cmd;
-                                        (void)target;
-                                        if (*dispatched || h->fd() < 0)
-                                        {
-                                            return;
-                                        }
-                                        *dispatched = true;
-                                        auto res = core.dispatch(*h, h->fd(), inboundTag, true, true);
-                                        if (res.ok() && res.session != nullptr)
-                                        {
-                                            LOG_INFO(
-                                                "Acceptor [{}]: Dispatched target '{}' to outbound '{}' (mode: {})",
-                                                inboundTag,
-                                                h->targetAddress().has_value() ? h->targetAddress()->toString()
-                                                                               : "unknown",
-                                                res.outboundTag, mynet::forwardModeName(res.session->activeMode()));
-                                        }
-                                        else
-                                        {
-                                            LOG_ERROR("Acceptor [{}]: Failed to dispatch target: status {}", inboundTag,
-                                                      static_cast<int>(res.status));
-                                            h->setCloseAfterResponse(true);
-                                        }
-                                    });
-                            }
-
-                            if (!server.adoptConnection(conn))
-                            {
-                                continue;
-                            }
-                            // 立即驱动一次状态机（使 tproxy !enableSniffing / direct 零等待进入出站拨号）
-                            conn->handle();
-                        }
-                    }))
+            if (!hasMainTcpInbound && cfg.server.port > 0)
             {
-                watchedAcceptors.push_back(listenFd);
+                core.acceptors().registerAcceptor(
+                    std::make_shared<mynet::AcceptorMixed>("default-mixed", cfg.server.host, cfg.server.port));
             }
         }
-    }
 
-    template <template <typename...> class EngineType>
-    int runServer(mynet::Core &core, const mynet::MynetConfig &cfg, const std::string &engineName)
-    {
-        using Server = EngineType<>;
-        Server server;
-
-        g_stopHandler = [&server]() { server.stop(); };
-
-        LOG_INFO("I/O Engine active: {}", engineName);
-
-        core.attachEventLoop(server.loop());
-        std::vector<int> watchedAcceptors;
-        attachCoreAcceptorsToServer(server, core, watchedAcceptors);
-        const uint64_t loopSweepTimerId =
-            server.loop().runEvery(std::chrono::seconds(1), [&core]() { core.sweepIdleSessions(60); });
-
-        mynet::Result<> res{};
-        if constexpr (requires { server.serve(cfg.server, cfg.reactor); })
+        // 启动入站监听与出站管理器
+        if (auto res = core.start(cfg.server.backlog); !res)
         {
-            res = server.serve(cfg.server, cfg.reactor);
-        }
-        else
-        {
-            res = server.serve(cfg.server, cfg.proactor);
-        }
-        server.reset();
-
-        for (int fd : watchedAcceptors)
-        {
-            server.loop().delWatch(fd);
-        }
-        if (loopSweepTimerId != 0)
-        {
-            [[maybe_unused]] auto _ = server.loop().cancelTimer(loopSweepTimerId);
-        }
-        core.clearEventLoop();
-        g_stopHandler = nullptr;
-
-        if (!res)
-        {
-            LOG_ERROR("Server engine error: {}", mynet::toString(res.error()));
+            LOG_FATAL("Failed to start mynet core engine: {}", mynet::toString(res.error()));
             return 1;
         }
-        return 0;
+
+        // 打印就绪状态
+        LOG_INFO("Core engine started successfully. Active listeners:");
+        for (const auto &inbound : core.acceptors().acceptors())
+        {
+            LOG_INFO("  * Inbound [{}] protocol='{}' listening on {}:{} (fd: {})", inbound->tag(), inbound->type(),
+                     inbound->host(), inbound->port(), inbound->listenFd());
+        }
+        LOG_INFO("Default outbound: '{}', active route rules: {}", core.router().defaultOutbound(),
+                 core.router().rules().size());
+
+        // 启动可选的 Clash-compatible 控制 API
+        using ControllerT = mynet::clash::Controller<mynet::Core<EngineTpl>>;
+        std::unique_ptr<ControllerT> apiController{nullptr};
+        if (cfg.controller.enabled)
+        {
+            apiController = std::make_unique<ControllerT>(&core, cfg.controller);
+            if (auto res = apiController->startBackground(); res)
+            {
+                LOG_INFO("Clash-compatible RESTful Control API listening on {}:{}", cfg.controller.host,
+                         cfg.controller.port);
+            }
+            else
+            {
+                LOG_ERROR("Failed to start Control API on {}:{}: {}", cfg.controller.host, cfg.controller.port,
+                          mynet::toString(res.error()));
+            }
+        }
+
+        // 启动可选的 Throne UDS RPC 服务
+        using ThroneServiceT = mynet::throne::ThroneIpcService<mynet::Core<EngineTpl>>;
+        std::unique_ptr<ThroneServiceT> throneService{nullptr};
+        if (!throneSocket.empty())
+        {
+            LOG_INFO("Starting Throne UDS IPC service on: {}", throneSocket);
+            throneService = std::make_unique<ThroneServiceT>(
+                std::shared_ptr<mynet::Core<EngineTpl>>(&core, [](auto *) {}));
+            throneService->start(throneSocket);
+        }
+
+        // 运行编译期绑定的 Core 内置 I/O 引擎
+        g_stopHandler = [&core]() { core.quit(); };
+        int exitCode = 0;
+        if (auto runRes = core.run(); !runRes)
+        {
+            LOG_ERROR("Server engine error: {}", mynet::toString(runRes.error()));
+            exitCode = 1;
+        }
+        g_stopHandler = nullptr;
+
+        // 优雅关断
+        LOG_INFO("Shutting down mynet proxy kernel gracefully...");
+        g_reloadHandler = nullptr;
+        if (throneService != nullptr)
+        {
+            throneService->stop();
+        }
+        if (apiController != nullptr)
+        {
+            apiController->stop();
+        }
+        core.stop();
+
+        LOG_INFO("mynet kernel stopped. Statistics summary:");
+        LOG_INFO("  - Total Bytes Uploaded:   {} bytes", core.totalBytesUp());
+        LOG_INFO("  - Total Bytes Downloaded: {} bytes", core.totalBytesDown());
+        LOG_INFO("  - Total Traffic Forwarded: {} bytes", core.totalBytes());
+        return exitCode;
     }
 
 } // namespace
@@ -290,7 +242,7 @@ int main(int argc, char *argv[])
     }
 
     std::string configPath = "config/config.lua";
-    std::string throneSocket = mynet::throne::ThroneIpcService::getSocketPathFromEnv();
+    std::string throneSocket = mynet::throne::ThroneIpcService<>::getSocketPathFromEnv();
     bool testConfigOnly = false;
     bool runDaemon = false;
 
@@ -348,10 +300,10 @@ int main(int argc, char *argv[])
         LOG_INFO(" Connecting to Throne UDS: {}", throneSocket);
         LOG_INFO("==================================================================");
 
-        auto core = std::make_shared<mynet::Core>();
+        auto core = std::make_shared<mynet::Core<>>();
         mynet::throne::ThroneIpcService service(core);
 
-        static mynet::throne::ThroneIpcService *g_thronePtr = nullptr;
+        static mynet::throne::ThroneIpcService<> *g_thronePtr = nullptr;
         g_thronePtr = &service;
 
         std::signal(SIGINT, [](int) {
@@ -491,137 +443,17 @@ int main(int argc, char *argv[])
     sigemptyset(&saPipe.sa_mask);
     ::sigaction(SIGPIPE, &saPipe, nullptr);
 
-    // 构建内核主体并应用配置
-    mynet::Core core(cfg);
-
-    g_reloadHandler = [&core, &configPath]()
-    {
-        LOG_INFO("SIGHUP received: live reloading Lua configuration from '{}'...", configPath);
-#ifdef MYNET_HAVE_LUA
-        if (mynet::reloadConfig(configPath, false))
-        {
-            const auto reloadedCfg = mynet::getMynetConfig();
-            core.applyConfig(reloadedCfg);
-            LOG_INFO("Configuration live reloaded successfully");
-        }
-        else
-        {
-            LOG_ERROR("Configuration reload failed, keeping current running config");
-        }
-#endif
-    };
-
-    if (core.ebpf() != nullptr)
-    {
-        LOG_INFO("dae eBPF Engine: initialized on interface '{}' (Kernel BPF: {}, Mode: {})", cfg.ebpf.wanInterface,
-                 core.ebpf()->isKernelBpfActive() ? "ACTIVE" : "EMULATION",
-                 core.ebpf()->isKernelBpfActive() ? "Kernel TC Hook" : "User-space LPM Trie");
-    }
-
-    // 若配置未显式占用 cfg.server.port，则由 Core 自动补齐默认 mixed 入站，彻底统一到单一事件循环分发路径
-    {
-        bool hasMainTcpInbound = false;
-        for (const auto &inbound : core.acceptors().acceptors())
-        {
-            if (inbound == nullptr)
-            {
-                continue;
-            }
-            const bool sameHost = (cfg.server.host == "0.0.0.0" || inbound->host() == "0.0.0.0" ||
-                                   inbound->host() == cfg.server.host);
-            if (inbound->type() != "datagram" && inbound->type() != "udp" && inbound->type() != "tun" && sameHost &&
-                inbound->port() == cfg.server.port)
-            {
-                hasMainTcpInbound = true;
-                break;
-            }
-        }
-        if (!hasMainTcpInbound && cfg.server.port > 0)
-        {
-            core.acceptors().registerAcceptor(
-                std::make_shared<mynet::AcceptorMixed>("default-mixed", cfg.server.host, cfg.server.port));
-        }
-    }
-
-    // 启动入站监听与出站管理器
-    if (auto res = core.start(cfg.server.backlog); !res)
-    {
-        LOG_FATAL("Failed to start mynet core engine: {}", mynet::toString(res.error()));
-        return 1;
-    }
-
-    // 打印就绪状态
-    LOG_INFO("Core engine started successfully. Active listeners:");
-    for (const auto &inbound : core.acceptors().acceptors())
-    {
-        LOG_INFO("  * Inbound [{}] protocol='{}' listening on {}:{} (fd: {})", inbound->tag(), inbound->type(),
-                 inbound->host(), inbound->port(), inbound->listenFd());
-    }
-    LOG_INFO("Default outbound: '{}', active route rules: {}", core.router().defaultOutbound(),
-             core.router().rules().size());
-
-    // 启动可选的 Clash-compatible 控制 API
-    std::unique_ptr<mynet::clash::Controller> apiController{nullptr};
-    if (cfg.controller.enabled)
-    {
-        apiController = std::make_unique<mynet::clash::Controller>(&core, cfg.controller);
-        if (auto res = apiController->startBackground(); res)
-        {
-            LOG_INFO("Clash-compatible RESTful Control API listening on {}:{}", cfg.controller.host,
-                     cfg.controller.port);
-        }
-        else
-        {
-            LOG_ERROR("Failed to start Control API on {}:{}: {}", cfg.controller.host, cfg.controller.port,
-                      mynet::toString(res.error()));
-        }
-    }
-
-    // 启动可选的 Throne UDS RPC 服务
-    std::unique_ptr<mynet::throne::ThroneIpcService> throneService{nullptr};
-    if (!throneSocket.empty())
-    {
-        LOG_INFO("Starting Throne UDS IPC service on: {}", throneSocket);
-        throneService = std::make_unique<mynet::throne::ThroneIpcService>(
-            std::shared_ptr<mynet::Core>(&core, [](auto *) {}));
-        throneService->start(throneSocket);
-    }
-
-    // 根据配置调度执行选定的 I/O 运行引擎 (Reactor 或 Proactor)
-    int exitCode = 0;
+    // 根据配置在编译期绑定 Reactor 或 Proactor 模板实例化的 Core 并运行
 #if defined(MYNET_ENABLE_URING)
     if (cfg.server.engine == "proactor")
     {
-        exitCode = runServer<mynet::Proactor>(core, cfg, "Proactor (io_uring)");
-    }
-    else
-    {
-        exitCode = runServer<mynet::Reactor>(core, cfg, "Reactor (epoll)");
+        return runDaemonCore<mynet::Proactor>(cfg, configPath, throneSocket);
     }
 #else
     if (cfg.server.engine == "proactor")
     {
         LOG_WARN("Proactor (io_uring) is not enabled in this build; falling back to Reactor (epoll)");
     }
-    exitCode = runServer<mynet::Reactor>(core, cfg, "Reactor (epoll)");
 #endif
-
-    // 优雅关断
-    LOG_INFO("Shutting down mynet proxy kernel gracefully...");
-    g_reloadHandler = nullptr;
-    if (throneService != nullptr)
-    {
-        throneService->stop();
-    }
-    if (apiController != nullptr)
-    {
-        apiController->stop();
-    }
-    core.stop();
-
-    LOG_INFO("mynet kernel stopped. Statistics summary:");
-    LOG_INFO("  - Total Bytes Uploaded:   {} bytes", core.totalBytesUp());
-    LOG_INFO("  - Total Bytes Downloaded: {} bytes", core.totalBytesDown());
-    LOG_INFO("  - Total Traffic Forwarded: {} bytes", core.totalBytes());
-    return exitCode;
+    return runDaemonCore<mynet::Reactor>(cfg, configPath, throneSocket);
 }

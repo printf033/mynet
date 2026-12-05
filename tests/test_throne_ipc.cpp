@@ -154,7 +154,7 @@ TEST(ThroneIpcTest, EndToEndSocketPairInteraction)
     int sv[2];
     ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
 
-    auto core = std::make_shared<mynet::Core>();
+    auto core = std::make_shared<mynet::Core<>>();
     ThroneIpcService service(core);
 
     bool startCalled = false;
@@ -460,7 +460,7 @@ TEST(ThroneIpcTest, SingBoxConfigParsingAndMapping)
 
 TEST(ThroneIpcTest, ThroneStartAppliesSingBoxConfigToCore)
 {
-    auto core = std::make_shared<mynet::Core>();
+    auto core = std::make_shared<mynet::Core<>>();
     ThroneIpcService service(core);
 
     std::string_view singboxJson = R"json({

@@ -623,6 +623,10 @@ namespace mynet
                 handler_->drive();
                 handler_->notifyExternalData();
                 pump();
+                if (handler_->closeAfterResponse())
+                {
+                    closeAfterWrite_ = true;
+                }
                 if (closeAfterWrite_)
                 {
                     break;
@@ -632,6 +636,8 @@ namespace mynet
 
             if (rn == 0)
             {
+                handler_->onEof();
+                pump();
                 peerGone_ = true;
                 closeAfterWrite_ = true;
                 if (pendingBytes_ > 0)

@@ -14,6 +14,7 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <expected>
 #include <map>
 #include <optional>
@@ -531,6 +532,156 @@ namespace mynet::json
     {
         Parser p(json);
         return p.parse();
+    }
+
+    /**
+     * @brief 对 JSON 字符串字面量做转义（\" \\ \b \f \n \r \t 与控制字符）
+     */
+    [[nodiscard]] inline std::string escape(std::string_view s)
+    {
+        std::string out;
+        out.reserve(s.size() + 8);
+        for (const char c : s)
+        {
+            switch (c)
+            {
+            case '"':
+                out.append("\\\"");
+                break;
+            case '\\':
+                out.append("\\\\");
+                break;
+            case '\b':
+                out.append("\\b");
+                break;
+            case '\f':
+                out.append("\\f");
+                break;
+            case '\n':
+                out.append("\\n");
+                break;
+            case '\r':
+                out.append("\\r");
+                break;
+            case '\t':
+                out.append("\\t");
+                break;
+            default:
+                if (static_cast<unsigned char>(c) < 0x20)
+                {
+                    char buf[8]{};
+                    std::snprintf(buf, sizeof buf, "\\u%04x", static_cast<unsigned char>(c));
+                    out.append(buf);
+                }
+                else
+                {
+                    out.push_back(c);
+                }
+                break;
+            }
+        }
+        return out;
+    }
+
+    /**
+     * @brief 返回带双引号且已转义的 JSON 字符串字面量
+     */
+    [[nodiscard]] inline std::string quote(std::string_view s)
+    {
+        std::string out;
+        out.reserve(s.size() + 2);
+        out.push_back('"');
+        out.append(escape(s));
+        out.push_back('"');
+        return out;
+    }
+
+    /**
+     * @brief 追加一个 "key": value 形式的 JSON 成员（value 需调用方已序列化好）
+     */
+    inline void appendMember(std::string &out, std::string_view key, std::string_view rawValue, bool *first)
+    {
+        if (first != nullptr && !*first)
+        {
+            out.push_back(',');
+        }
+        out.append(quote(key));
+        out.push_back(':');
+        out.append(rawValue);
+        if (first != nullptr)
+        {
+            *first = false;
+        }
+    }
+
+    /**
+     * @brief 将 Value 序列化为规范化 JSON 字符串（Object 按键字典序输出，便于稳定指纹与判重）
+     */
+    inline void dumpInto(const Value &v, std::string &out)
+    {
+        if (v.isNull())
+        {
+            out.append("null");
+        }
+        else if (v.isBool())
+        {
+            out.append(v.asBool() ? "true" : "false");
+        }
+        else if (v.isInt())
+        {
+            out.append(std::to_string(v.asInt()));
+        }
+        else if (v.isDouble())
+        {
+            char buf[64]{};
+            auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v.asDouble());
+            if (ec == std::errc())
+            {
+                out.append(buf, static_cast<size_t>(ptr - buf));
+            }
+            else
+            {
+                out.append("0");
+            }
+        }
+        else if (v.isString())
+        {
+            out.append(quote(v.asString()));
+        }
+        else if (v.isArray())
+        {
+            out.push_back('[');
+            const auto &arr = v.asArray();
+            for (size_t i = 0; i < arr.size(); ++i)
+            {
+                if (i != 0)
+                    out.push_back(',');
+                dumpInto(arr[i], out);
+            }
+            out.push_back(']');
+        }
+        else if (v.isObject())
+        {
+            out.push_back('{');
+            bool first = true;
+            for (const auto &[k, val] : v.asObject())
+            {
+                if (!first)
+                    out.push_back(',');
+                first = false;
+                out.append(quote(k));
+                out.push_back(':');
+                dumpInto(val, out);
+            }
+            out.push_back('}');
+        }
+    }
+
+    [[nodiscard]] inline std::string dump(const Value &v)
+    {
+        std::string out;
+        dumpInto(v, out);
+        return out;
     }
 
 } // namespace mynet::json

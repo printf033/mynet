@@ -33,6 +33,7 @@
 namespace mynet::throne
 {
 
+    template <typename CoreT = Core<>>
     class ThroneIpcService
     {
     public:
@@ -40,7 +41,7 @@ namespace mynet::throne
         using StopCallback = std::function<std::string()>;
 
     private:
-        std::shared_ptr<Core> core_{nullptr};
+        std::shared_ptr<CoreT> core_{nullptr};
         std::string socketPath_{};
         int socketFd_{-1};
         std::atomic<bool> running_{false};
@@ -52,7 +53,7 @@ namespace mynet::throne
 
     public:
         ThroneIpcService() noexcept = default;
-        explicit ThroneIpcService(std::shared_ptr<Core> core) noexcept : core_(std::move(core)) {}
+        explicit ThroneIpcService(std::shared_ptr<CoreT> core) noexcept : core_(std::move(core)) {}
 
         ~ThroneIpcService() noexcept
         {
@@ -64,7 +65,7 @@ namespace mynet::throne
         ThroneIpcService(ThroneIpcService &&) = delete;
         ThroneIpcService &operator=(ThroneIpcService &&) = delete;
 
-        void setCore(std::shared_ptr<Core> core) noexcept { core_ = std::move(core); }
+        void setCore(std::shared_ptr<CoreT> core) noexcept { core_ = std::move(core); }
         void setOnStart(StartCallback cb) noexcept { onStart_ = std::move(cb); }
         void setOnStop(StopCallback cb) noexcept { onStop_ = std::move(cb); }
 

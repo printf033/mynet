@@ -26,6 +26,15 @@ if(MYNET_IS_TOP_LEVEL)
     endif()
     set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
     set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+    option(MYNET_USE_CCACHE "Use ccache compiler launcher when available" ON)
+    if(MYNET_USE_CCACHE AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
+        find_program(MYNET_CCACHE_PROGRAM ccache)
+        if(MYNET_CCACHE_PROGRAM)
+            set(CMAKE_CXX_COMPILER_LAUNCHER "${MYNET_CCACHE_PROGRAM}" CACHE STRING "CXX compiler launcher" FORCE)
+            message(STATUS "mynet: ccache enabled (${MYNET_CCACHE_PROGRAM})")
+        endif()
+    endif()
 endif()
 
 # C++26 contracts and reflection flags for GCC

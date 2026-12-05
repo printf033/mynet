@@ -44,6 +44,7 @@
 #include "hysteria2/inbound.hpp"
 #include "masque/inbound.hpp"
 #include "naive/inbound.hpp"
+#include "openai/inbound.hpp"
 #include "openconnect/inbound.hpp"
 #include "openvpn/inbound.hpp"
 #include "shadowsocks/inbound.hpp"

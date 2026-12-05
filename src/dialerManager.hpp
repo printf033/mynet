@@ -361,6 +361,7 @@ namespace mynet
 #include "hysteria2/outbound.hpp"
 #include "masque/outbound.hpp"
 #include "naive/outbound.hpp"
+#include "openai/outbound.hpp"
 #include "openconnect/outbound.hpp"
 #include "openvpn/outbound.hpp"
 #include "shadowsocks/outbound.hpp"

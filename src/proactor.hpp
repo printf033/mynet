@@ -200,6 +200,11 @@ namespace mynet
                 }
             }
 
+            [[nodiscard]] inline bool isInLoopThread() const noexcept
+            {
+                return ring_ != nullptr && std::this_thread::get_id() == loopThreadId_;
+            }
+
             inline void runInLoop(Task task)
             {
                 if (ring_ != nullptr && std::this_thread::get_id() == loopThreadId_)
@@ -1590,6 +1595,7 @@ namespace mynet
         [[nodiscard]] inline bool modWatch(int fd, uint32_t events) noexcept { return core_.modWatch(fd, events); }
         inline void delWatch(int fd) { core_.delWatch(fd); }
 
+        [[nodiscard]] inline bool isInLoopThread() const noexcept { return core_.isInLoopThread(); }
         inline void runInLoop(Task task) { core_.runInLoop(std::move(task)); }
         inline void queueInLoop(Task task) { core_.queueInLoop(std::move(task)); }
 
@@ -1867,6 +1873,11 @@ namespace mynet
         /**
          * @brief 将外部 Acceptor（如 TProxy / 多端口入站）创建的 Connection 纳入 Proactor 异步 io_uring 托管
          */
+        inline void flushConnection(int fd)
+        {
+            core_.maybeStartConnSend(fd);
+        }
+
         inline bool adoptConnection(Connection *conn)
         {
             if (conn == nullptr || conn->fd() < 0) [[unlikely]]
@@ -1875,7 +1886,13 @@ namespace mynet
             }
             const int clientFd = conn->fd();
             connections_[clientFd] = conn;
+            if (Handler *h = conn->handler(); h != nullptr && !h->hasLoopScheduler())
+            {
+                h->setLoopScheduler([this](std::function<void()> t) { core_.queueInLoop(std::move(t)); },
+                                    [this, clientFd]() { flushConnection(clientFd); });
+            }
             core_.tracks_.emplace(clientFd, detail::ProactorCore::ConnTrack{});
+            conn->handle();
             core_.maybeStartConnSend(clientFd);
             core_.startConnRecv(clientFd);
             return true;
@@ -2216,6 +2233,11 @@ namespace mynet
                     conn->setPeerAddr(op->addr);
                     conn->setTransport(TransportType::TCP);
                     connections_[clientFd] = conn;
+                    if (Handler *h = conn->handler(); h != nullptr && !h->hasLoopScheduler())
+                    {
+                        h->setLoopScheduler([this](std::function<void()> t) { core_.queueInLoop(std::move(t)); },
+                                            [this, clientFd]() { flushConnection(clientFd); });
+                    }
                     core_.tracks_.emplace(clientFd, detail::ProactorCore::ConnTrack{});
                     core_.maybeStartConnSend(clientFd);
                     core_.startConnRecv(clientFd);
@@ -2298,6 +2320,16 @@ namespace mynet
                 else if (res == -EAGAIN || res == -EINTR)
                 {
                     core_.startConnRecv(op->fd);
+                }
+                else if (res == 0)
+                {
+                    if (Handler *h = conn->handler(); h != nullptr)
+                    {
+                        h->onEof();
+                        conn->pump();
+                    }
+                    conn->setCloseAfterWrite(true);
+                    core_.maybeStartConnSend(op->fd);
                 }
                 else
                 {

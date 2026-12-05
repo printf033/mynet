@@ -448,6 +448,7 @@ namespace mynet
 
         bool inboundClosed_{false};
         bool outboundClosed_{false};
+        bool inboundEofNotified_{false};
         bool sockmapPaused_{false};
         size_t pipeUpPending_{0};
         size_t pipeDownPending_{0};
@@ -455,6 +456,11 @@ namespace mynet
         bool disableSpliceForSession_{false};
         uint64_t inDetachHookToken_{0};
         uint64_t outDetachHookToken_{0};
+
+        uint64_t reportedBytesUp_{0};
+        uint64_t reportedBytesDown_{0};
+        std::atomic<uint64_t> *globalBytesUp_{nullptr};
+        std::atomic<uint64_t> *globalBytesDown_{nullptr};
 
         StateChangeCallback onStateChange_{nullptr};
         CloseCallback onClose_{nullptr};
@@ -811,14 +817,39 @@ namespace mynet
                     }
                     return;
                 }
-                if (conn->handleWrite() == IO_STATUS::CLOSE)
+                if (loopHooks_.hasAsyncRelay() && h->hasLoopScheduler())
                 {
-                    markInboundClosed();
+                    h->flushAsyncWrite();
+                    if (queued > 0)
+                    {
+                        stats_.bytesDown += queued;
+                        stats_.touch();
+                    }
+                    return;
                 }
-                else if (queued > 0)
+                const IO_STATUS wst = conn->handleWrite();
+                if (queued > 0 && (wst != IO_STATUS::CLOSE || !conn->hasQueuedWrite()))
                 {
                     stats_.bytesDown += queued;
                     stats_.touch();
+                }
+                if (wst == IO_STATUS::CLOSE)
+                {
+                    markInboundClosed();
+                    if (h->hasLoopScheduler() && loopHooks_.postTask)
+                    {
+                        std::weak_ptr<ForwarderStreamSession> weak = weak_from_this();
+                        loopHooks_.postTask(
+                            [weak]()
+                            {
+                                auto self = weak.lock();
+                                if (self != nullptr && self->inbound_ != nullptr)
+                                {
+                                    self->inbound_->setCloseAfterResponse(true);
+                                    self->inbound_->flushAsyncWrite();
+                                }
+                            });
+                    }
                 }
                 return;
             }
@@ -1443,48 +1474,76 @@ namespace mynet
         {
             PumpResult result{};
 
-            // 1. 上行泵送：Inbound RequestBuffer -> Outbound sendPayload()
-            if (inbound_ != nullptr && outbound_ != nullptr && !outbound_->requiresHandshakeBeforePayload() &&
-                !outboundClosed_)
+            auto pumpUp = [&]() noexcept -> bool
             {
-                const size_t avail = inbound_->requestBytes();
-                if (avail > 0)
+                if (inbound_ == nullptr || outbound_ == nullptr || outbound_->requiresHandshakeBeforePayload() ||
+                    outboundClosed_)
                 {
-                    const size_t toPump = std::min(avail, config_.bufferChunkSize);
-                    std::string_view chunk(inbound_->requestBegin(), toPump);
-                    if (auto res = outbound_->sendPayload(chunk); res)
-                    {
-                        inbound_->requestConsume(toPump);
-                        if (!hasOutboundSink())
-                        {
-                            stats_.bytesUp += toPump;
-                            ++stats_.packetsUp;
-                            stats_.touch();
-                        }
-                        result.bytesUp += toPump;
-                    }
+                    return false;
                 }
-            }
-
-            // 2. 下行泵送：Outbound RequestBuffer -> Inbound sendPayload()
-            if (outbound_ != nullptr && inbound_ != nullptr && !inboundClosed_)
-            {
-                const size_t avail = outbound_->requestBytes();
-                if (avail > 0)
+                const size_t avail = inbound_->requestBytes();
+                if (avail == 0)
                 {
-                    const size_t toPump = std::min(avail, config_.bufferChunkSize);
-                    std::string_view chunk(outbound_->requestBegin(), toPump);
-                    if (auto res = inbound_->sendPayload(chunk); res)
+                    return false;
+                }
+                const size_t toPump = std::min(avail, config_.bufferChunkSize);
+                std::string_view chunk(inbound_->requestBegin(), toPump);
+                if (auto res = outbound_->sendPayload(chunk); res)
+                {
+                    inbound_->requestConsume(toPump);
+                    if (!hasOutboundSink())
                     {
-                        outbound_->requestConsume(toPump);
-                        if (!hasInboundSink())
-                        {
-                            stats_.bytesDown += toPump;
-                            ++stats_.packetsDown;
-                            stats_.touch();
-                        }
-                        result.bytesDown += toPump;
+                        stats_.bytesUp += toPump;
+                        ++stats_.packetsUp;
+                        stats_.touch();
                     }
+                    result.bytesUp += toPump;
+                    return true;
+                }
+                return false;
+            };
+
+            auto pumpDown = [&]() noexcept -> bool
+            {
+                if (outbound_ == nullptr || inbound_ == nullptr || inboundClosed_)
+                {
+                    return false;
+                }
+                const size_t avail = outbound_->requestBytes();
+                if (avail == 0)
+                {
+                    return false;
+                }
+                const size_t toPump = std::min(avail, config_.bufferChunkSize);
+                std::string_view chunk(outbound_->requestBegin(), toPump);
+                if (auto res = inbound_->sendPayload(chunk); res)
+                {
+                    outbound_->requestConsume(toPump);
+                    if (!hasInboundSink())
+                    {
+                        stats_.bytesDown += toPump;
+                        ++stats_.packetsDown;
+                        stats_.touch();
+                    }
+                    result.bytesDown += toPump;
+                    return true;
+                }
+                return false;
+            };
+
+            const size_t maxPasses = (!inboundChannelDriven_ && inboundFd() < 0) ? config_.pumpReadMaxRounds : 1;
+            for (size_t pass = 0; pass < maxPasses; ++pass)
+            {
+                const bool didUp = pumpUp();
+                const bool didDown = pumpDown();
+                // 若本地客户端端点（如 TLS 握手响应）在消费下行报文后立即产出了新的上行握手帧，顺势回泵一次
+                if (inbound_ != nullptr && inbound_->requestBytes() > 0 && pumpUp())
+                {
+                    continue;
+                }
+                if (!didUp && !didDown)
+                {
+                    break;
                 }
             }
 
@@ -1663,6 +1722,29 @@ namespace mynet
          *
          * @return PumpResult 本轮双向泵送成功传输的数据字节统计 (bytesUp 与 bytesDown)
          */
+        inline void bindGlobalCounters(std::atomic<uint64_t> *up, std::atomic<uint64_t> *down) noexcept
+        {
+            globalBytesUp_ = up;
+            globalBytesDown_ = down;
+            syncGlobalCounters();
+        }
+
+        inline void syncGlobalCounters() noexcept
+        {
+            if (globalBytesUp_ != nullptr && stats_.bytesUp > reportedBytesUp_)
+            {
+                const uint64_t delta = stats_.bytesUp - reportedBytesUp_;
+                reportedBytesUp_ = stats_.bytesUp;
+                globalBytesUp_->fetch_add(delta, std::memory_order_relaxed);
+            }
+            if (globalBytesDown_ != nullptr && stats_.bytesDown > reportedBytesDown_)
+            {
+                const uint64_t delta = stats_.bytesDown - reportedBytesDown_;
+                reportedBytesDown_ = stats_.bytesDown;
+                globalBytesDown_->fetch_add(delta, std::memory_order_relaxed);
+            }
+        }
+
         PumpResult pump() noexcept
         {
             if (state_ == ForwardSessionState::CLOSED || state_ == ForwardSessionState::ERROR)
@@ -1684,6 +1766,7 @@ namespace mynet
                 PumpResult result = pumpMemoryBridging();
                 flushInboundResponses();
                 checkCloseCascade();
+                syncGlobalCounters();
                 if (loopHooks_.notifySession)
                 {
                     loopHooks_.notifySession(id_);
@@ -1776,6 +1859,13 @@ namespace mynet
             PumpResult memRes = pumpMemoryBridging();
             result.bytesUp += memRes.bytesUp;
             result.bytesDown += memRes.bytesDown;
+
+            if (config_.propagateClose && outbound_ != nullptr &&
+                (outboundClosed_ || outbound_->closeAfterResponse()) && outbound_->requestBytes() == 0 &&
+                inbound_ != nullptr)
+            {
+                inbound_->setCloseAfterResponse(true);
+            }
 
             flushOutboundResponses();
             flushInboundResponses();
@@ -1879,6 +1969,7 @@ namespace mynet
 
             // 3. 半关闭与全关闭状态检测与级联
             checkCloseCascade();
+            syncGlobalCounters();
 
             return result;
         }
@@ -1989,6 +2080,9 @@ namespace mynet
 
             inbound_ = nullptr;
             outbound_ = nullptr;
+            syncGlobalCounters();
+            globalBytesUp_ = nullptr;
+            globalBytesDown_ = nullptr;
             setState(ForwardSessionState::CLOSED);
 
             if (onClose_)
@@ -2110,6 +2204,15 @@ namespace mynet
                 if (outbound_->closeAfterResponse() && (inbound_ == nullptr || inbound_->requestBytes() == 0))
                 {
                     outboundClosed_ = true;
+                }
+                if (outboundClosed_ && !inboundEofNotified_ && inbound_ != nullptr &&
+                    (outbound_ == nullptr || outbound_->requestBytes() == 0))
+                {
+                    inboundEofNotified_ = true;
+                    if (inboundChannelDriven_ || inboundFd() < 0)
+                    {
+                        inbound_->onEof();
+                    }
                 }
                 if (config_.propagateClose && inbound_ != nullptr && outbound_->requestBytes() == 0)
                 {
@@ -2306,14 +2409,13 @@ namespace mynet
         {
             if (session->stats().bytesUp > 0)
             {
-                totalBytesUp_.fetch_add(session->stats().bytesUp, std::memory_order_relaxed);
                 totalPacketsUp_.fetch_add(session->stats().packetsUp, std::memory_order_relaxed);
             }
             if (session->stats().bytesDown > 0)
             {
-                totalBytesDown_.fetch_add(session->stats().bytesDown, std::memory_order_relaxed);
                 totalPacketsDown_.fetch_add(session->stats().packetsDown, std::memory_order_relaxed);
             }
+            session->bindGlobalCounters(&totalBytesUp_, &totalBytesDown_);
 
             if (loopHooks_.active())
             {
@@ -2383,7 +2485,8 @@ namespace mynet
         std::shared_ptr<ForwarderStreamSession>
         bridgeDispatched(Handler &inbound, std::unique_ptr<Handler> outbound, int inFd, int outFd, bool ownsOutboundFd,
                          bool connecting, bool connectDeferred, const sockaddr_in &peerAddr, const Address &target,
-                         std::string outboundTag, std::optional<ForwarderConfig> cfg = std::nullopt)
+                         std::string outboundTag, std::optional<ForwarderConfig> cfg = std::nullopt,
+                         std::shared_ptr<IStreamChannel> outboundChannel = nullptr)
         {
             const ForwarderConfig actualConfig = cfg.value_or(defaultConfig_);
             const uint64_t sid = nextSessionId_.fetch_add(1, std::memory_order_relaxed);
@@ -2397,7 +2500,38 @@ namespace mynet
 
             Handler *outPtr = session->outbound();
             const int resolvedInFd = (inFd >= 0) ? inFd : inbound.fd();
-            [[maybe_unused]] auto preFlushed = session->attach(inbound, *outPtr, resolvedInFd, outFd, false);
+            [[maybe_unused]] auto preFlushed =
+                (outboundChannel != nullptr)
+                    ? session->attachChannels(inbound, nullptr, *outPtr, std::move(outboundChannel), resolvedInFd, outFd,
+                                              false)
+                    : session->attach(inbound, *outPtr, resolvedInFd, outFd, false);
+            recordAndStoreSession(session);
+            return session;
+        }
+
+        /**
+         * @brief 为核内本地发起的客户端请求（如 Agent 调用大模型 / HTTP）创建托管于 Forwarder 的出站转发会话
+         */
+        std::shared_ptr<ForwarderStreamSession>
+        bridgeClient(std::unique_ptr<Handler> clientInbound, std::unique_ptr<Handler> outbound, int outFd,
+                     bool ownsOutboundFd, bool connecting, bool connectDeferred, const sockaddr_in &peerAddr,
+                     const Address &target, std::string outboundTag,
+                     std::optional<ForwarderConfig> cfg = std::nullopt)
+        {
+            const ForwarderConfig actualConfig = cfg.value_or(defaultConfig_);
+            const uint64_t sid = nextSessionId_.fetch_add(1, std::memory_order_relaxed);
+            auto session = std::make_shared<ForwarderStreamSession>(sid, actualConfig);
+            session->setSockmapFd(sockmapFd_);
+            session->setOwnsOutboundFd(ownsOutboundFd);
+            session->setOutboundConnectState(connecting, connectDeferred, peerAddr);
+            session->setTarget(target);
+            session->setOutboundTag(std::move(outboundTag));
+            session->setOwnedInbound(std::move(clientInbound));
+            session->setOwnedOutbound(std::move(outbound));
+
+            Handler *inPtr = session->inbound();
+            Handler *outPtr = session->outbound();
+            [[maybe_unused]] auto preFlushed = session->attach(*inPtr, *outPtr, -1, outFd, false);
             recordAndStoreSession(session);
             return session;
         }
@@ -2490,12 +2624,10 @@ namespace mynet
             PumpResult res = session.pump();
             if (res.bytesUp > 0)
             {
-                totalBytesUp_.fetch_add(res.bytesUp, std::memory_order_relaxed);
                 totalPacketsUp_.fetch_add(1, std::memory_order_relaxed);
             }
             if (res.bytesDown > 0)
             {
-                totalBytesDown_.fetch_add(res.bytesDown, std::memory_order_relaxed);
                 totalPacketsDown_.fetch_add(1, std::memory_order_relaxed);
             }
             return res.total();
@@ -2528,12 +2660,10 @@ namespace mynet
                     PumpResult res = session->pump();
                     if (res.bytesUp > 0)
                     {
-                        totalBytesUp_.fetch_add(res.bytesUp, std::memory_order_relaxed);
                         totalPacketsUp_.fetch_add(1, std::memory_order_relaxed);
                     }
                     if (res.bytesDown > 0)
                     {
-                        totalBytesDown_.fetch_add(res.bytesDown, std::memory_order_relaxed);
                         totalPacketsDown_.fetch_add(1, std::memory_order_relaxed);
                     }
                     totalPumped += res.total();
@@ -2880,6 +3010,7 @@ namespace mynet
                 if (pair.second != nullptr)
                 {
                     pair.second->close(true);
+                    pair.second->bindGlobalCounters(nullptr, nullptr);
                 }
             }
             for (auto &pair : dgrams)
