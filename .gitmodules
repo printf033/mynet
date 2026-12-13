@@ -4,3 +4,6 @@
 [submodule "thirdparty/ThroneForAndroid"]
 	path = thirdparty/ThroneForAndroid
 	url = https://github.com/throneproj/ThroneForAndroid.git
+[submodule "thirdparty/mynet-tui"]
+	path = thirdparty/mynet-tui
+	url = https://github.com/printf033/mynet-tui.git
