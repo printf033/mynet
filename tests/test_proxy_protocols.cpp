@@ -1,28 +1,55 @@
 #include "address.hpp"
-#include "block/block.hpp"
+#include "block/inbound.hpp"
+#include "block/outbound.hpp"
+#include "block/protocol.hpp"
 #include "cipher.hpp"
 #include "connection.hpp"
 #include "digest.hpp"
-#include "direct/direct.hpp"
+#include "direct/inbound.hpp"
+#include "direct/outbound.hpp"
+#include "direct/protocol.hpp"
 #include "dns/cache.hpp"
 #include "dns/dns.hpp"
-#include "dns/handler.hpp"
+#include "dns/inbound.hpp"
+#include "dns/outbound.hpp"
+#include "dns/protocol.hpp"
 #include "encoding.hpp"
-#include "http/http.hpp"
-#include "hysteria2/hysteria2.hpp"
+#include "http/inbound.hpp"
+#include "http/outbound.hpp"
+#include "hysteria2/inbound.hpp"
+#include "hysteria2/outbound.hpp"
+#include "hysteria2/protocol.hpp"
 #include "kdf.hpp"
-#include "shadowsocks/shadowsocks.hpp"
-#include "shadowtls/shadowtls.hpp"
-#include "snell/snell.hpp"
+#include "shadowsocks/inbound.hpp"
+#include "shadowsocks/outbound.hpp"
+#include "shadowsocks/protocol.hpp"
+#include "shadowtls/inbound.hpp"
+#include "shadowtls/outbound.hpp"
+#include "shadowtls/protocol.hpp"
+#include "snell/inbound.hpp"
+#include "snell/outbound.hpp"
+#include "snell/protocol.hpp"
 #include "sniffer.hpp"
-#include "socks/socks.hpp"
-#include "socks/socks4.hpp"
-#include "socks/socks5.hpp"
-#include "transparent.hpp"
-#include "trojan/trojan.hpp"
-#include "tuic/tuic.hpp"
-#include "vless/vless.hpp"
-#include "vmess/vmess.hpp"
+#include "socks/inbound.hpp"
+#include "socks/outbound.hpp"
+#include "socks/socks4_protocol.hpp"
+#include "socks/socks5_protocol.hpp"
+#include "socks/socks_protocol.hpp"
+#include "transparent/acceptor.hpp"
+#include "transparent/inbound.hpp"
+#include "transparent/protocol.hpp"
+#include "trojan/inbound.hpp"
+#include "trojan/outbound.hpp"
+#include "trojan/protocol.hpp"
+#include "tuic/inbound.hpp"
+#include "tuic/outbound.hpp"
+#include "tuic/protocol.hpp"
+#include "vless/inbound.hpp"
+#include "vless/outbound.hpp"
+#include "vless/protocol.hpp"
+#include "vmess/inbound.hpp"
+#include "vmess/outbound.hpp"
+#include "vmess/protocol.hpp"
 #include <gtest/gtest.h>
 #include <string>
 #include <vector>
@@ -42,6 +69,11 @@ static_assert(MandatoryMethodConnection<HandlerInboundSocks>,
 static_assert(HandlerConstraint<HandlerInboundHttpProxy>, "HandlerInboundHttpProxy must satisfy HandlerConstraint");
 static_assert(MandatoryMethodConnection<HandlerInboundHttpProxy>,
               "HandlerInboundHttpProxy must satisfy MandatoryMethodConnection");
+
+static_assert(HandlerConstraint<HandlerOutboundHttpProxy>,
+              "HandlerOutboundHttpProxy must satisfy HandlerConstraint");
+static_assert(MandatoryMethodConnection<HandlerOutboundHttpProxy>,
+              "HandlerOutboundHttpProxy must satisfy MandatoryMethodConnection");
 
 static_assert(HandlerConstraint<HandlerInboundTrojan>, "HandlerInboundTrojan must satisfy HandlerConstraint");
 static_assert(MandatoryMethodConnection<HandlerInboundTrojan>,
@@ -223,6 +255,22 @@ TEST(HandlerSocksTest, AutoDetectSocks4AndSocks5)
 // 3. HTTP 代理 (HandlerInboundHttpProxy) 测试
 // =============================================================================
 
+TEST(HttpAuthorityTest, ParsesHostPortAndBracketedIpv6)
+{
+    const auto ipv6 = Address::parseHostPort("[2001:db8::1]:8443", 443);
+    ASSERT_TRUE(ipv6.has_value());
+    EXPECT_EQ(ipv6->host, "2001:db8::1");
+    EXPECT_EQ(ipv6->port, 8443);
+
+    const auto defaultPort = Address::parseHostPort("example.com", 443);
+    ASSERT_TRUE(defaultPort.has_value());
+    EXPECT_EQ(defaultPort->host, "example.com");
+    EXPECT_EQ(defaultPort->port, 443);
+
+    EXPECT_FALSE(Address::parseHostPort("example.com:65536", 443).has_value());
+    EXPECT_FALSE(Address::parseHostPort("[2001:db8::1]:", 443).has_value());
+}
+
 TEST(HandlerHttpProxyTest, ConnectTunneling)
 {
     HandlerInboundHttpProxy handler;
@@ -231,7 +279,7 @@ TEST(HandlerHttpProxyTest, ConnectTunneling)
         [&](uint8_t cmd, const Address &target)
         {
             requestCalled = true;
-            EXPECT_EQ(cmd, http_proxy::kCmdConnect);
+            EXPECT_EQ(cmd, http::proxy::kCmdConnect);
             EXPECT_EQ(target.host, "example.com");
             EXPECT_EQ(target.port, 443);
         });
@@ -256,7 +304,7 @@ TEST(HandlerHttpProxyTest, PlainHttpForwardProxy)
     handler.setOnRequest(
         [](uint8_t cmd, const Address &target)
         {
-            EXPECT_EQ(cmd, http_proxy::kCmdPlain);
+            EXPECT_EQ(cmd, http::proxy::kCmdPlain);
             EXPECT_EQ(target.host, "example.org");
             EXPECT_EQ(target.port, 8080);
         });
@@ -282,7 +330,7 @@ TEST(HandlerHttpProxyTest, BasicAuthCheck)
     std::string reqNoAuth = "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n";
     feed(handler, reqNoAuth);
     handler.handle();
-    EXPECT_EQ(handler.stage(), HttpProxyStage::ERROR);
+    EXPECT_EQ(handler.stage(), InboundStage::ERROR);
     ASSERT_TRUE(handler.hasResponse());
     std::string resp407 = handler.takeResponse();
     EXPECT_TRUE(resp407.starts_with("HTTP/1.1 407 Proxy Authentication Required"));
@@ -298,6 +346,25 @@ TEST(HandlerHttpProxyTest, BasicAuthCheck)
     ASSERT_TRUE(handler.hasResponse());
     std::string resp200 = handler.takeResponse();
     EXPECT_TRUE(resp200.starts_with("HTTP/1.1 200 Connection Established"));
+}
+
+TEST(HandlerHttpProxyTest, OutboundConnectUsesLlhttpAndPreservesTunnelBytes)
+{
+    HandlerOutboundHttpProxy handler(Address::fromHostPort("example.com", 443));
+
+    handler.handle();
+    ASSERT_TRUE(handler.hasResponse());
+    EXPECT_TRUE(handler.takeResponse().starts_with("CONNECT example.com:443 HTTP/1.1\r\n"));
+
+    feed(handler, "HTTP/1.1 200 Connection Established\r\n");
+    handler.handle();
+    EXPECT_EQ(handler.outboundStage(), OutboundStage::CONNECTING);
+
+    feed(handler, "\r\nTLS");
+    handler.handle();
+    EXPECT_EQ(handler.outboundStage(), OutboundStage::STREAMING);
+    ASSERT_EQ(handler.requestBytes(), 3u);
+    EXPECT_EQ(std::string(handler.requestBegin(), handler.requestBytes()), "TLS");
 }
 
 // =============================================================================

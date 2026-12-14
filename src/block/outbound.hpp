@@ -1,43 +1,39 @@
 #pragma once
 
-#include "../dialer.hpp"
-#include "block.hpp"
-#include <memory>
-#include <string>
-#include <utility>
+#include "../handler.hpp"
+#include "protocol.hpp"
 
-namespace mynet
+namespace mynet::handler
 {
 
-    /**
-     * @brief 拦截黑洞拨号器 (DialerBlock / OutboundBlock)
+/**
+     * @brief 广义代理协议：拦截阻断出站处理器 (Block Outbound Proxy Handler)
      */
-    class DialerBlock : public Dialer
+    class HandlerOutboundBlock : public HandlerOutbound
     {
     public:
-        explicit DialerBlock(std::string tag = "block", DialerOptions options = {})
-            : Dialer(std::move(tag), "block", std::move(options))
+        [[nodiscard]] bool canSplice() const noexcept override { return false; }
+
+        HandlerOutboundBlock() noexcept
         {
+            setCloseAfterResponse(true);
+            setStage(OutboundStage::ERROR);
         }
 
-        Result<OutboundDialResult> dialForwarder(const Address &target, DialContext ctx = {}) override
+        void reset() noexcept override
         {
-            (void)ctx;
-            OutboundDialResult res;
-            res.fd = -1;
-            res.handler = std::make_unique<handler::HandlerOutboundBlock>();
-            res.outboundTag = tag_;
-            res.targetEndpoint = target.toString();
-            res.immediateConnected = false;
-            return res;
+            HandlerOutbound::reset();
+            setCloseAfterResponse(true);
+            setStage(OutboundStage::ERROR);
         }
 
-        Result<int> dialDatagram(const Address &target) override
+        void handle() override
         {
-            (void)target;
-            return std::unexpected(ERR::CONNECT_FAILED);
+            if (requestBytes() > 0)
+            {
+                requestConsume(requestBytes());
+            }
+            setCloseAfterResponse(true);
         }
     };
-
-
-} // namespace mynet
+} // namespace mynet::handler

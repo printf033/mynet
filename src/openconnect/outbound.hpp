@@ -1,42 +1,53 @@
 #pragma once
 
-#include "../dialerManager.hpp"
-#include "openconnect.hpp"
-#include <memory>
-#include <string>
-#include <string_view>
-#include <utility>
+#include "../handler.hpp"
+#include "protocol.hpp"
 
-namespace mynet
+namespace mynet::handler
 {
 
-    class DialerOpenConnect : public Dialer
+class HandlerOutboundOpenConnect : public HandlerOutbound
     {
     private:
-        std::string serverHost_{};
-        uint16_t serverPort_{443};
+        Address target_{};
+        bool sent_{false};
 
     public:
-        DialerOpenConnect(std::string tag, std::string serverHost, uint16_t serverPort, DialerOptions options = {})
-            : Dialer(std::move(tag), "openconnect", std::move(options)),
-              serverHost_(std::move(serverHost)),
-              serverPort_(serverPort)
+        explicit HandlerOutboundOpenConnect(const Address &target) : target_(target) {}
+
+        void reset() noexcept override
         {
+            HandlerOutbound::reset();
+            sent_ = false;
         }
 
-        [[nodiscard]] std::string_view serverHost() const noexcept override { return serverHost_; }
-        [[nodiscard]] uint16_t serverPort() const noexcept override { return serverPort_; }
-
-        Result<OutboundDialResult> dialForwarder(const Address &target, DialContext ctx = {}) override
+        void onConnect(int fd) noexcept override
         {
-            return dialForwarderHelper<handler::HandlerOutboundOpenConnect>(serverHost_, serverPort_, target, ctx);
+            HandlerOutbound::onConnect(fd);
+            if (!sent_)
+            {
+                sent_ = true;
+                std::string req = "CONNECT /CSCOSSLC/tunnel HTTP/1.1\r\nHost: " + target_.toString() +
+                                  "\r\nX-CSTP-Version: 1\r\n\r\n";
+                [[maybe_unused]] auto _ = pushResponse(req);
+            }
         }
 
-        Result<int> dialDatagram(const Address &target) override
+        void handle() override
         {
-            (void)target;
-            return std::unexpected(ERR::CONNECT_FAILED);
+            if (outboundStage() == OutboundStage::STREAMING)
+                return;
+            std::string_view view(requestBegin(), requestBytes());
+            const size_t hdrEnd = view.find("\r\n\r\n");
+            if (hdrEnd == std::string_view::npos)
+                return;
+            if (view.find("200") == std::string_view::npos)
+            {
+                setStage(OutboundStage::ERROR);
+                return;
+            }
+            requestConsume(hdrEnd + 4);
+            setStage(OutboundStage::STREAMING);
         }
     };
-
-} // namespace mynet
+} // namespace mynet::handler

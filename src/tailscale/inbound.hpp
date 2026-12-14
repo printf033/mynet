@@ -1,27 +1,25 @@
 #pragma once
 
-#include "../acceptorManager.hpp"
-#include "tailscale.hpp"
-#include <memory>
-#include <string>
-#include <utility>
+#include "../handler.hpp"
+#include "protocol.hpp"
 
-namespace mynet
+namespace mynet::handler
 {
 
-    class AcceptorTailscale : public Acceptor
+class HandlerInboundTailscale : public HandlerInbound
     {
     public:
-        AcceptorTailscale(std::string tag = "tailscale", std::string host = "0.0.0.0", uint16_t port = 41641,
-                          bool enableSniffing = false)
-            : Acceptor(std::move(tag), "tailscale", std::move(host), port, enableSniffing)
+        void handle() override
         {
-        }
-
-        [[nodiscard]] std::unique_ptr<Handler> createHandler() override
-        {
-            return std::make_unique<handler::HandlerInboundTailscale>();
+            if (inboundStage() == InboundStage::STREAMING)
+                return;
+            if (requestBytes() < 5)
+                return;
+            targetAddress_ = Address::fromIPv4(htonl(INADDR_LOOPBACK), 0);
+            setStage(InboundStage::STREAMING);
+            onMessageComplete();
+            if (requestCallback_)
+                requestCallback_(0x01, *targetAddress_);
         }
     };
-
-} // namespace mynet
+} // namespace mynet::handler

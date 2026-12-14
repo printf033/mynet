@@ -1,162 +1,598 @@
 #pragma once
 
-#include "../acceptorManager.hpp"
-#include "http.hpp"
-#include "v2/handler.hpp"
-#include "v3/handler.hpp"
+#include "../handler.hpp"
+#include "parser.hpp"
+#include "serializer.hpp"
+#include <atomic>
 #include <memory>
-#include <string>
-#include <string_view>
-#include <utility>
 
-namespace mynet
+namespace mynet::handler
 {
 
-    /**
-     * @brief HTTP 代理协议接收器 (AcceptorHttp / InboundHttp)
-     */
-    class AcceptorHttp : public Acceptor
+    class HandlerInboundHttpProxy : public HandlerInbound, public http::HttpParser<http::HTTP_MODE::REQUEST>
     {
+    public:
+        using AuthCallback = std::function<bool(std::string_view user, std::string_view pass)>;
+
     private:
-        std::string username_{};
-        std::string password_{};
+        enum class ProxyState : uint8_t
+        {
+            REQUEST,
+            STREAMING,
+            ERROR
+        };
+        ProxyState proxyState_{ProxyState::REQUEST};
+        AuthCallback authCallback_{nullptr};
+        size_t parserBytes_{0};
+        bool headersProcessed_{false};
+        bool isConnectMethod_{false};
+        std::string uri_{};
 
     public:
-        AcceptorHttp(std::string tag = "http", std::string host = "0.0.0.0", uint16_t port = 8080,
-                    std::string username = "", std::string password = "", bool enableSniffing = true)
-            : Acceptor(std::move(tag), "http", std::move(host), port, enableSniffing),
-              username_(std::move(username)),
-              password_(std::move(password))
+        HandlerInboundHttpProxy() noexcept { pauseAfterHeadersComplete(); }
+        ~HandlerInboundHttpProxy() noexcept override = default;
+
+        HandlerInboundHttpProxy(const HandlerInboundHttpProxy &) = delete;
+        HandlerInboundHttpProxy &operator=(const HandlerInboundHttpProxy &) = delete;
+        HandlerInboundHttpProxy(HandlerInboundHttpProxy &&) = delete;
+        HandlerInboundHttpProxy &operator=(HandlerInboundHttpProxy &&) = delete;
+
+        void setAuthenticator(AuthCallback cb) noexcept { authCallback_ = std::move(cb); }
+
+        [[nodiscard]] bool isConnectMethod() const noexcept { return isConnectMethod_; }
+
+        void reset() noexcept override
         {
+            HandlerInbound::reset();
+            resetParser();
+            pauseAfterHeadersComplete();
+            proxyState_ = ProxyState::REQUEST;
+            parserBytes_ = 0;
+            headersProcessed_ = false;
+            isConnectMethod_ = false;
+            uri_.clear();
         }
 
-        [[nodiscard]] bool match(std::span<const uint8_t> initialBytes) const noexcept override
+        void onHeadersComplete() noexcept override
         {
-            if (initialBytes.size() < 3)
-                return false;
-            std::string_view sv(reinterpret_cast<const char *>(initialBytes.data()), initialBytes.size());
-            return sv.starts_with("GET ") || sv.starts_with("POST ") || sv.starts_with("CONNECT ") ||
-                   sv.starts_with("HEAD ") || sv.starts_with("PUT ") || sv.starts_with("DELETE ") ||
-                   sv.starts_with("OPTIONS ");
-        }
-
-        [[nodiscard]] std::unique_ptr<Handler> createHandler() override
-        {
-            auto h = std::make_unique<handler::HandlerInboundHttpProxy>();
-            if (!username_.empty() || !password_.empty())
+            if (headersProcessed_)
             {
-                std::string u = username_;
-                std::string p = password_;
-                h->setAuthenticator([u, p](std::string_view user, std::string_view pass)
-                                    { return user == u && (p.empty() || pass == p); });
+                return;
             }
-            return h;
+            headersProcessed_ = true;
+            uri_ = url();
+
+            if (authCallback_ && !checkAuth())
+            {
+                sendError(407, "Proxy-Authenticate: Basic realm=\"Proxy\"");
+                return;
+            }
+
+            if (method() == HTTP_CONNECT)
+            {
+                isConnectMethod_ = true;
+                command_ = http::proxy::kCmdConnect;
+                targetAddress_ = parseTargetAddress(uri_, 443);
+                if (!targetAddress_)
+                {
+                    sendError(400);
+                    return;
+                }
+
+                static constexpr std::string_view established = "HTTP/1.1 200 Connection Established\r\n\r\n";
+                [[maybe_unused]] auto result = pushResponse(established);
+                proxyState_ = ProxyState::STREAMING;
+                setStage(InboundStage::STREAMING);
+                if (requestCallback_)
+                {
+                    requestCallback_(command_, *targetAddress_);
+                }
+                return;
+            }
+
+            command_ = http::proxy::kCmdPlain;
+            targetAddress_ = parseUriAddress(uri_);
+            if (!targetAddress_)
+            {
+                targetAddress_ = extractHostHeader();
+            }
+            if (!targetAddress_)
+            {
+                sendError(400);
+                return;
+            }
+
+            proxyState_ = ProxyState::STREAMING;
+            setStage(InboundStage::STREAMING);
+            if (requestCallback_)
+            {
+                requestCallback_(command_, *targetAddress_);
+            }
+        }
+
+        void onParseError([[maybe_unused]] const char *reason) noexcept override { sendError(400); }
+
+        void onMessageComplete() noexcept override { HandlerInbound::onMessageComplete(); }
+        void onUpgrade() noexcept override { HandlerInbound::onUpgrade(); }
+
+        void handle() override
+        {
+            if (proxyState_ != ProxyState::REQUEST || requestBytes() <= parserBytes_)
+            {
+                return;
+            }
+
+            const std::string_view pending(requestBegin() + parserBytes_, requestBytes() - parserBytes_);
+            const auto result = http::HttpParser<http::HTTP_MODE::REQUEST>::parse(pending);
+            parserBytes_ += result.consumed;
+
+            if (result.failed || proxyState_ == ProxyState::ERROR)
+            {
+                return;
+            }
+            if (isConnectMethod_ && headersProcessed_)
+            {
+                requestConsume(parserBytes_);
+                parserBytes_ = 0;
+            }
+        }
+
+        static std::optional<Address> parseUriAddress(std::string_view uri)
+        {
+            static constexpr std::string_view httpScheme = "http://";
+            static constexpr std::string_view httpsScheme = "https://";
+            uint16_t defaultPort = 80;
+            if (uri.starts_with(httpScheme))
+            {
+                uri.remove_prefix(httpScheme.size());
+            }
+            else if (uri.starts_with(httpsScheme))
+            {
+                uri.remove_prefix(httpsScheme.size());
+                defaultPort = 443;
+            }
+            else
+            {
+                return std::nullopt;
+            }
+
+            const size_t pathStart = uri.find('/');
+            const std::string_view authority = pathStart == std::string_view::npos ? uri : uri.substr(0, pathStart);
+            return parseTargetAddress(authority, defaultPort);
+        }
+
+        static std::optional<Address> parseTargetAddress(std::string_view authority, uint16_t defaultPort)
+        {
+            return Address::parseHostPort(authority, defaultPort);
+        }
+
+        static std::optional<Address> extractHostHeader(std::string_view headers)
+        {
+            size_t pos = 0;
+            while (pos < headers.size())
+            {
+                const size_t lineEnd = headers.find("\r\n", pos);
+                const std::string_view line =
+                    headers.substr(pos, lineEnd == std::string_view::npos ? headers.size() - pos : lineEnd - pos);
+                pos = lineEnd == std::string_view::npos ? headers.size() : lineEnd + 2;
+                const size_t colon = line.find(':');
+                if (colon != std::string_view::npos && http::iequals(line.substr(0, colon), "host"))
+                {
+                    auto value = line.substr(colon + 1);
+                    while (!value.empty() && (value.front() == ' ' || value.front() == '\t'))
+                    {
+                        value.remove_prefix(1);
+                    }
+                    return parseTargetAddress(value, 80);
+                }
+            }
+            return std::nullopt;
+        }
+
+    private:
+        [[nodiscard]] bool checkAuth() const
+        {
+            const std::string_view value = headerValue("proxy-authorization");
+            if (!http::istartsWith(value, "Basic "))
+            {
+                return false;
+            }
+            std::string decoded;
+            if (!encoding::base64Decode(value.substr(6), decoded))
+            {
+                return false;
+            }
+            const size_t colon = decoded.find(':');
+            if (colon == std::string::npos)
+            {
+                return false;
+            }
+            return authCallback_(std::string_view(decoded).substr(0, colon),
+                                 std::string_view(decoded).substr(colon + 1));
+        }
+
+        [[nodiscard]] std::optional<Address> extractHostHeader() const
+        {
+            for (const auto &[name, value] : headers())
+            {
+                if (http::iequals(name, "host"))
+                {
+                    return parseTargetAddress(value, 80);
+                }
+            }
+            return std::nullopt;
+        }
+
+        void sendError(int statusCode, std::string_view extraHeader = {}) noexcept
+        {
+            if (proxyState_ == ProxyState::ERROR)
+            {
+                return;
+            }
+            http::Response responseMessage;
+            responseMessage.statusCode = statusCode;
+            responseMessage.keepAlive = false;
+            if (!extraHeader.empty())
+            {
+                const size_t colon = extraHeader.find(':');
+                if (colon != std::string_view::npos)
+                {
+                    auto value = extraHeader.substr(colon + 1);
+                    while (!value.empty() && value.front() == ' ')
+                    {
+                        value.remove_prefix(1);
+                    }
+                    responseMessage.headers.push_back({std::string(extraHeader.substr(0, colon)), std::string(value)});
+                }
+            }
+            const std::string response = http::v1::serializeResponse(responseMessage);
+            [[maybe_unused]] auto result = pushResponse(response);
+            proxyState_ = ProxyState::ERROR;
+            setStage(InboundStage::ERROR);
+            setCloseAfterResponse(true);
         }
     };
 
-
-    /**
-     * @brief HTTP/2 接收器 (AcceptorHttp2 / InboundHttp2)
-     */
-    class AcceptorHttp2 : public Acceptor
+    class HandlerInboundHttp : public HandlerInbound, public http::HttpParser<http::HTTP_MODE::REQUEST>
     {
+    public:
+        using RequestHandler = std::function<void(http::Request, http::ResponseSink)>;
+
     private:
-        std::string username_{};
-        std::string password_{};
+        struct ResponseContext
+        {
+            std::atomic<HandlerInboundHttp *> owner{nullptr};
+            std::atomic<bool> active{true};
+            uint64_t detachToken{0};
+            std::function<void(std::function<void()>)> postTask{};
+            bool requestKeepAlive{false};
+            bool headRequest{false};
+            bool suppressBody{false};
+            bool chunked{false};
+            bool started{false};
+        };
+
+        RequestHandler requestHandler_{};
+        bool closeAfterCurrentResponse_{false};
+        bool responsePending_{false};
+        bool handling_{false};
+        bool resumePending_{false};
+        std::shared_ptr<ResponseContext> activeResponse_{};
 
     public:
-        AcceptorHttp2(std::string tag = "http2", std::string host = "0.0.0.0", uint16_t port = 8443,
-                      std::string username = "", std::string password = "", bool enableSniffing = true)
-            : Acceptor(std::move(tag), "http2", std::move(host), port, enableSniffing),
-              username_(std::move(username)),
-              password_(std::move(password))
+        HandlerInboundHttp() noexcept = default;
+        explicit HandlerInboundHttp(RequestHandler requestHandler) noexcept
+            : requestHandler_(std::move(requestHandler))
         {
         }
+        ~HandlerInboundHttp() noexcept override = default;
 
-        [[nodiscard]] inline std::string_view username() const noexcept { return username_; }
-        [[nodiscard]] inline std::string_view password() const noexcept { return password_; }
+        HandlerInboundHttp(const HandlerInboundHttp &) = delete;
+        HandlerInboundHttp &operator=(const HandlerInboundHttp &) = delete;
+        HandlerInboundHttp(HandlerInboundHttp &&) = delete;
+        HandlerInboundHttp &operator=(HandlerInboundHttp &&) = delete;
 
-        [[nodiscard]] bool match(std::span<const uint8_t> initialBytes) const noexcept override
+        void setRequestHandler(RequestHandler requestHandler) noexcept
         {
-            if (initialBytes.size() < 24)
-                return false;
-            std::string_view sv(reinterpret_cast<const char *>(initialBytes.data()), 24);
-            return sv.starts_with("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+            requestHandler_ = std::move(requestHandler);
         }
 
-        [[nodiscard]] std::unique_ptr<Handler> createHandler() override
+        void reset() noexcept override
         {
-            auto h = std::make_unique<handler::HandlerInboundHttp2Proxy>();
-            if (!username_.empty() || !password_.empty())
+            if (activeResponse_)
             {
-                std::string u = username_;
-                std::string p = password_;
-                h->setAuthenticator([u, p](std::string_view user, std::string_view pass)
-                                    { return user == u && (p.empty() || pass == p); });
+                activeResponse_->active.store(false, std::memory_order_release);
+                activeResponse_->owner.store(nullptr, std::memory_order_release);
+                removeExternalDetachHook(activeResponse_->detachToken);
+                activeResponse_.reset();
             }
-            return h;
+            HandlerInbound::reset();
+            resetParser();
+            closeAfterCurrentResponse_ = false;
+            responsePending_ = false;
+            handling_ = false;
+            resumePending_ = false;
+        }
+
+        void onMessageComplete() noexcept override
+        {
+            http::Request request;
+            request.method = methodName() == nullptr ? std::string{} : std::string(methodName());
+            request.target = url();
+            request.majorVersion = static_cast<uint8_t>(httpMajor());
+            request.minorVersion = static_cast<uint8_t>(httpMinor());
+            const auto authority = headerValue("Host");
+            request.authority = authority;
+            request.body = body();
+            request.keepAlive = keepAlive();
+            request.headers.reserve(headers().size());
+            for (const auto &[name, value] : headers())
+            {
+                request.headers.push_back({name, value});
+            }
+
+            responsePending_ = true;
+            auto context = std::make_shared<ResponseContext>();
+            context->owner.store(this, std::memory_order_release);
+            context->requestKeepAlive = request.keepAlive;
+            context->headRequest = http::iequals(request.method, http::method::kHead);
+            context->postTask = loopSchedulerPost();
+            activeResponse_ = context;
+            const std::weak_ptr<ResponseContext> weakContext = context;
+            context->detachToken = addExternalDetachHook([weakContext] {
+                if (auto active = weakContext.lock())
+                {
+                    active->active.store(false, std::memory_order_release);
+                    active->owner.store(nullptr, std::memory_order_release);
+                }
+            });
+
+            http::ResponseSink sink(
+                [weakContext](http::ResponseHead head) mutable {
+                    return dispatchResponse(weakContext, [head = std::move(head)](HandlerInboundHttp &owner,
+                                                                                   ResponseContext &active) mutable {
+                        owner.beginResponse(active, std::move(head));
+                    });
+                },
+                [weakContext](std::string chunk) mutable {
+                    return dispatchResponse(weakContext, [chunk = std::move(chunk)](HandlerInboundHttp &owner,
+                                                                                     ResponseContext &active) mutable {
+                        owner.writeResponse(active, std::move(chunk));
+                    });
+                },
+                [weakContext] {
+                    return dispatchResponse(weakContext, [](HandlerInboundHttp &owner, ResponseContext &active) {
+                        owner.finishResponse(active);
+                    });
+                },
+                [weakContext](std::string reason) mutable {
+                    (void)dispatchResponse(weakContext, [reason = std::move(reason)](HandlerInboundHttp &owner,
+                                                                                     ResponseContext &active) mutable {
+                        owner.failResponse(active, std::move(reason));
+                    });
+                },
+                [weakContext] {
+                    (void)dispatchResponse(weakContext, [](HandlerInboundHttp &owner, ResponseContext &active) {
+                        owner.cancelResponse(active);
+                    });
+                });
+
+            if (requestHandler_)
+            {
+                requestHandler_(std::move(request), sink);
+            }
+            else
+            {
+                http::ResponseHead head;
+                head.statusCode = 501;
+                head.statusText = "Not Implemented";
+                head.keepAlive = false;
+                (void)sink.begin(std::move(head));
+                (void)sink.finish();
+            }
+            setStage(InboundStage::STREAMING);
+        }
+
+        void onParseError([[maybe_unused]] const char *reason) noexcept override
+        {
+            http::Response response;
+            response.statusCode = 400;
+            response.keepAlive = false;
+            const std::string raw = http::v1::serializeResponse(response);
+            [[maybe_unused]] auto result = pushResponse(raw);
+            closeAfterCurrentResponse_ = true;
+            setCloseAfterResponse(true);
+            setStage(InboundStage::ERROR);
+        }
+
+        void onUpgrade() noexcept override { HandlerInbound::onUpgrade(); }
+
+        void handle() override
+        {
+            if (handling_)
+            {
+                resumePending_ = true;
+                return;
+            }
+            handling_ = true;
+            do
+            {
+                resumePending_ = false;
+                while (requestBytes() > 0 && !closeAfterCurrentResponse_ && !responsePending_)
+                {
+                    const auto result =
+                        http::HttpParser<http::HTTP_MODE::REQUEST>::parse({requestBegin(), requestBytes()});
+                    if (result.consumed > 0)
+                    {
+                        requestConsume(result.consumed);
+                    }
+                    if (result.failed || result.consumed == 0)
+                    {
+                        break;
+                    }
+                }
+            } while (resumePending_ && !responsePending_ && !closeAfterCurrentResponse_);
+            handling_ = false;
+        }
+
+    private:
+        template <typename F>
+        static bool dispatchResponse(const std::weak_ptr<ResponseContext> &weakContext, F &&fn)
+        {
+            auto context = weakContext.lock();
+            if (!context || !context->active.load(std::memory_order_acquire))
+            {
+                return false;
+            }
+            HandlerInboundHttp *owner = context->owner.load(std::memory_order_acquire);
+            if (owner == nullptr)
+            {
+                return false;
+            }
+            auto postTask = context->postTask;
+            auto task = [context = std::move(context), fn = std::forward<F>(fn)]() mutable {
+                if (!context->active.load(std::memory_order_acquire))
+                {
+                    return;
+                }
+                HandlerInboundHttp *owner = context->owner.load(std::memory_order_acquire);
+                if (owner != nullptr)
+                {
+                    fn(*owner, *context);
+                }
+            };
+            if (postTask)
+            {
+                postTask(std::move(task));
+            }
+            else
+            {
+                task();
+            }
+            return true;
+        }
+
+        void beginResponse(ResponseContext &context, http::ResponseHead head)
+        {
+            if (!isActive(context) || head.statusCode < 100 || head.statusCode > 599)
+            {
+                failResponse(context, "invalid response status");
+                return;
+            }
+            context.started = true;
+            context.requestKeepAlive = context.requestKeepAlive && head.keepAlive;
+            context.suppressBody = context.headRequest ||
+                                   (head.statusCode >= 100 && head.statusCode < 200) || head.statusCode == 204 ||
+                                   head.statusCode == 304;
+            context.chunked = !context.suppressBody && context.requestKeepAlive;
+            const std::string raw = http::v1::serializeResponseHead(head, context.requestKeepAlive, context.chunked);
+            if (!pushResponse(raw))
+            {
+                failResponse(context, "failed to queue response headers");
+                return;
+            }
+            flushAsyncWrite();
+            closeAfterCurrentResponse_ = !context.requestKeepAlive;
+            setCloseAfterResponse(closeAfterCurrentResponse_);
+        }
+
+        void writeResponse(ResponseContext &context, std::string chunk)
+        {
+            if (!isActive(context) || !context.started)
+            {
+                return;
+            }
+            if (context.suppressBody || chunk.empty())
+            {
+                return;
+            }
+            const std::string encoded =
+                context.chunked ? http::v1::serializeChunk(chunk) : std::move(chunk);
+            if (encoded.empty() || !pushResponse(encoded))
+            {
+                failResponse(context, "failed to queue response body");
+                return;
+            }
+            flushAsyncWrite();
+        }
+
+        void finishResponse(ResponseContext &context)
+        {
+            if (!isActive(context) || !context.started)
+            {
+                failResponse(context, "response finished before begin");
+                return;
+            }
+            if (context.chunked && !pushResponse(http::v1::serializeChunkTerminator()))
+            {
+                failResponse(context, "failed to queue response terminator");
+                return;
+            }
+            flushAsyncWrite();
+            completeResponse(context);
+        }
+
+        void failResponse(ResponseContext &context, std::string reason)
+        {
+            if (!isActive(context))
+            {
+                return;
+            }
+            LOG_WARN("HandlerInboundHttp: response stream failed: {}", reason);
+            if (!context.started)
+            {
+                http::Response response;
+                response.statusCode = 500;
+                response.keepAlive = false;
+                const std::string raw = http::v1::serializeResponse(response);
+                [[maybe_unused]] auto queued = pushResponse(raw);
+            }
+            closeAfterCurrentResponse_ = true;
+            setCloseAfterResponse(true);
+            completeResponse(context);
+        }
+
+        void cancelResponse(ResponseContext &context)
+        {
+            if (!isActive(context))
+            {
+                return;
+            }
+            closeAfterCurrentResponse_ = true;
+            setCloseAfterResponse(true);
+            completeResponse(context);
+        }
+
+        [[nodiscard]] bool isActive(const ResponseContext &context) const noexcept
+        {
+            return context.active.load(std::memory_order_acquire) && activeResponse_.get() == &context;
+        }
+
+        void completeResponse(ResponseContext &context)
+        {
+            if (!isActive(context))
+            {
+                return;
+            }
+            context.active.store(false, std::memory_order_release);
+            context.owner.store(nullptr, std::memory_order_release);
+            removeExternalDetachHook(context.detachToken);
+            activeResponse_.reset();
+            responsePending_ = false;
+            if (closeAfterCurrentResponse_)
+            {
+                setCloseAfterResponse(true);
+                return;
+            }
+            if (handling_)
+            {
+                resumePending_ = true;
+            }
+            else
+            {
+                handle();
+            }
         }
     };
 
-
-    /**
-     * @brief HTTP/3 接收器 (AcceptorHttp3 / InboundHttp3)
-     */
-    class AcceptorHttp3 : public Acceptor
-    {
-    private:
-        std::string password_{};
-
-    public:
-        AcceptorHttp3(std::string tag = "http3", std::string host = "0.0.0.0", uint16_t port = 443,
-                      std::string password = "", bool enableSniffing = true)
-            : Acceptor(std::move(tag), "http3", std::move(host), port, enableSniffing),
-              password_(std::move(password))
-        {
-        }
-
-        [[nodiscard]] inline std::string_view password() const noexcept { return password_; }
-
-        Result<> listen(int backlog = 128, bool reuseAddr = true, bool reusePort = true) noexcept override
-        {
-            (void)backlog;
-            if (running_ && socket_.valid())
-            {
-                return {};
-            }
-            close();
-
-            auto res = socket_.listenUdp(host_.c_str(), port_, reuseAddr, reusePort);
-            if (!res)
-            {
-                LOG_ERROR("AcceptorHttp3 '{}': listenUdp {}:{} failed", tag_, host_, port_);
-                return std::unexpected(res.error());
-            }
-
-            if (port_ == 0)
-            {
-                port_ = ntohs(socket_.addr().sin_port);
-            }
-
-            running_ = true;
-            return {};
-        }
-
-        [[nodiscard]] bool match(std::span<const uint8_t> initialBytes) const noexcept override
-        {
-            if (initialBytes.empty())
-                return false;
-            // QUIC 报文首字节分析 (RFC 9000):
-            // Header Form (bit 7) = 1 为 Long Header (Initial / Handshake / Retry / 0-RTT)
-            const uint8_t first = initialBytes[0];
-            return (first & 0x80) != 0;
-        }
-
-        [[nodiscard]] std::unique_ptr<Handler> createHandler() override
-        {
-            return std::make_unique<handler::HandlerInboundHttp3Proxy>();
-        }
-    };
-
-
-} // namespace mynet
+} // namespace mynet::handler

@@ -14,15 +14,15 @@
 #include "core.hpp"
 #include "throne/service.hpp"
 #include "config/log.hpp"
-#if defined(MYNET_HAVE_LUA)
 #include "config/lua.hpp"
-#endif
-#include "config/singbox.hpp"
 #include "configHolder.hpp"
 #include "connection.hpp"
-#include "http/http.hpp"
-#include "socks/socks4.hpp"
-#include "socks/socks5.hpp"
+#include "http/inbound.hpp"
+#include "http/outbound.hpp"
+#include "socks/socks4_protocol.hpp"
+#include "socks/inbound.hpp"
+#include "socks/socks5_protocol.hpp"
+#include "socks/outbound.hpp"
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -38,6 +38,11 @@
 #include <string>
 #include <thread>
 #include <unistd.h>
+
+#ifdef __ANDROID__
+// Android ARM64 Bionic requires PT_TLS alignment >= 64 with zero skew.
+[[gnu::used]] alignas(64) thread_local int g_android_tls_align_guard = 0;
+#endif
 
 namespace
 {
@@ -100,7 +105,6 @@ namespace
         g_reloadHandler = [&core, &configPath]()
         {
             LOG_INFO("SIGHUP received: live reloading Lua configuration from '{}'...", configPath);
-#ifdef MYNET_HAVE_LUA
             if (mynet::reloadConfig(configPath, false))
             {
                 const auto reloadedCfg = mynet::getMynetConfig();
@@ -111,8 +115,34 @@ namespace
             {
                 LOG_ERROR("Configuration reload failed, keeping current running config");
             }
-#endif
         };
+
+        using ControllerT = mynet::clash::Controller<mynet::Core<EngineTpl>>;
+        std::shared_ptr<ControllerT> apiController{nullptr};
+        if (cfg.controller.enabled)
+        {
+            apiController = std::make_shared<ControllerT>(&core, cfg.controller);
+            apiController->setReloadHandler([&core, &configPath]() -> bool {
+                LOG_INFO("API /reload received: live reloading Lua configuration from '{}'...", configPath);
+                if (mynet::reloadConfig(configPath, false))
+                {
+                    core.applyConfig(mynet::getMynetConfig());
+                    LOG_INFO("Configuration live reloaded successfully via API");
+                    return true;
+                }
+                LOG_ERROR("Configuration reload failed via API, keeping current running config");
+                return false;
+            });
+            core.acceptors().registerAcceptor(std::make_shared<mynet::clash::AcceptorController<
+                                               mynet::Core<EngineTpl>>>(apiController, cfg.controller.host,
+                                                                        cfg.controller.port));
+            if (cfg.controller.port != cfg.server.port)
+            {
+                core.acceptors().registerAcceptor(std::make_shared<mynet::clash::AcceptorController<
+                                                   mynet::Core<EngineTpl>>>(apiController, cfg.server.host,
+                                                                            cfg.server.port));
+            }
+        }
 
         if (core.ebpf() != nullptr)
         {
@@ -163,24 +193,6 @@ namespace
         LOG_INFO("Default outbound: '{}', active route rules: {}", core.router().defaultOutbound(),
                  core.router().rules().size());
 
-        // 启动可选的 Clash-compatible 控制 API
-        using ControllerT = mynet::clash::Controller<mynet::Core<EngineTpl>>;
-        std::unique_ptr<ControllerT> apiController{nullptr};
-        if (cfg.controller.enabled)
-        {
-            apiController = std::make_unique<ControllerT>(&core, cfg.controller);
-            if (auto res = apiController->startBackground(); res)
-            {
-                LOG_INFO("Clash-compatible RESTful Control API listening on {}:{}", cfg.controller.host,
-                         cfg.controller.port);
-            }
-            else
-            {
-                LOG_ERROR("Failed to start Control API on {}:{}: {}", cfg.controller.host, cfg.controller.port,
-                          mynet::toString(res.error()));
-            }
-        }
-
         // 启动可选的 Throne UDS RPC 服务
         using ThroneServiceT = mynet::throne::ThroneIpcService<mynet::Core<EngineTpl>>;
         std::unique_ptr<ThroneServiceT> throneService{nullptr};
@@ -208,10 +220,6 @@ namespace
         if (throneService != nullptr)
         {
             throneService->stop();
-        }
-        if (apiController != nullptr)
-        {
-            apiController->stop();
         }
         core.stop();
 
@@ -321,7 +329,7 @@ int main(int argc, char *argv[])
         return 0;
     }
 
-    // 3. 独立模式运行：加载配置文件 (支持 sing-box JSON 与 Lua 脚本)
+    // 3. 独立模式运行：加载 Lua 配置文件
     if (::access(configPath.c_str(), R_OK) != 0)
     {
         if (::access("config/config.lua", R_OK) == 0)
@@ -332,10 +340,6 @@ int main(int argc, char *argv[])
         {
             configPath = "../config/config.lua";
         }
-        else if (::access("config.json", R_OK) == 0)
-        {
-            configPath = "config.json";
-        }
         else
         {
             std::cerr << "[ERROR] Cannot open configuration file: " << configPath << " (" << std::strerror(errno)
@@ -345,40 +349,12 @@ int main(int argc, char *argv[])
     }
 
     mynet::MynetConfig cfg{};
-    const bool isJsonConfig = configPath.ends_with(".json") || configPath.ends_with(".json5");
-
-    if (isJsonConfig)
+    if (!mynet::reloadConfig(configPath, false))
     {
-        std::string jsonStr;
-        std::ifstream ifs(configPath);
-        if (ifs)
-        {
-            std::stringstream ss;
-            ss << ifs.rdbuf();
-            jsonStr = ss.str();
-        }
-        auto parsed = mynet::config::singbox::parseSingBoxConfig(jsonStr);
-        if (!parsed)
-        {
-            std::cerr << "[FATAL] Failed to parse sing-box JSON configuration: " << parsed.error() << "\n";
-            return 1;
-        }
-        cfg = std::move(*parsed);
+        std::cerr << "[FATAL] Failed to parse configuration from: " << configPath << "\n";
+        return 1;
     }
-    else
-    {
-#ifdef MYNET_HAVE_LUA
-        if (!mynet::reloadConfig(configPath, false))
-        {
-            std::cerr << "[FATAL] Failed to parse configuration from: " << configPath << "\n";
-            return 1;
-        }
-        cfg = mynet::getMynetConfig();
-#else
-        std::cerr << "[WARN] Built without Lua support; running with compiled-in baseline configuration\n";
-        cfg = mynet::getMynetConfig();
-#endif
-    }
+    cfg = mynet::getMynetConfig();
 
     // 模式 1：配置校验模式 (-t / --test)
     if (testConfigOnly)

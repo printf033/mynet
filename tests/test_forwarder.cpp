@@ -1,8 +1,14 @@
 #include "address.hpp"
-#include "direct/direct.hpp"
+#include "direct/protocol.hpp"
+#include "direct/inbound.hpp"
+#include "direct/outbound.hpp"
 #include "forwarder.hpp"
-#include "shadowsocks/shadowsocks.hpp"
-#include "socks/socks5.hpp"
+#include "shadowsocks/protocol.hpp"
+#include "shadowsocks/inbound.hpp"
+#include "shadowsocks/outbound.hpp"
+#include "socks/socks5_protocol.hpp"
+#include "socks/inbound.hpp"
+#include "socks/outbound.hpp"
 #include <chrono>
 #include <gtest/gtest.h>
 #include <string>

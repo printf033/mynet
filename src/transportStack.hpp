@@ -10,7 +10,7 @@
 
 #include "connection.hpp"
 #include "grpc/grpc.hpp"
-#include "http/h2_transport.hpp"
+#include "http2/transport.hpp"
 #include "http/httpupgrade.hpp"
 #include "quic/transport.hpp"
 #include "tls/reality_transport.hpp"
@@ -26,19 +26,22 @@ namespace mynet::transport
     /**
      * @brief 为开启服务端 TLS 的 TransportConfig 预构建可跨连接共享的 OpenSSL SSL_CTX
      */
-    [[nodiscard]] inline Result<SSL_CTX *> createSharedServerSslContext(const TransportConfig &cfg)
+    [[nodiscard]] inline Result<SSL_CTX *>
+    createSharedServerSslContext(const TransportConfig &cfg,
+                                 TlsProtocolType protocol = TlsProtocolType::StreamTcp)
     {
         if (cfg.certFile.empty() || cfg.keyFile.empty())
         {
             return std::unexpected(ERR::SSL_CONFIG_FAILED);
         }
         SecurityConfig sec{};
-        sec.alpnProtocols = cfg.alpnProtocols;
+        sec.alpnProtocols = cfg.alpnProtocols.empty() && protocol == TlsProtocolType::DatagramQuic
+                                ? "h3"
+                                : cfg.alpnProtocols;
         sec.caFile = cfg.caFile;
         auto alpnList = mynet::detail::splitAlpnList(sec.alpnProtocols);
         return mynet::detail::createServerContext(
-            cfg.certFile.c_str(), cfg.keyFile.c_str(), sec, alpnList.empty() ? nullptr : &alpnList,
-            TlsProtocolType::StreamTcp);
+            cfg.certFile.c_str(), cfg.keyFile.c_str(), sec, alpnList.empty() ? nullptr : &alpnList, protocol);
     }
 
     /**
@@ -140,7 +143,7 @@ namespace mynet::transport
             std::string h2Host = !cfg.host.empty() ? cfg.host : cfg.sni;
             std::string h2Path = cfg.path.empty() ? "/" : cfg.path;
             handler.addTransportLayer(
-                std::make_unique<mynet::http::Http2Transport>(isServer, std::move(h2Path), std::move(h2Host)));
+                std::make_unique<mynet::http2::Http2Transport>(isServer, std::move(h2Path), std::move(h2Host)));
         }
         else if (cfg.type == TransportType::QUIC)
         {

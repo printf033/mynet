@@ -4,12 +4,13 @@
 #include "config/tls.hpp"
 #include "connection.hpp"
 #include "error.hpp"
-#include "http/v1/handler.hpp"
-#include "http/v2/handler.hpp"
-#include "http/v3/handler.hpp"
+#include "http2/handler.hpp"
+#include "http3/handler.hpp"
 #include "proactor.hpp"
 #include "reactor.hpp"
-#include "socks/socks5.hpp"
+#include "socks/socks5_protocol.hpp"
+#include "socks/inbound.hpp"
+#include "socks/outbound.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <chrono>
@@ -548,7 +549,7 @@ namespace
             return;
         }
 
-        using Handler = http::v1::HandlerHttp<http::v1::HTTP_MODE::REQUEST>;
+        using Handler = example::HttpEchoHandler;
         auto server = std::make_unique<EngineType<AcceptorBase<Handler>>>();
         std::atomic<bool> srvFailed = false;
         std::thread srvThread(
@@ -628,7 +629,7 @@ namespace
         public:
             void handle() noexcept {}
         };
-        class BenchHttp2Mux : public HandlerHttp2<QuietEchoStream>
+        class BenchHttp2Mux : public http2::HandlerHttp2<QuietEchoStream>
         {
         public:
             void onStreamEnd(uint32_t id) noexcept override { sendResponse(id, 200, "ok"); }
@@ -826,8 +827,8 @@ namespace
         auto [certPath, keyPath] = findCertFiles();
         (void)certPath;
         (void)keyPath;
-        http::v3::HandlerHttp3 handler;
-        Reactor<AcceptorBase<http::v3::HandlerHttp3<>>> reactor;
+        http3::HandlerHttp3 handler;
+        Reactor<AcceptorBase<http3::HandlerHttp3<>>> reactor;
         std::thread srvThread([&]() { [[maybe_unused]] auto _ = reactor.runUdp("127.0.0.1", port, handler); });
 
         // 等待服务监听就绪

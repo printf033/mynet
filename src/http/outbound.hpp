@@ -2,147 +2,603 @@
 
 /**
  * @file http/outbound.hpp
- * @brief HTTP 代理协议拨号器 (DialerHttp / OutboundHttp)。
+ * @brief HTTP/1.x outbound proxy handler and shared outbound connection runtime.
  */
 
+#include "../configHolder.hpp"
 #include "../connection.hpp"
-#include "../dialerManager.hpp"
-#include "http.hpp"
+#include "../connector.hpp"
+#include "../error.hpp"
+#include "../handler.hpp"
+#include "../reactor.hpp"
+#include "../transportStack.hpp"
+#include "parser.hpp"
+#include <arpa/inet.h>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <expected>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
-namespace mynet
+namespace mynet::handler
 {
 
-    class DialerHttp : public Dialer
+    /**
+     * @brief HTTP 代理出站客户端协议处理器 (HTTP Proxy Outbound)
+     *
+     * 自动向上游 HTTP 代理服务器发送 CONNECT 隧道建连指令，并等待 HTTP/1.x 200 响应。
+     */
+    class HandlerOutboundHttpProxy : public HandlerOutbound, public http::HttpParser<http::HTTP_MODE::RESPONSE>
     {
     private:
-        std::string serverHost_{};
-        uint16_t serverPort_{8080};
+        enum class Step : uint8_t
+        {
+            SEND_CONNECT,
+            RECV_CONNECT,
+            DONE
+        };
+        Step step_{Step::SEND_CONNECT};
         std::string username_{};
         std::string password_{};
+        size_t parserBytes_{0};
 
     public:
-        DialerHttp(std::string tag, std::string host, uint16_t port, std::string username = "",
-                   std::string password = "", DialerOptions options = {})
-            : Dialer(std::move(tag), "http", std::move(options)),
-              serverHost_(std::move(host)),
-              serverPort_(port),
-              username_(std::move(username)),
-              password_(std::move(password))
+        HandlerOutboundHttpProxy() noexcept { pauseAfterHeadersComplete(); }
+        HandlerOutboundHttpProxy(std::string_view username, std::string_view password, const Address &target)
+            : HandlerOutbound(target),
+              username_(username),
+              password_(password)
         {
+            pauseAfterHeadersComplete();
+        }
+        explicit HandlerOutboundHttpProxy(const Address &target)
+            : HandlerOutbound(target)
+        {
+            pauseAfterHeadersComplete();
         }
 
-        [[nodiscard]] std::string_view serverHost() const noexcept override { return serverHost_; }
-        [[nodiscard]] uint16_t serverPort() const noexcept override { return serverPort_; }
-        [[nodiscard]] std::string_view username() const noexcept { return username_; }
-        [[nodiscard]] std::string_view password() const noexcept { return password_; }
-
-        Result<OutboundDialResult> dialForwarder(const Address &target, DialContext ctx = {}) override
+        void reset() noexcept override
         {
-            return dialForwarderHelper<handler::HandlerOutboundHttp>(serverHost_, serverPort_, target, ctx, username_,
-                                                                  password_);
+            HandlerOutbound::reset();
+            http::HttpParser<http::HTTP_MODE::RESPONSE>::resetParser();
+            pauseAfterHeadersComplete();
+            step_ = Step::SEND_CONNECT;
+            parserBytes_ = 0;
         }
 
-        Result<int> dialDatagram(const Address &) override
+        void onHeadersComplete() noexcept override
         {
-            return std::unexpected(ERR::CONNECT_FAILED);
-        }
-    };
-
-
-    /**
-     * @brief HTTP/2 代理协议拨号器 (DialerHttp2 / OutboundHttp2)
-     */
-    class DialerHttp2 : public Dialer
-    {
-    private:
-        std::string serverHost_{};
-        uint16_t serverPort_{8443};
-        std::string username_{};
-        std::string password_{};
-
-    public:
-        DialerHttp2(std::string tag, std::string host, uint16_t port, std::string username = "",
-                    std::string password = "", DialerOptions options = {})
-            : Dialer(std::move(tag), "http2", std::move(options)),
-              serverHost_(std::move(host)),
-              serverPort_(port),
-              username_(std::move(username)),
-              password_(std::move(password))
-        {
-        }
-
-        [[nodiscard]] std::string_view serverHost() const noexcept override { return serverHost_; }
-        [[nodiscard]] uint16_t serverPort() const noexcept override { return serverPort_; }
-        [[nodiscard]] std::string_view username() const noexcept { return username_; }
-        [[nodiscard]] std::string_view password() const noexcept { return password_; }
-
-        Result<OutboundDialResult> dialForwarder(const Address &target, DialContext ctx = {}) override
-        {
-            return dialForwarderHelper<handler::HandlerOutboundHttp2>(serverHost_, serverPort_, target, ctx, username_,
-                                                                   password_);
-        }
-
-        Result<int> dialDatagram(const Address &) override
-        {
-            return std::unexpected(ERR::CONNECT_FAILED);
-        }
-    };
-
-
-    /**
-     * @brief HTTP/3 (QUIC/UDP) 代理协议拨号器 (DialerHttp3 / OutboundHttp3)
-     */
-    class DialerHttp3 : public Dialer
-    {
-    private:
-        std::string serverHost_{};
-        uint16_t serverPort_{443};
-        std::string password_{};
-
-    public:
-        DialerHttp3(std::string tag, std::string host, uint16_t port, std::string password = "",
-                    DialerOptions options = {})
-            : Dialer(std::move(tag), "http3", std::move(options)),
-              serverHost_(std::move(host)),
-              serverPort_(port),
-              password_(std::move(password))
-        {
-        }
-
-        [[nodiscard]] std::string_view serverHost() const noexcept override { return serverHost_; }
-        [[nodiscard]] uint16_t serverPort() const noexcept override { return serverPort_; }
-        [[nodiscard]] std::string_view password() const noexcept { return password_; }
-
-        Result<OutboundDialResult> dialForwarder(const Address &target, DialContext ctx = {}) override
-        {
-            (void)ctx;
-            auto udpRes = dialUdp(serverHost_, serverPort_);
-            if (!udpRes)
+            step_ = Step::DONE;
+            if (statusCode() != 200)
             {
-                return std::unexpected(udpRes.error());
+                HandlerOutbound::onParseError("HandlerOutboundHttpProxy: CONNECT rejected by upstream HTTP proxy");
+                setCloseAfterResponse(true);
+                return;
+            }
+            setStage(OutboundStage::STREAMING);
+        }
+
+        void onMessageComplete() noexcept override { HandlerOutbound::onMessageComplete(); }
+        void onParseError(const char *reason) noexcept override
+        {
+            step_ = Step::DONE;
+            HandlerOutbound::onParseError(reason);
+            setCloseAfterResponse(true);
+        }
+        void onUpgrade() noexcept override { HandlerOutbound::onUpgrade(); }
+
+        void handle() override
+        {
+            switch (step_)
+            {
+            case Step::SEND_CONNECT:
+            {
+                std::string req;
+                std::string endpoint = target().toString();
+                req.reserve(128 + endpoint.size() * 2);
+                req.append("CONNECT ").append(endpoint).append(" HTTP/1.1\r\n");
+                req.append("Host: ").append(endpoint).append("\r\n");
+                req.append("User-Agent: mynet/1.0\r\n");
+                req.append("Proxy-Connection: Keep-Alive\r\n");
+                if (!username_.empty())
+                {
+                    std::string cred = username_ + ":" + password_;
+                    std::span<const uint8_t> credSpan(reinterpret_cast<const uint8_t *>(cred.data()), cred.size());
+                    req.append("Proxy-Authorization: Basic ").append(encoding::base64Encode(credSpan)).append("\r\n");
+                }
+                req.append("\r\n");
+                [[maybe_unused]] auto _ = pushResponse(std::move(req));
+                step_ = Step::RECV_CONNECT;
+                setStage(OutboundStage::CONNECTING);
+                break;
+            }
+            case Step::RECV_CONNECT:
+            {
+                if (requestBytes() <= parserBytes_)
+                {
+                    return;
+                }
+                const std::string_view pending(requestBegin() + parserBytes_, requestBytes() - parserBytes_);
+                const auto result = http::HttpParser<http::HTTP_MODE::RESPONSE>::parse(pending);
+                parserBytes_ += result.consumed;
+                if (result.headersComplete)
+                {
+                    requestConsume(parserBytes_);
+                    parserBytes_ = 0;
+                }
+                break;
+            }
+            case Step::DONE:
+                break;
+            }
+        }
+    };
+
+} // namespace mynet::handler
+
+namespace mynet::handler
+{
+
+    class HandlerOutboundHttp
+    {
+    public:
+        struct ParsedUrl
+        {
+            bool https{false};
+            std::string host{};
+            uint16_t port{80};
+            std::string path{"/"};
+        };
+
+        [[nodiscard]] static inline std::expected<ParsedUrl, std::string> parseUrl(std::string_view urlStr)
+        {
+            ParsedUrl parsed;
+            if (urlStr.starts_with("https://"))
+            {
+                parsed.https = true;
+                parsed.port = 443;
+                urlStr.remove_prefix(8);
+            }
+            else if (urlStr.starts_with("http://"))
+            {
+                parsed.https = false;
+                parsed.port = 80;
+                urlStr.remove_prefix(7);
+            }
+            else
+            {
+                return std::unexpected("unsupported URL scheme (use http/https)");
             }
 
-            auto h = std::make_unique<handler::HandlerOutboundHttp3>(target);
-            h->handle();
+            const size_t slash = urlStr.find('/');
+            std::string_view authority = (slash == std::string_view::npos) ? urlStr : urlStr.substr(0, slash);
+            if (slash != std::string_view::npos)
+            {
+                parsed.path = std::string(urlStr.substr(slash));
+            }
 
-            OutboundDialResult res;
-            res.fd = *udpRes;
-            res.handler = std::move(h);
-            res.outboundTag = tag_;
-            res.targetEndpoint = target.toString();
-            res.immediateConnected = true;
-            return res;
+            const size_t at = authority.rfind('@');
+            if (at != std::string_view::npos)
+            {
+                authority.remove_prefix(at + 1);
+            }
+
+            if (!authority.empty() && authority.front() == '[')
+            {
+                const size_t close = authority.find(']');
+                if (close == std::string_view::npos)
+                {
+                    return std::unexpected("malformed IPv6 host");
+                }
+                parsed.host = std::string(authority.substr(1, close - 1));
+                std::string_view rest = authority.substr(close + 1);
+                if (rest.starts_with(':'))
+                {
+                    const int p = std::atoi(std::string(rest.substr(1)).c_str());
+                    if (p <= 0 || p > 65535)
+                    {
+                        return std::unexpected("invalid URL port");
+                    }
+                    parsed.port = static_cast<uint16_t>(p);
+                }
+            }
+            else
+            {
+                const size_t colon = authority.rfind(':');
+                if (colon != std::string_view::npos)
+                {
+                    parsed.host = std::string(authority.substr(0, colon));
+                    const int p = std::atoi(std::string(authority.substr(colon + 1)).c_str());
+                    if (p <= 0 || p > 65535)
+                    {
+                        return std::unexpected("invalid URL port");
+                    }
+                    parsed.port = static_cast<uint16_t>(p);
+                }
+                else
+                {
+                    parsed.host = std::string(authority);
+                }
+            }
+
+            if (parsed.host.empty())
+            {
+                return std::unexpected("missing host");
+            }
+            return parsed;
         }
 
-        Result<int> dialDatagram(const Address &target) override
+        struct ClientWaitBlock
         {
-            (void)target;
-            return dialUdp(serverHost_, serverPort_);
+            std::mutex mu{};
+            std::condition_variable cv{};
+            bool finished{false};
+            bool cancelRequested{false};
+            Handler *handler{nullptr};
+            int fd{-1};
+            std::string asyncError{};
+            std::function<void()> onDoneNotify{};
+        };
+
+        /**
+         * @brief 宿主 Reactor / Proactor 客户端连接注入钩子（避免为单次 HTTP/OpenAI 出站新开独立事件循环）
+         */
+        struct ClientLoopHooks
+        {
+            using RoutedDialFn =
+                std::function<bool(const Address &target, int &outFd, sockaddr_in &outPeer, std::string &errOut)>;
+
+            std::function<void(std::function<void()>)> postTask{};
+            std::function<bool(Connection *)> adoptConn{};
+            std::function<void(int)> flushConn{};
+            std::function<bool()> isInLoopThread{};
+            RoutedDialFn routeAndDial{};
+
+            [[nodiscard]] inline bool active() const noexcept
+            {
+                return static_cast<bool>(postTask) && static_cast<bool>(adoptConn);
+            }
+        };
+
+        template <typename EngineT>
+        [[nodiscard]] static inline ClientLoopHooks makeClientLoopHooks(EngineT &engine)
+        {
+            ClientLoopHooks h;
+            h.postTask = [&engine](std::function<void()> task) { engine.loop().queueInLoop(std::move(task)); };
+            h.adoptConn = [&engine](Connection *conn) { return engine.adoptConnection(conn); };
+            h.flushConn = [&engine](int fd) { engine.flushConnection(fd); };
+            h.isInLoopThread = [&engine]() { return engine.loop().isInLoopThread(); };
+            return h;
+        }
+
+        /**
+         * @brief 非阻塞驱动一条已发起连接的客户端 Connection（优先复用宿主 Reactor/Proactor；无宿主循环时退回局部
+         * Reactor）
+         */
+        template <typename StateT>
+        static inline void runClientHandlerOnEngine(int fd, const sockaddr_in &peerAddr,
+                                                    std::unique_ptr<Handler> handler, std::shared_ptr<StateT> state,
+                                                    std::string &errOut, const transport::TransportConfig *transportCfg,
+                                                    std::string_view sniFallback, const ClientLoopHooks &loopHooks,
+                                                    std::shared_ptr<ClientWaitBlock> wait,
+                                                    std::chrono::milliseconds timeout, std::stop_token stopToken,
+                                                    std::string_view incompleteMsg)
+        {
+            if (handler == nullptr || fd < 0)
+            {
+                if (fd >= 0)
+                {
+                    ::close(fd);
+                }
+                errOut = "invalid client connection";
+                return;
+            }
+            handler->onConnect(fd);
+
+            if (transportCfg != nullptr &&
+                (transportCfg->enableTls || transportCfg->type != transport::TransportType::TCP))
+            {
+                transport::TransportConfig tCfg = *transportCfg;
+                if (tCfg.sni.empty() && tCfg.host.empty() && !sniFallback.empty())
+                {
+                    tCfg.sni = std::string(sniFallback);
+                }
+                if (auto tr = transport::attachConfiguredTransport(*handler, tCfg, false); !tr)
+                {
+                    ::close(fd);
+                    errOut = "TLS/transport setup failed: ";
+                    errOut += toString(tr.error());
+                    return;
+                }
+                if (auto hs = handler->startTransportHandshake(); !hs)
+                {
+                    ::close(fd);
+                    errOut = "TLS handshake init failed: ";
+                    errOut += toString(hs.error());
+                    return;
+                }
+            }
+
+            const bool useHostEngine =
+                wait != nullptr && loopHooks.active() && (!loopHooks.isInLoopThread || !loopHooks.isInLoopThread());
+
+            if (useHostEngine)
+            {
+                {
+                    std::lock_guard<std::mutex> lk(wait->mu);
+                    wait->fd = fd;
+                    wait->handler = handler.get();
+                    const std::weak_ptr<ClientWaitBlock> weakWait = wait;
+                    wait->onDoneNotify = [weakWait]()
+                    {
+                        const auto waitBlock = weakWait.lock();
+                        if (waitBlock == nullptr)
+                        {
+                            return;
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk2(waitBlock->mu);
+                            waitBlock->finished = true;
+                        }
+                        waitBlock->cv.notify_all();
+                    };
+                }
+
+                [[maybe_unused]] auto detachTok = handler->addExternalDetachHook(
+                    [wait, state, incompleteMsg]()
+                    {
+                        {
+                            std::lock_guard<std::mutex> lk(wait->mu);
+                            wait->handler = nullptr;
+                            if (!state->completed && wait->asyncError.empty())
+                            {
+                                if (state->cancelled)
+                                {
+                                    wait->asyncError = "request cancelled";
+                                }
+                                else if (state->timedOut)
+                                {
+                                    wait->asyncError = "request timed out";
+                                }
+                                else
+                                {
+                                    wait->asyncError = std::string(incompleteMsg);
+                                }
+                            }
+                            wait->finished = true;
+                        }
+                        wait->cv.notify_all();
+                    });
+
+                handler->handle();
+
+                auto *conn = new Connection();
+                conn->setFd(fd);
+                conn->setPeerAddr(peerAddr);
+                conn->setTransport(TransportType::TCP);
+                conn->setHandler(std::move(handler));
+
+                loopHooks.postTask(
+                    [wait, conn, adopt = loopHooks.adoptConn, flush = loopHooks.flushConn]()
+                    {
+                        {
+                            std::lock_guard<std::mutex> lk(wait->mu);
+                            if (wait->cancelRequested || wait->finished)
+                            {
+                                wait->handler = nullptr;
+                                wait->finished = true;
+                                wait->cv.notify_all();
+                                delete conn;
+                                return;
+                            }
+                        }
+                        if (!adopt(conn))
+                        {
+                            {
+                                std::lock_guard<std::mutex> lk(wait->mu);
+                                wait->handler = nullptr;
+                                wait->asyncError = "failed to register connection in host engine";
+                                wait->finished = true;
+                            }
+                            wait->cv.notify_all();
+                            return;
+                        }
+                        conn->handle();
+                        if (flush)
+                        {
+                            flush(conn->fd());
+                        }
+                    });
+
+                auto closeOnHost = [&]()
+                {
+                    loopHooks.postTask(
+                        [wait, flush = loopHooks.flushConn]()
+                        {
+                            Handler *h = nullptr;
+                            int hfd = -1;
+                            {
+                                std::lock_guard<std::mutex> lk(wait->mu);
+                                wait->cancelRequested = true;
+                                h = wait->handler;
+                                hfd = wait->fd;
+                            }
+                            if (h != nullptr)
+                            {
+                                h->setCloseAfterResponse(true);
+                                if (flush && hfd >= 0)
+                                {
+                                    flush(hfd);
+                                }
+                            }
+                        });
+                };
+
+                std::stop_callback stopCb(stopToken,
+                                          [wait, state, &closeOnHost]()
+                                          {
+                                              {
+                                                  std::lock_guard<std::mutex> lk(wait->mu);
+                                                  wait->cancelRequested = true;
+                                                  state->cancelled = true;
+                                                  if (!state->completed)
+                                                  {
+                                                      wait->asyncError = "request cancelled";
+                                                  }
+                                                  wait->finished = true;
+                                              }
+                                              wait->cv.notify_all();
+                                              closeOnHost();
+                                          });
+
+                {
+                    std::unique_lock<std::mutex> lk(wait->mu);
+                    if (timeout.count() > 0)
+                    {
+                        if (!wait->cv.wait_for(lk, timeout,
+                                               [&]() { return wait->finished || stopToken.stop_requested(); }))
+                        {
+                            if (!state->completed)
+                            {
+                                state->timedOut = true;
+                                wait->asyncError = "request timed out";
+                            }
+                            wait->cancelRequested = true;
+                            wait->finished = true;
+                            lk.unlock();
+                            closeOnHost();
+                            lk.lock();
+                        }
+                    }
+                    else
+                    {
+                        wait->cv.wait(lk, [&]() { return wait->finished || stopToken.stop_requested(); });
+                    }
+                    if (errOut.empty() && !wait->asyncError.empty())
+                    {
+                        errOut = wait->asyncError;
+                    }
+                }
+                if (!state->completed && errOut.empty())
+                {
+                    errOut = state->cancelled ? "request cancelled"
+                                              : (state->timedOut ? "request timed out" : std::string(incompleteMsg));
+                }
+                return;
+            }
+
+            // 无宿主引擎钩子或调用本身已位于宿主循环线程上：退回单次局部 Reactor
+            Reactor<> reactor;
+            if (wait != nullptr)
+            {
+                std::lock_guard<std::mutex> lk(wait->mu);
+                wait->onDoneNotify = [&reactor]() { reactor.stop(); };
+            }
+            [[maybe_unused]] auto detachTok = handler->addExternalDetachHook(
+                [state, &errOut, &reactor]()
+                {
+                    if (!state->completed)
+                    {
+                        if (state->cancelled)
+                        {
+                            errOut = "request cancelled";
+                        }
+                        else if (state->timedOut)
+                        {
+                            errOut = "request timed out";
+                        }
+                        else if (errOut.empty())
+                        {
+                            errOut = "connection closed before response completed";
+                        }
+                    }
+                    reactor.stop();
+                });
+
+            handler->handle();
+
+            auto *conn = new Connection();
+            conn->setFd(fd);
+            conn->setPeerAddr(peerAddr);
+            conn->setTransport(TransportType::TCP);
+            conn->setHandler(std::move(handler));
+
+            if (!reactor.adoptConnection(conn))
+            {
+                errOut = "failed to register connection in Reactor";
+                return;
+            }
+            conn->handle();
+            reactor.flushConnection(fd);
+
+            uint64_t timeoutTimer = 0;
+            if (timeout.count() > 0)
+            {
+                timeoutTimer = reactor.loop().runAfter(timeout,
+                                                       [state, &errOut, &reactor]()
+                                                       {
+                                                           if (!state->completed)
+                                                           {
+                                                               state->timedOut = true;
+                                                               errOut = "request timed out";
+                                                           }
+                                                           reactor.stop();
+                                                       });
+            }
+
+            std::stop_callback stopCb(stopToken,
+                                      [state, &errOut, &reactor]()
+                                      {
+                                          state->cancelled = true;
+                                          if (!state->completed)
+                                          {
+                                              errOut = "request cancelled";
+                                          }
+                                          reactor.stop();
+                                      });
+
+            ServerConfig srvCfg = getServerConfig();
+            srvCfg.idleTimeoutSecs = 0;
+            if (auto sRes = reactor.serve(srvCfg, getReactorConfig()); !sRes && !state->completed && errOut.empty())
+            {
+                errOut = "reactor error: ";
+                errOut += toString(sRes.error());
+            }
+            if (timeoutTimer != 0)
+            {
+                [[maybe_unused]] auto _ = reactor.loop().cancelTimer(timeoutTimer);
+            }
+            reactor.reset();
+
+            if (!state->completed && errOut.empty())
+            {
+                errOut = state->cancelled ? "request cancelled"
+                                          : (state->timedOut ? "request timed out" : std::string(incompleteMsg));
+            }
+        }
+
+        template <typename StateT>
+        static inline void
+        runClientHandlerOnReactor(int fd, const sockaddr_in &peerAddr, std::unique_ptr<Handler> handler,
+                                  std::shared_ptr<StateT> state, std::string &errOut,
+                                  const transport::TransportConfig *transportCfg, std::string_view sniFallback,
+                                  Reactor<> &reactor, std::chrono::milliseconds timeout, std::stop_token stopToken,
+                                  std::string_view incompleteMsg)
+        {
+            (void)reactor;
+            runClientHandlerOnEngine(fd, peerAddr, std::move(handler), std::move(state), errOut, transportCfg,
+                                     sniFallback, ClientLoopHooks{}, nullptr, timeout, stopToken, incompleteMsg);
         }
     };
 
-
-} // namespace mynet
+} // namespace mynet::handler

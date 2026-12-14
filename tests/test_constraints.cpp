@@ -1,27 +1,41 @@
 #include "acceptor.hpp"
-#include "block/block.hpp"
+#include "block/protocol.hpp"
+#include "block/inbound.hpp"
+#include "block/outbound.hpp"
 #include "configHolder.hpp"
 #include "connection.hpp"
 #include "constraints.hpp"
 #include "dialer.hpp"
-#include "direct/direct.hpp"
-#include "dns/handler.hpp"
-#include "http/v1/handler.hpp"
-#include "http/v3/handler.hpp"
-#include "hysteria2/hysteria2.hpp"
+#include "direct/protocol.hpp"
+#include "direct/inbound.hpp"
+#include "direct/outbound.hpp"
+#include "dns/protocol.hpp"
+#include "dns/inbound.hpp"
+#include "dns/outbound.hpp"
+#include "http/inbound.hpp"
+#include "http3/handler.hpp"
+#include "hysteria2/protocol.hpp"
+#include "hysteria2/inbound.hpp"
+#include "hysteria2/outbound.hpp"
 #include "proactor.hpp"
 #include "reactor.hpp"
-#include "socks/socks5.hpp"
-#include "trojan/trojan.hpp"
-#include "vless/vless.hpp"
+#include "socks/socks5_protocol.hpp"
+#include "socks/inbound.hpp"
+#include "socks/outbound.hpp"
+#include "trojan/protocol.hpp"
+#include "trojan/inbound.hpp"
+#include "trojan/outbound.hpp"
+#include "vless/protocol.hpp"
+#include "vless/inbound.hpp"
+#include "vless/outbound.hpp"
 #include <gtest/gtest.h>
 #include <type_traits>
 #include <version>
 
 using namespace mynet;
 using namespace mynet::handler;
-using namespace mynet::http::v1;
-using namespace mynet::http::v3;
+using namespace mynet::http;
+using namespace mynet::http3;
 
 namespace
 {
@@ -291,7 +305,7 @@ TEST(Constraints, HandlerConstraintEnforcement)
     static_assert(HandlerConstraint<Handler>);
     static_assert(HandlerConstraint<Handler>);
     static_assert(HandlerConstraint<FakeHandler>);
-    static_assert(HandlerConstraint<HandlerHttp<HTTP_MODE::REQUEST>>);
+    static_assert(HandlerConstraint<HandlerInboundHttp>);
     static_assert(HandlerConstraint<HandlerHttp3<>>);
 
     // 反例：缺 onMessageComplete / onParseError 钩子，或不可重置
@@ -317,7 +331,7 @@ TEST(Constraints, MandatoryMethodConnectionContractEnforcement)
     static_assert(!MandatoryMethodConnection<FullContractWithoutDerivation>);
     static_assert(!MandatoryMethodConnection<LegacySixMemberHandler>); // 既未派生又缺方法
     static_assert(MandatoryMethodConnection<CombinedHandler>);         // 双特化组合（流式 + 数据报）仍然成立
-    static_assert(MandatoryMethodConnection<HandlerHttp<HTTP_MODE::REQUEST>>);
+    static_assert(MandatoryMethodConnection<HandlerInboundHttp>);
     static_assert(!MandatoryMethodConnection<ThrowingAppendHandler>); // 旧语义：允许抛出的摄入路径现被约束拒绝
 
     static_assert(!MandatoryMethodConnection<DeletedHandleHandler>);
@@ -342,7 +356,7 @@ TEST(Constraints, MandatoryMethodConnectionContractEnforcement)
 TEST(Constraints, DerivedFromHandlerConnectionConstraints)
 {
     static_assert(DerivedFromHandlerConnection<Handler>);
-    static_assert(DerivedFromHandlerConnection<HandlerHttp<HTTP_MODE::REQUEST>>);
+    static_assert(DerivedFromHandlerConnection<HandlerInboundHttp>);
     static_assert(DerivedFromHandlerConnection<CombinedHandler>);
     static_assert(DerivedFromHandlerConnection<HandlerHttp3<>>);
     static_assert(DerivedFromHandlerDatagram<HandlerHttp3<>>);
@@ -351,7 +365,7 @@ TEST(Constraints, DerivedFromHandlerConnectionConstraints)
 
     static_assert(!DerivedFromHandlerConnection<NonDerivedHandler>);
 
-    EXPECT_TRUE(DerivedFromHandlerConnection<HandlerHttp<HTTP_MODE::REQUEST>>);
+    EXPECT_TRUE(DerivedFromHandlerConnection<HandlerInboundHttp>);
     EXPECT_TRUE(DerivedFromHandlerConnection<HandlerHttp3<>>);
     EXPECT_TRUE(DerivedFromHandlerDatagram<HandlerHttp3<>>);
     EXPECT_FALSE(DerivedFromHandlerConnection<NonDerivedHandler>);

@@ -68,6 +68,8 @@ endif()
 target_compile_definitions(mynet INTERFACE
     $<$<CONFIG:Debug>:MYNET_DEBUG=1>
     $<$<BOOL:${MYNET_ENABLE_URING}>:MYNET_ENABLE_URING=1>
+    MYNET_HAVE_NGTCP2=1
+    MYNET_HAVE_NGHTTP3=1
 )
 
 target_link_libraries(mynet INTERFACE
@@ -77,6 +79,7 @@ target_link_libraries(mynet INTERFACE
     Threads::Threads
     $<$<BOOL:${MYNET_ENABLE_URING}>:uring>
     llhttp
+    ${MYNET_QUIC_LIBRARIES}
 )
 
 find_package(PkgConfig QUIET)

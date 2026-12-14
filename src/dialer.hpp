@@ -47,6 +47,7 @@
 
 namespace mynet
 {
+    class IStreamChannel;
 
     /**
      * @brief 空出站上下文结构（不占任何空间）
@@ -62,6 +63,7 @@ namespace mynet
     {
         int fd{-1};                                    ///< 拨号成功的套接字描述符
         std::unique_ptr<Handler> handler{nullptr};     ///< 对应的出站协议状态机处理器
+        std::shared_ptr<IStreamChannel> channel{nullptr}; ///< 可选的用户态出站字节流通道
         std::string outboundTag{};                     ///< 命中的出站标签
         std::string targetEndpoint{};                  ///< 目标端点字符串表示
         bool immediateConnected{false};                ///< 连接是否立即可用（已非阻塞连上）
@@ -72,7 +74,7 @@ namespace mynet
     };
 
     /**
-     * @brief 拨号器统一抽象基类 (Dialer / Outbound)
+     * @brief 拨号器统一抽象基类 (Dialer)
      *
      * 业务出站端点元数据描述符与协议拨号器（与 Acceptor 对称）。
      * 组合底层 Connector 完成 TCP/UDP 传输建连，并负责出站协议握手与 Handler / Connection 装配。
@@ -218,6 +220,12 @@ namespace mynet
             auto res = dialForwarder(target, ctx);
             if (!res)
                 return std::unexpected(res.error());
+            if (res->channel != nullptr)
+            {
+                if (res->fd >= 0)
+                    ::close(res->fd);
+                return std::unexpected(ERR::CONNECT_FAILED);
+            }
             if (!res->handler)
             {
                 if (res->fd >= 0)

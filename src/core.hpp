@@ -173,8 +173,31 @@ namespace mynet
                 }
                 else if (inCfg.protocol == "http3")
                 {
-                    acc = std::make_shared<AcceptorHttp3>(
+                    auto http3Acceptor = std::make_shared<AcceptorHttp3>(
                         inCfg.tag, inCfg.host, inCfg.port, inCfg.password, inCfg.enableSniffing);
+                    const std::string inboundTag = inCfg.tag;
+                    const bool enableSniffing = inCfg.enableSniffing;
+                    http3Acceptor->setConnectHandler(
+                        [this, inboundTag, enableSniffing](const http::Request &request,
+                                                           std::shared_ptr<IStreamChannel> channel)
+                        {
+                            if (request.method != "CONNECT" || request.authority.empty() || channel == nullptr)
+                            {
+                                return false;
+                            }
+                            auto target = Address::parseHostPort(request.authority, 443);
+                            if (!target)
+                            {
+                                return false;
+                            }
+                            auto ownedInbound = std::make_unique<Handler>();
+                            ownedInbound->setTarget(*target);
+                            Handler &inbound = *ownedInbound;
+                            return dispatch(inbound, -1, inboundTag, enableSniffing, true, std::move(channel),
+                                            std::move(ownedInbound))
+                                .ok();
+                        });
+                    acc = std::move(http3Acceptor);
                 }
                 else if (inCfg.protocol == "trojan")
                 {
@@ -294,7 +317,8 @@ namespace mynet
                 }
                 if (acc != nullptr)
                 {
-                    if (inCfg.transport.enableTls || inCfg.transport.type != transport::TransportType::TCP)
+                    if (inCfg.protocol == "http3" || inCfg.transport.enableTls ||
+                        inCfg.transport.type != transport::TransportType::TCP)
                     {
                         if (auto tr = acc->setTransportConfig(inCfg.transport); !tr)
                         {
@@ -592,6 +616,15 @@ namespace mynet
             hooks.modWatch = [&loop](int fd, uint32_t events) { return loop.modWatch(fd, events); };
             hooks.delWatch = [&loop](int fd) { loop.delWatch(fd); };
             hooks.postTask = [&loop](std::function<void()> t) { loop.runInLoop(std::move(t)); };
+            if constexpr (requires {
+                              loop.runEvery(std::chrono::milliseconds(10), std::function<void()>{});
+                              loop.cancelTimer(uint64_t{});
+                          })
+            {
+                hooks.runEvery = [&loop](std::chrono::milliseconds interval, std::function<void()> callback)
+                { return loop.runEvery(interval, std::move(callback)); };
+                hooks.cancelTimer = [&loop](uint64_t id) { (void)loop.cancelTimer(id); };
+            }
             if constexpr (requires { loop.attachForwarderHooks(hooks); })
             {
                 loop.attachForwarderHooks(hooks);
@@ -1077,7 +1110,9 @@ namespace mynet
          * @return CoreDispatchResult 调度决断与转发会话结果
          */
         CoreDispatchResult dispatch(Handler &inbound, int inFd = -1, std::string_view inboundTag = "",
-                                    bool enableSniffing = true, bool ownsOutboundFd = false)
+                                    bool enableSniffing = true, bool ownsOutboundFd = false,
+                                    std::shared_ptr<IStreamChannel> inboundChannel = nullptr,
+                                    std::unique_ptr<Handler> ownedInbound = nullptr)
         {
             CoreDispatchResult result;
 
@@ -1176,8 +1211,10 @@ namespace mynet
             // 5. 核心桥接：将 Inbound 与 Outbound 交由 Forwarder 纳管
             auto session = forwarder_->bridgeDispatched(
                 inbound, std::move(dialRes->handler), (inFd >= 0) ? inFd : inbound.fd(), dialRes->fd,
-                ownsOutboundFd, !dialRes->immediateConnected, dialRes->connectDeferred, dialRes->peerAddr,
-                result.target, result.outboundTag);
+                ownsOutboundFd || dialRes->channel != nullptr, !dialRes->immediateConnected,
+                dialRes->connectDeferred, dialRes->peerAddr, result.target, result.outboundTag, std::nullopt,
+                std::move(dialRes->channel), std::move(inboundChannel),
+                std::move(ownedInbound));
 
             result.session = std::move(session);
             result.status = CoreDispatchStatus::SUCCESS;
@@ -1390,14 +1427,24 @@ namespace mynet
                                             [this, clientFd]() { engine_.flushConnection(clientFd); });
                                     }
                                     const std::string inboundTag = acc->tag();
+                                    const uint16_t inboundPort = acc->port();
                                     auto dispatched = std::make_shared<bool>(false);
                                     h->setOnRequest(
-                                        [this, h, inboundTag, dispatched](uint8_t cmd, const Address &target)
+                                        [this, h, inboundTag, inboundPort, dispatched](uint8_t cmd, const Address &target)
                                         {
                                             (void)cmd;
-                                            (void)target;
                                             if (*dispatched || h->fd() < 0)
                                             {
+                                                return;
+                                            }
+                                            if (inboundPort != 0 && target.port == inboundPort &&
+                                                (target.host == "127.0.0.1" || target.host == "::1" ||
+                                                 target.host == "localhost" || target.host == "0.0.0.0"))
+                                            {
+                                                LOG_WARN("Acceptor [{}]: Rejected self-loop target '{}'",
+                                                         inboundTag, target.toString());
+                                                *dispatched = true;
+                                                h->setCloseAfterResponse(true);
                                                 return;
                                             }
                                             *dispatched = true;
@@ -1440,6 +1487,13 @@ namespace mynet
                                                 return (agentGroup_ != nullptr && agentGroup_->enabled())
                                                            ? agentGroup_->listModelIds()
                                                            : std::vector<std::string>{};
+                                            });
+                                        openAiIn->setContextWindowProvider(
+                                            [this](std::string_view model) -> size_t
+                                            {
+                                                return (agentGroup_ != nullptr)
+                                                           ? agentGroup_->modelContextWindow(model)
+                                                           : 0;
                                             });
                                         openAiIn->setOnChatRequest(
                                             [this, openAiIn, inboundTag](const openai::ChatCompletionRequest &req,
@@ -1489,14 +1543,39 @@ namespace mynet
             {
                 return;
             }
-            http::ClientLoopHooks hooks = http::makeClientLoopHooks(engine_);
-            hooks.isForwardReady = [fwd = forwarder_]() noexcept
-            { return fwd != nullptr && fwd->loopHooks().active(); };
-            hooks.launchForwardSession =
-                [this](const Address &target, std::unique_ptr<Handler> clientInboundAdapter,
-                       const std::shared_ptr<http::ClientWaitBlock> &wait, std::string &errOut)
+            handler::HandlerOutboundHttp::ClientLoopHooks hooks =
+                handler::HandlerOutboundHttp::makeClientLoopHooks(engine_);
+            hooks.routeAndDial = [this](const Address &target, int &outFd, sockaddr_in &outPeer,
+                                        std::string &errOut) -> bool
             {
-                return openClientForwardSession(target, std::move(clientInboundAdapter), wait, errOut);
+                if (router_ != nullptr)
+                {
+                    RouteContext ctx;
+                    ctx.network = NetworkType::TCP;
+                    ctx.inboundTag = "agent";
+                    ctx.target = target;
+                    if (target.type == AddressType::DOMAIN)
+                    {
+                        ctx.sniffedDomain = target.host;
+                    }
+                    if (router_->match(ctx) == "block")
+                    {
+                        errOut = "blocked by Core Router policy";
+                        return false;
+                    }
+                }
+                DialerDirect directDialer("agent-direct");
+                auto res = (target.type == AddressType::IPV4 && target.ipv4_.s_addr != 0)
+                               ? directDialer.dialTcp(*target.toSockAddrIn())
+                               : directDialer.dialTcp(target.host, target.port);
+                if (!res)
+                {
+                    errOut = "cannot connect to " + target.toString();
+                    return false;
+                }
+                outFd = res->fd;
+                outPeer = res->peerAddr;
+                return true;
             };
 
             agent::CoreKernelBridge bridge;
@@ -1527,151 +1606,6 @@ namespace mynet
                 }
             }
             agentGroup_->syncBindings(hooks, bridge, fallbackDialer);
-        }
-
-        /**
-         * @brief 将核内 Agent 发起的外部请求（大模型 API / HTTP 等）经由 Router + DialerManager + Forwarder 会话出站
-         */
-        inline std::function<void()>
-        openClientForwardSession(const Address &target, std::unique_ptr<Handler> clientInboundAdapter,
-                                 const std::shared_ptr<http::ClientWaitBlock> &wait, std::string &errOut)
-        {
-            if (forwarder_ == nullptr || dialerManager_ == nullptr || router_ == nullptr ||
-                clientInboundAdapter == nullptr || wait == nullptr)
-            {
-                errOut = "Core kernel components not initialized";
-                return {};
-            }
-
-            RouteContext ctx;
-            ctx.network = NetworkType::TCP;
-            ctx.inboundTag = "agent";
-            ctx.target = target;
-            if (target.type == AddressType::DOMAIN)
-            {
-                ctx.sniffedDomain = target.host;
-            }
-            std::string outboundTag(router_->match(ctx));
-            if (outboundTag == "block")
-            {
-                errOut = "blocked by Core Router policy";
-                return {};
-            }
-
-            const bool deferConnect = forwarder_->loopHooks().deferOutboundConnect;
-            auto dialRes = dialerManager_->dialForwarder(outboundTag, target, DialContext{deferConnect});
-            if (!dialRes)
-            {
-                errOut = "DialerManager failed to dial `" + outboundTag + "` -> " + target.toString();
-                return {};
-            }
-            if (dialRes->handler == nullptr || dialRes->handler->outboundStage() == handler::OutboundStage::ERROR)
-            {
-                if (dialRes->fd >= 0)
-                {
-                    ::close(dialRes->fd);
-                }
-                errOut = "outbound `" + outboundTag + "` blocked or unavailable";
-                return {};
-            }
-
-            struct SessionHolder
-            {
-                std::shared_ptr<ForwarderStreamSession> session{};
-                std::unique_ptr<Handler> adapter{};
-                std::unique_ptr<Handler> outbound{};
-                int outFd{-1};
-                bool immediateConnected{false};
-                bool connectDeferred{false};
-                sockaddr_in peerAddr{};
-                Address target{};
-                std::string outboundTag{};
-                std::atomic<bool> handedOff{false};
-                ~SessionHolder()
-                {
-                    if (!handedOff.load(std::memory_order_acquire) && outFd >= 0)
-                    {
-                        ::close(outFd);
-                        outFd = -1;
-                    }
-                }
-            };
-
-            auto holder = std::make_shared<SessionHolder>();
-            holder->adapter = std::move(clientInboundAdapter);
-            holder->outbound = std::move(dialRes->handler);
-            holder->outFd = dialRes->fd;
-            holder->immediateConnected = dialRes->immediateConnected;
-            holder->connectDeferred = dialRes->connectDeferred;
-            holder->peerAddr = dialRes->peerAddr;
-            holder->target = target;
-            holder->outboundTag = std::move(outboundTag);
-
-            engine_.loop().queueInLoop(
-                [this, holder, wait]()
-                {
-                    {
-                        std::lock_guard<std::mutex> lk(wait->mu);
-                        if (wait->cancelRequested || wait->finished)
-                        {
-                            wait->handler = nullptr;
-                            wait->finished = true;
-                            wait->cv.notify_all();
-                            return;
-                        }
-                    }
-
-                    holder->handedOff.store(true, std::memory_order_release);
-                    auto sess = forwarder_->bridgeClient(
-                        std::move(holder->adapter), std::move(holder->outbound), holder->outFd, true,
-                        !holder->immediateConnected, holder->connectDeferred, holder->peerAddr, holder->target,
-                        std::move(holder->outboundTag));
-                    holder->session = sess;
-                    if (sess == nullptr)
-                    {
-                        {
-                            std::lock_guard<std::mutex> lk(wait->mu);
-                            wait->handler = nullptr;
-                            wait->asyncError = "Forwarder failed to bridge client session";
-                            wait->finished = true;
-                        }
-                        wait->cv.notify_all();
-                        return;
-                    }
-
-                    sess->setOnClose(
-                        [wait](ForwarderStreamSession &)
-                        {
-                            {
-                                std::lock_guard<std::mutex> lk(wait->mu);
-                                wait->handler = nullptr;
-                                if (!wait->finished && wait->asyncError.empty())
-                                {
-                                    wait->asyncError = wait->cancelRequested ? "request cancelled"
-                                                                             : "forwarder session closed";
-                                }
-                                wait->finished = true;
-                            }
-                            wait->cv.notify_all();
-                        });
-                });
-
-            return [this, holder, wait]()
-            {
-                engine_.loop().queueInLoop(
-                    [holder, wait]()
-                    {
-                        {
-                            std::lock_guard<std::mutex> lk(wait->mu);
-                            wait->cancelRequested = true;
-                            wait->handler = nullptr;
-                        }
-                        if (holder->session != nullptr)
-                        {
-                            holder->session->close(true);
-                        }
-                    });
-            };
         }
     };
 

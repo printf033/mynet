@@ -3,6 +3,8 @@
 #include "core.hpp"
 #include "dialer.hpp"
 #include "http/connection.hpp"
+#include "http2/connection.hpp"
+#include "http3/connection.hpp"
 #include "acceptorManager.hpp"
 #include "dialerManager.hpp"
 #include "reactor.hpp"
@@ -34,12 +36,12 @@ TEST(AcceptorDialerTest, ConnectionBaseClass)
     EXPECT_EQ(connH1.version(), "HTTP/1.1");
     EXPECT_EQ(connH1.fd(), -1);
 
-    http::ConnectionHttp2 connH2(1);
+    http2::ConnectionHttp2 connH2(1);
     EXPECT_EQ(connH2.version(), "HTTP/2");
     EXPECT_EQ(connH2.streamId(), 1u);
     EXPECT_EQ(connH2.windowSize(), 65535u);
 
-    http::ConnectionHttp3 connH3(4);
+    http3::ConnectionHttp3 connH3(4);
     EXPECT_EQ(connH3.version(), "HTTP/3");
     EXPECT_EQ(connH3.streamId(), 4u);
     EXPECT_TRUE(connH3.isDatagram());
@@ -252,7 +254,7 @@ TEST(AcceptorDialerTest, Http2ProxyHandshake)
 {
     Address target = Address::fromDomain("example.com", 443);
 
-    handler::HandlerOutboundHttp2 outboundClient("admin", "secret", target);
+    handler::HandlerOutboundHttp2Proxy outboundClient("admin", "secret", target);
     handler::HandlerInboundHttp2Proxy inboundServer;
     inboundServer.setAuthenticator([](std::string_view u, std::string_view p) {
         return u == "admin" && p == "secret";
@@ -286,42 +288,6 @@ TEST(AcceptorDialerTest, Http2ProxyHandshake)
     EXPECT_EQ(inboundServer.target().port, 443);
 
     // 3. 客户端接收服务端 200 响应
-    [[maybe_unused]] auto _2 = outboundClient.appendRequest(serverResp.data(), serverResp.size());
-    outboundClient.handle();
-    EXPECT_EQ(outboundClient.outboundStage(), handler::OutboundStage::STREAMING);
-}
-
-TEST(AcceptorDialerTest, Http3ProxyHandshake)
-{
-    Address target = Address::fromDomain("quic.example.org", 8443);
-
-    handler::HandlerOutboundHttp3 outboundClient(target);
-    handler::HandlerInboundHttp3Proxy inboundServer;
-
-    outboundClient.handle();
-    EXPECT_TRUE(outboundClient.hasResponse());
-    std::string clientData;
-    while (outboundClient.hasResponse())
-    {
-        clientData.append(outboundClient.takeResponse());
-    }
-    EXPECT_FALSE(clientData.empty());
-
-    [[maybe_unused]] auto _1 = inboundServer.appendRequest(clientData.data(), clientData.size());
-    inboundServer.handle();
-    EXPECT_TRUE(inboundServer.hasResponse());
-    std::string serverResp;
-    while (inboundServer.hasResponse())
-    {
-        serverResp.append(inboundServer.takeResponse());
-    }
-    EXPECT_FALSE(serverResp.empty());
-
-    EXPECT_TRUE(inboundServer.isEstablished());
-    EXPECT_EQ(inboundServer.inboundStage(), handler::InboundStage::STREAMING);
-    EXPECT_EQ(inboundServer.target().host, "quic.example.org");
-    EXPECT_EQ(inboundServer.target().port, 8443);
-
     [[maybe_unused]] auto _2 = outboundClient.appendRequest(serverResp.data(), serverResp.size());
     outboundClient.handle();
     EXPECT_EQ(outboundClient.outboundStage(), handler::OutboundStage::STREAMING);

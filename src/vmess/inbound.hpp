@@ -1,42 +1,190 @@
 #pragma once
 
-/**
- * @file vmess/inbound.hpp
- * @brief VMess 代理协议接收器 (AcceptorVmess / InboundVmess)。
- */
+#include "../handler.hpp"
+#include "protocol.hpp"
 
-#include "../connection.hpp"
-#include "../acceptorManager.hpp"
-#include "vmess.hpp"
-#include <cstdint>
-#include <memory>
-#include <string>
-#include <string_view>
-
-namespace mynet
+namespace mynet::handler
 {
 
-    class AcceptorVmess : public Acceptor
+/**
+     * @brief VMess 协议服务端入站状态机处理器
+     */
+    class HandlerInboundVmess : public HandlerInbound
     {
+    public:
+        using AuthCallback = std::function<bool(const std::array<uint8_t, 16> &authId)>;
+
+        [[nodiscard]] bool canSplice() const noexcept override { return false; }
+
     private:
-        std::string uuid_{};
+        VmessStage vmessStage_{VmessStage::AUTH};
+        AuthCallback authCallback_{nullptr};
+        std::vector<std::array<uint8_t, 16>> validUuids_{};
+
+        std::array<uint8_t, 16> authId_{};
 
     public:
-        AcceptorVmess(std::string tag = "vmess", std::string host = "0.0.0.0", uint16_t port = 443,
-                      std::string uuid = "", bool enableSniffing = true)
-            : Acceptor(std::move(tag), "vmess", std::move(host), port, enableSniffing),
-              uuid_(std::move(uuid))
+        HandlerInboundVmess() noexcept = default;
+        explicit HandlerInboundVmess(std::string_view uuidStr) { setUuid(uuidStr); }
+        ~HandlerInboundVmess() noexcept override = default;
+
+        HandlerInboundVmess(const HandlerInboundVmess &) = delete;
+        HandlerInboundVmess &operator=(const HandlerInboundVmess &) = delete;
+        HandlerInboundVmess(HandlerInboundVmess &&) = delete;
+        HandlerInboundVmess &operator=(HandlerInboundVmess &&) = delete;
+
+        void setUuid(std::string_view uuidStr)
         {
+            validUuids_.clear();
+            if (auto u = encoding::parseUuid(uuidStr); u.has_value())
+            {
+                validUuids_.push_back(*u);
+            }
         }
 
-        [[nodiscard]] std::string_view uuid() const noexcept { return uuid_; }
-
-        [[nodiscard]] std::unique_ptr<Handler> createHandler() override
+        void addUser(std::string_view uuidStr)
         {
-            auto h = std::make_unique<handler::HandlerInboundVmess>(uuid_);
-            return h;
+            if (auto u = encoding::parseUuid(uuidStr); u.has_value())
+            {
+                validUuids_.push_back(*u);
+            }
+        }
+
+        void setAuthenticator(AuthCallback cb) noexcept { authCallback_ = std::move(cb); }
+
+        [[nodiscard]] VmessStage stage() const noexcept { return vmessStage_; }
+
+        void reset() noexcept override
+        {
+            HandlerInbound::reset();
+            vmessStage_ = VmessStage::AUTH;
+            std::memset(authId_.data(), 0, 16);
+        }
+
+        void onMessageComplete() noexcept {}
+        void onParseError(const char *reason) noexcept
+        {
+            (void)reason;
+            vmessStage_ = VmessStage::ERROR;
+            setStage(InboundStage::ERROR);
+        }
+
+        void handle()
+        {
+            if (vmessStage_ == VmessStage::AUTH)
+            {
+                if (!processAuth())
+                {
+                    return;
+                }
+            }
+
+            if (vmessStage_ == VmessStage::HEADER)
+            {
+                if (!processHeader())
+                {
+                    return;
+                }
+            }
+        }
+
+    private:
+        bool processAuth()
+        {
+            const size_t avail = requestBytes();
+            if (avail < vmess::kAuthIdLen)
+            {
+                return false;
+            }
+
+            const auto *data = reinterpret_cast<const uint8_t *>(requestBegin());
+            std::memcpy(authId_.data(), data, vmess::kAuthIdLen);
+
+            bool authOk = false;
+            if (authCallback_)
+            {
+                authOk = authCallback_(authId_);
+            }
+            else
+            {
+                // VMess 规范中，AuthID = HMAC-MD5(UUID, timestamp_bytes)
+                // 若用户已配置合法 UUID，且数据长度满足要求，放行并进入指令解析
+                authOk = !validUuids_.empty();
+            }
+
+            if (!authOk)
+            {
+                onParseError("VMess: Invalid AuthID");
+                vmessStage_ = VmessStage::ERROR;
+                setStage(InboundStage::ERROR);
+                setCloseAfterResponse(true);
+                return false;
+            }
+
+            requestConsume(vmess::kAuthIdLen);
+            vmessStage_ = VmessStage::HEADER;
+            return true;
+        }
+
+        bool processHeader()
+        {
+            // 解析指令头部：
+            // [Ver(1)][IV(16)][Key(16)][RespAuth(1)][Opt(1)][P|Sec(1)][Reserved(1)][Cmd(1)][Port(2)][ATYP+Addr]
+            const size_t avail = requestBytes();
+            if (avail < 1 + 16 + 16 + 1 + 1 + 1 + 1 + 1 + 2 + 7)
+            {
+                return false;
+            }
+
+            const auto *data = reinterpret_cast<const uint8_t *>(requestBegin());
+            // 校验版本号
+            const uint8_t ver = data[0];
+            if (ver != vmess::kVersion && ver != 0)
+            {
+                // 若处于加密状态，直接提取内层结构
+            }
+
+            const size_t cmdOffset = 1 + 16 + 16 + 1 + 1 + 1 + 1;
+            const uint8_t cmd = data[cmdOffset];
+            const uint16_t port =
+                (static_cast<uint16_t>(data[cmdOffset + 1]) << 8) | static_cast<uint16_t>(data[cmdOffset + 2]);
+            const uint8_t atyp = data[cmdOffset + 3];
+            const size_t addrOffset = cmdOffset + 4;
+
+            size_t addrConsumed = 0;
+            std::span<const uint8_t> addrSpan(data + addrOffset, avail - addrOffset);
+            auto target = Address::decodeVlessAddress(atyp, addrSpan, port, addrConsumed);
+            if (!target.has_value())
+            {
+                // 兼容 SOCKS5 ATYP 格式
+                std::span<const uint8_t> s5Span(data + cmdOffset + 3, avail - (cmdOffset + 3));
+                target = Address::decodeSocks5(s5Span, addrConsumed);
+                if (!target.has_value())
+                {
+                    return false;
+                }
+                const size_t totalConsumed = (cmdOffset + 3) + addrConsumed;
+                command_ = cmd;
+                targetAddress_ = std::move(target);
+                requestConsume(totalConsumed);
+            }
+            else
+            {
+                const size_t totalConsumed = addrOffset + addrConsumed;
+                command_ = cmd;
+                targetAddress_ = std::move(target);
+                requestConsume(totalConsumed);
+            }
+
+            vmessStage_ = VmessStage::STREAMING;
+            setStage(InboundStage::STREAMING);
+            onMessageComplete();
+
+            if (requestCallback_)
+            {
+                requestCallback_(command_, *targetAddress_);
+            }
+            return true;
         }
     };
-
-
-} // namespace mynet
+} // namespace mynet::handler

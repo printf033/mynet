@@ -1,48 +1,67 @@
 #pragma once
 
-#include "../dialerManager.hpp"
-#include "naive.hpp"
-#include <memory>
-#include <string>
-#include <string_view>
-#include <utility>
+#include "../handler.hpp"
+#include "protocol.hpp"
 
-namespace mynet
+namespace mynet::handler
 {
 
-    class DialerNaive : public Dialer
+class HandlerOutboundNaive : public HandlerOutbound
     {
     private:
-        std::string serverHost_{};
-        uint16_t serverPort_{443};
         std::string username_{};
         std::string password_{};
+        Address target_{};
+        bool sent_{false};
 
     public:
-        DialerNaive(std::string tag, std::string serverHost, uint16_t serverPort, std::string username = "",
-                    std::string password = "", DialerOptions options = {})
-            : Dialer(std::move(tag), "naive", std::move(options)),
-              serverHost_(std::move(serverHost)),
-              serverPort_(serverPort),
-              username_(std::move(username)),
-              password_(std::move(password))
+        HandlerOutboundNaive(std::string username, std::string password, const Address &target)
+            : username_(std::move(username)), password_(std::move(password)), target_(target)
         {
         }
 
-        [[nodiscard]] std::string_view serverHost() const noexcept override { return serverHost_; }
-        [[nodiscard]] uint16_t serverPort() const noexcept override { return serverPort_; }
-
-        Result<OutboundDialResult> dialForwarder(const Address &target, DialContext ctx = {}) override
+        void reset() noexcept override
         {
-            return dialForwarderHelper<handler::HandlerOutboundNaive>(serverHost_, serverPort_, target, ctx,
-                                                                      username_, password_);
+            HandlerOutbound::reset();
+            sent_ = false;
         }
 
-        Result<int> dialDatagram(const Address &target) override
+        void onConnect(int fd) noexcept override
         {
-            (void)target;
-            return std::unexpected(ERR::CONNECT_FAILED);
+            HandlerOutbound::onConnect(fd);
+            if (!sent_)
+            {
+                sent_ = true;
+                std::string dest = target_.toString();
+                std::string req = "CONNECT " + dest + " HTTP/1.1\r\nHost: " + dest + "\r\n";
+                if (!username_.empty() || !password_.empty())
+                {
+                    std::string cred = username_ + ":" + password_;
+                    req += "Proxy-Authorization: Basic " +
+                           encoding::base64Encode(std::span<const uint8_t>(
+                               reinterpret_cast<const uint8_t *>(cred.data()), cred.size())) +
+                           "\r\n";
+                }
+                req += "padding: 0000000000000000\r\n\r\n";
+                [[maybe_unused]] auto _ = pushResponse(req);
+            }
+        }
+
+        void handle() override
+        {
+            if (outboundStage() == OutboundStage::STREAMING)
+                return;
+            std::string_view view(requestBegin(), requestBytes());
+            const size_t hdrEnd = view.find("\r\n\r\n");
+            if (hdrEnd == std::string_view::npos)
+                return;
+            if (view.find("200") == std::string_view::npos)
+            {
+                setStage(OutboundStage::ERROR);
+                return;
+            }
+            requestConsume(hdrEnd + 4);
+            setStage(OutboundStage::STREAMING);
         }
     };
-
-} // namespace mynet
+} // namespace mynet::handler

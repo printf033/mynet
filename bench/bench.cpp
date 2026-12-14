@@ -15,8 +15,8 @@
 // 运行命令：./bench 2>/dev/null （日志行输出至 stderr）
 #include "config/log.hpp"
 #include "connection.hpp"
-#include "http/v2/frame.hpp"
-#include "http/v2/handler.hpp"
+#include "http2/frame.hpp"
+#include "http2/handler.hpp"
 #include "objectPool.hpp"
 #include "requestBuffer.hpp"
 #include <algorithm>
@@ -314,7 +314,7 @@ namespace
 
     void benchHttp2RoundTrip()
     {
-        class NoopMux : public HandlerHttp2<Handler>
+        class NoopMux : public http2::HandlerHttp2<Handler>
         {
         };
         constexpr size_t kStreams = 64;

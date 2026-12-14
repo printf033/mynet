@@ -105,7 +105,10 @@ namespace mynet::agent
         [[nodiscard]] inline const ToolCtx &toolCtx() const noexcept { return ctx_; }
 
         inline void setApproveFn(ApproveFn fn) { approveFn_ = std::move(fn); }
-        inline void setLoopHooks(http::ClientLoopHooks hooks) { ctx_.loopHooks = std::move(hooks); }
+        inline void setLoopHooks(handler::HandlerOutboundHttp::ClientLoopHooks hooks)
+        {
+            ctx_.loopHooks = std::move(hooks);
+        }
         inline void steer(Message msg) { session_.steer(std::move(msg)); }
         inline void followup(Message msg) { session_.followup(std::move(msg)); }
 

@@ -6,6 +6,7 @@
 #include "config/log.hpp"
 #include "handler.hpp"
 #include "listener.hpp"
+#include "streamChannel.hpp"
 #include <arpa/inet.h>
 #include <cerrno>
 #include <chrono>
@@ -49,6 +50,7 @@ namespace mynet
 
     protected:
         int fd_{-1};
+        std::shared_ptr<IStreamChannel> channel_{nullptr};
         sockaddr_in peerAddr_{};
         TransportType transport_{TransportType::TCP};
         std::shared_ptr<const MynetConfig> config_{nullptr};
@@ -93,8 +95,10 @@ namespace mynet
         Connection &operator=(Connection &&) noexcept = default;
 
         // ---- 基础属性 ----
-        [[nodiscard]] inline int fd() const noexcept { return fd_; }
+        [[nodiscard]] inline int fd() const noexcept { return channel_ ? channel_->fd() : fd_; }
         virtual void setFd(int fd) noexcept;
+        [[nodiscard]] inline const std::shared_ptr<IStreamChannel> &channel() const noexcept { return channel_; }
+        inline void setChannel(std::shared_ptr<IStreamChannel> channel) noexcept { channel_ = std::move(channel); }
         [[nodiscard]] inline const sockaddr_in &peerAddr() const noexcept { return peerAddr_; }
         inline void setPeerAddr(const sockaddr_in &addr) noexcept { peerAddr_ = addr; }
         [[nodiscard]] inline TransportType transport() const noexcept { return transport_; }
@@ -516,6 +520,25 @@ namespace mynet
             const char *buf = front.data() + writeOffset_;
             const size_t len = front.size() - writeOffset_;
 
+            if (channel_)
+            {
+                auto res = channel_->writeBytes(
+                    std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(buf), len));
+                if (!res.has_value())
+                {
+                    peerGone_ = true;
+                    return IO_STATUS::CLOSE;
+                }
+                if (*res == 0)
+                {
+                    wantWrite_ = true;
+                    return IO_STATUS::KEEP;
+                }
+                touch();
+                commitSent(*res);
+                continue;
+            }
+
             const ssize_t sn = ::send(fd_, buf, len, MSG_NOSIGNAL);
             if (sn > 0)
             {
@@ -682,6 +705,11 @@ namespace mynet
         {
             handler_->notifyExternalClosed();
         }
+        if (channel_)
+        {
+            channel_->closeChannel();
+            channel_.reset();
+        }
         if (fd_ != -1)
         {
             ::close(fd_);
@@ -691,6 +719,11 @@ namespace mynet
 
     inline void Connection::reset() noexcept
     {
+        if (channel_)
+        {
+            channel_->closeChannel();
+            channel_.reset();
+        }
         if (fd_ != -1)
         {
             ::close(fd_);

@@ -1,7 +1,7 @@
 #include "common/endpoint.hpp"
 #include "config/log.hpp"
 #include "error.hpp"
-#include "http/v3/handler.hpp"
+#include "http3/handler.hpp"
 #include "proactor.hpp"
 
 // io_uring 驱动的 HTTP/3 (QUIC over UDP) 服务端。用法：
@@ -27,8 +27,8 @@ int main(int argc, char *argv[])
     LOG_INFO("listening on {} (http/3 over quic, proactor)", listen.text);
 
     using namespace mynet;
-    http::v3::HandlerHttp3 handler;
-    if (auto res = Proactor<AcceptorBase<http::v3::HandlerHttp3<>>>().runUdp(listen.ip, listen.port(), handler); !res)
+    http3::HandlerHttp3 handler;
+    if (auto res = Proactor<AcceptorBase<http3::HandlerHttp3<>>>().runUdp(listen.ip, listen.port(), handler); !res)
     {
         LOG_ERROR("mynet: {}", toString(res.error()));
         return toExitCode(res.error());

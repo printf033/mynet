@@ -1,95 +1,33 @@
 #pragma once
 
-#include "../datagram.hpp"
-#include "../dialer.hpp"
-#include "direct.hpp"
-#include <memory>
-#include <string>
-#include <utility>
+#include "../handler.hpp"
+#include "protocol.hpp"
 
-namespace mynet
+namespace mynet::handler
 {
 
-    /**
-     * @brief 直连拨号器 (DialerDirect / OutboundDirect)
-     */
-    class DialerDirect : public Dialer
-    {
-    public:
-        explicit DialerDirect(std::string tag = "direct", DialerOptions options = {})
-            : Dialer(std::move(tag), "direct", std::move(options))
-        {
-        }
-
-        Result<OutboundDialResult> dialForwarder(const Address &target, DialContext ctx = {}) override
-        {
-            Result<ConnectResult> res;
-
-            if (auto sin = target.toSockAddrIn(); sin.has_value())
-            {
-                res = dialTcp(*sin, nullptr, ctx);
-            }
-            else
-            {
-                res = dialTcp(target.host, target.port, nullptr, ctx);
-            }
-
-            if (!res)
-            {
-                return std::unexpected(res.error());
-            }
-
-            OutboundDialResult outRes;
-            outRes.fd = res->fd;
-            outRes.handler = std::make_unique<handler::HandlerOutboundDirect>(target);
-            outRes.outboundTag = tag_;
-            outRes.targetEndpoint = target.toString();
-            outRes.immediateConnected = res->immediateConnected;
-            outRes.peerAddr = res->peerAddr;
-            outRes.connectDeferred = res->connectDeferred;
-            return outRes;
-        }
-
-        Result<int> dialDatagram(const Address &target) override
-        {
-            (void)target;
-            auto dgramRes = createConfiguredDatagram();
-            if (!dgramRes)
-            {
-                return std::unexpected(dgramRes.error());
-            }
-            return dgramRes->release();
-        }
-    };
-
-    /**
-     * @brief 数据报出站拨号器 (DialerDatagram)
+/**
+     * @brief 广义代理协议：直连出站处理器 (Direct Outbound Proxy Handler)
      *
-     * 复用 Dialer::createConfiguredDatagram 创建与打标无状态 UDP 报文通道。
+     * 初始即处于 STREAMING 状态，建连后可直接通过 Linux splice 桥接入站。
      */
-    class DialerDatagram : public Dialer
+    class HandlerOutboundDirect : public HandlerOutbound
     {
     public:
-        explicit DialerDatagram(std::string tag = "datagram", DialerOptions options = {})
-            : Dialer(std::move(tag), "datagram", std::move(options))
+        HandlerOutboundDirect() noexcept { setStage(OutboundStage::STREAMING); }
+
+        explicit HandlerOutboundDirect(const Address &target) noexcept
+            : HandlerOutbound(target)
         {
+            setStage(OutboundStage::STREAMING);
         }
 
-        Result<int> dialDatagram(const Address &target) override
+        void reset() noexcept override
         {
-            (void)target;
-            auto dgramRes = createConfiguredDatagram();
-            if (!dgramRes)
-                return std::unexpected(dgramRes.error());
-            return dgramRes->release();
+            HandlerOutbound::reset();
+            setStage(OutboundStage::STREAMING);
         }
 
-        Result<Datagram> dialDatagramEndpoint(const Address &target)
-        {
-            (void)target;
-            return createConfiguredDatagram();
-        }
+        void handle() override {}
     };
-
-
-} // namespace mynet
+} // namespace mynet::handler

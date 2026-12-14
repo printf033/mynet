@@ -1,25 +1,23 @@
 #include "common/endpoint.hpp"
 #include "config/log.hpp"
 #include "error.hpp"
-#include "http/v3/handler.hpp"
+#include "http3/native.hpp"
 #include "reactor.hpp"
 #include <csignal>
 
-// 基于 QUIC/UDP 的 HTTP/3 标准服务端（Reactor 驱动）。用法：
+// 基于 ngtcp2/nghttp3 的 HTTP/3 服务端（Reactor 驱动）。用法：
 //
 //     ./reactor_http3              # 监听 0.0.0.0:4433
 //     ./reactor_http3 0.0.0.0:4443
 //
-// 支持与标准 curl --http3 完全互通：
+// 使用仓库 certs/ser.crt 和 certs/ser.key，可用 curl 验证 QUIC/H3 握手：
 //     curl -v --http3 https://127.0.0.1:4433/ -k
-//     curl -v --http3 https://127.0.0.1:4433/echo -d "hello http3" -k
 //
-// 传输层由 Reactor<AcceptorBase<HandlerHttp3>> 统一驱动，业务逻辑由
-// HandlerHttp3::onRequest 解耦处理并分发响应。
+// CONNECT 代理路由由核心代理回调接入；此示例对未配置的请求返回 501。
 
 namespace
 {
-    mynet::Reactor<mynet::AcceptorBase<mynet::http::v3::HandlerHttp3<>>> *g_reactor = nullptr;
+    mynet::Reactor<mynet::AcceptorBase<mynet::http3::HandlerNativeHttp3>> *g_reactor = nullptr;
 
     void handleSignal(int)
     {
@@ -45,8 +43,19 @@ int main(int argc, char *argv[])
     LOG_INFO("listening on {} (http/3 over quic, reactor)", listen.text);
 
     using namespace mynet;
-    http::v3::HandlerHttp3 handler;
-    Reactor<AcceptorBase<http::v3::HandlerHttp3<>>> reactor;
+    transport::TransportConfig tlsConfig{};
+    tlsConfig.certFile = "certs/ser.crt";
+    tlsConfig.keyFile = "certs/ser.key";
+    auto tlsContext = transport::createSharedServerSslContext(tlsConfig, TlsProtocolType::DatagramQuic);
+    if (!tlsContext)
+    {
+        LOG_ERROR("mynet: cannot initialize QUIC TLS context: {}", toString(tlsContext.error()));
+        return EXIT_FAILURE;
+    }
+    std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> tls(*tlsContext, SSL_CTX_free);
+
+    http3::HandlerNativeHttp3 handler(tls.get());
+    Reactor<AcceptorBase<http3::HandlerNativeHttp3>> reactor;
     g_reactor = &reactor;
     std::signal(SIGINT, handleSignal);
     std::signal(SIGTERM, handleSignal);

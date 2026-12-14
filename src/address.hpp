@@ -7,6 +7,7 @@
 
 #include "encoding.hpp"
 #include <arpa/inet.h>
+#include <charconv>
 #include <cstdint>
 #include <cstring>
 #include <netinet/in.h>
@@ -534,6 +535,74 @@ namespace mynet
             sin.sin_addr = ipv4_;
             sin.sin_port = ::htons(port);
             return sin;
+        }
+
+        /**
+         * @brief 解析 host[:port] 或 [IPv6][:port] 形式的网络端点
+         */
+        static std::optional<Address> parseHostPort(std::string_view authority, uint16_t defaultPort)
+        {
+            if (authority.empty())
+            {
+                return std::nullopt;
+            }
+
+            std::string_view host = authority;
+            std::string_view portText;
+            if (authority.front() == '[')
+            {
+                const size_t close = authority.find(']');
+                if (close == std::string_view::npos)
+                {
+                    return std::nullopt;
+                }
+                host = authority.substr(1, close - 1);
+                const std::string_view suffix = authority.substr(close + 1);
+                if (!suffix.empty())
+                {
+                    if (suffix.front() != ':')
+                    {
+                        return std::nullopt;
+                    }
+                    portText = suffix.substr(1);
+                }
+            }
+            else
+            {
+                const size_t colon = authority.rfind(':');
+                if (colon != std::string_view::npos)
+                {
+                    if (authority.find(':') != colon)
+                    {
+                        return std::nullopt;
+                    }
+                    host = authority.substr(0, colon);
+                    portText = authority.substr(colon + 1);
+                }
+            }
+
+            if (host.empty())
+            {
+                return std::nullopt;
+            }
+            uint16_t port = defaultPort;
+            if (!portText.empty())
+            {
+                uint32_t parsedPort = 0;
+                const auto [end, error] =
+                    std::from_chars(portText.data(), portText.data() + portText.size(), parsedPort);
+                if (error != std::errc{} || end != portText.data() + portText.size() || parsedPort == 0 ||
+                    parsedPort > 65535)
+                {
+                    return std::nullopt;
+                }
+                port = static_cast<uint16_t>(parsedPort);
+            }
+            else if (authority.back() == ':' || (authority.front() == '[' && authority.back() != ']'))
+            {
+                return std::nullopt;
+            }
+            return fromHostPort(host, port);
         }
 
         /**

@@ -1,12 +1,12 @@
 #pragma once
 
 /**
- * @file handler/http/v3/frame.hpp
+ * @file http3/frame.hpp
  * @brief RFC 9114 HTTP/3 标准协议帧结构、序列化与解码器。
  */
 
-#include "../../quic/varint.hpp"
-#include "../common.hpp"
+#include "../quic/varint.hpp"
+#include "http/common.hpp"
 #include <cstdint>
 #include <expected>
 #include <optional>
@@ -16,7 +16,7 @@
 
 namespace mynet
 {
-    namespace http::v3
+    namespace http3
     {
         using quic::appendVarint;
         using quic::decodeVarint;
@@ -365,5 +365,5 @@ namespace mynet
             }
         };
 
-    } // namespace http::v3
+    } // namespace http3
 } // namespace mynet

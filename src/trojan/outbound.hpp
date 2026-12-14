@@ -1,51 +1,77 @@
 #pragma once
 
-#include "../dialerManager.hpp"
-#include "trojan.hpp"
-#include <memory>
-#include <string>
-#include <string_view>
-#include <utility>
+#include "../handler.hpp"
+#include "protocol.hpp"
 
-namespace mynet
+namespace mynet::handler
 {
 
-    /**
-     * @brief Trojan 协议拨号器 (DialerTrojan / OutboundTrojan)
+/**
+     * @brief Trojan 出站协议处理器 (Trojan Outbound)
+     *
+     * 建立四元组连接后，在流首部自动填充并推送 Trojan 鉴权报文头：
+     * [SHA-224 Hex Key (56B)][CRLF][CMD (0x01)][SOCKS5 Target Address][CRLF]
      */
-    class DialerTrojan : public Dialer
+    class HandlerOutboundTrojan : public HandlerOutbound
     {
     private:
-        std::string serverHost_{};
-        uint16_t serverPort_{443};
-        std::string password_{};
+        std::string hexKey_{};
+        bool headerSent_{false};
 
     public:
-        DialerTrojan(std::string tag, std::string serverHost, uint16_t serverPort, std::string password,
-                     DialerOptions options = {})
-            : Dialer(std::move(tag), "trojan", std::move(options)),
-              serverHost_(std::move(serverHost)),
-              serverPort_(serverPort),
-              password_(std::move(password))
+        HandlerOutboundTrojan() noexcept = default;
+        HandlerOutboundTrojan(std::string_view password, const Address &target)
+            : HandlerOutbound(target),
+              hexKey_(digest::sha224Hex(password))
         {
         }
 
-        [[nodiscard]] std::string_view serverHost() const noexcept override { return serverHost_; }
-        [[nodiscard]] uint16_t serverPort() const noexcept override { return serverPort_; }
-        [[nodiscard]] const std::string &password() const noexcept { return password_; }
+        void setPassword(std::string_view password) { hexKey_ = digest::sha224Hex(password); }
 
-        Result<OutboundDialResult> dialForwarder(const Address &target, DialContext ctx = {}) override
+        void reset() noexcept override
         {
-            return dialForwarderHelper<handler::HandlerOutboundTrojan>(serverHost_, serverPort_, target, ctx,
-                                                                       password_);
+            HandlerOutbound::reset();
+            headerSent_ = false;
         }
 
-        Result<int> dialDatagram(const Address &target) override
+        void handle() override
         {
-            (void)target;
-            return std::unexpected(ERR::CONNECT_FAILED);
+            if (!headerSent_)
+            {
+                sendHandshakeHeader();
+            }
+        }
+
+    private:
+        void sendHandshakeHeader()
+        {
+            if (hexKey_.empty())
+            {
+                onParseError("HandlerOutboundTrojan: Missing password");
+                return;
+            }
+
+            std::string header;
+            header.reserve(56 + 2 + 1 + 64 + 2);
+
+            // 1. 56 字节 SHA-224 十六进制密钥 + CRLF
+            header.append(hexKey_);
+            header.append("\r\n");
+
+            // 2. CMD (0x01 TCP CONNECT)
+            header.push_back(0x01);
+
+            // 3. SOCKS5 目标网络地址
+            std::vector<uint8_t> encodedAddr;
+            target().encodeSocks5(encodedAddr);
+            header.append(reinterpret_cast<const char *>(encodedAddr.data()), encodedAddr.size());
+
+            // 4. 结尾 CRLF
+            header.append("\r\n");
+
+            [[maybe_unused]] auto _ = pushResponse(std::move(header));
+            headerSent_ = true;
+            setStage(OutboundStage::STREAMING);
         }
     };
-
-
-} // namespace mynet
+} // namespace mynet::handler

@@ -10,6 +10,7 @@
 
 #include "address.hpp"
 #include "config/log.hpp"
+#include "datagramChannel.hpp"
 #include "error.hpp"
 #include "responseQueue.hpp"
 
@@ -91,6 +92,7 @@ namespace mynet
         int fd_{-1};
         bool ownsFd_{true};
         sockaddr_in localAddr_{};
+        std::shared_ptr<IDatagramChannel> channel_{nullptr};
 
     public:
         Datagram() noexcept = default;
@@ -105,6 +107,16 @@ namespace mynet
             }
         }
 
+        explicit Datagram(std::shared_ptr<IDatagramChannel> channel) noexcept
+            : channel_(std::move(channel))
+        {
+            if (channel_ && channel_->fd() >= 0)
+            {
+                socklen_t len = sizeof(localAddr_);
+                ::getsockname(channel_->fd(), reinterpret_cast<sockaddr *>(&localAddr_), &len);
+            }
+        }
+
         ~Datagram() noexcept { close(); }
 
         Datagram(const Datagram &) = delete;
@@ -113,7 +125,8 @@ namespace mynet
         Datagram(Datagram &&other) noexcept
             : fd_(std::exchange(other.fd_, -1)),
               ownsFd_(std::exchange(other.ownsFd_, true)),
-              localAddr_(other.localAddr_)
+              localAddr_(other.localAddr_),
+              channel_(std::move(other.channel_))
         {
         }
 
@@ -125,16 +138,30 @@ namespace mynet
                 fd_ = std::exchange(other.fd_, -1);
                 ownsFd_ = std::exchange(other.ownsFd_, true);
                 localAddr_ = other.localAddr_;
+                channel_ = std::move(other.channel_);
                 other.localAddr_ = {};
             }
             return *this;
         }
 
-        [[nodiscard]] inline int fd() const noexcept { return fd_; }
-        [[nodiscard]] inline bool valid() const noexcept { return fd_ >= 0; }
+        [[nodiscard]] inline int fd() const noexcept { return channel_ ? channel_->fd() : fd_; }
+        [[nodiscard]] inline bool valid() const noexcept { return channel_ ? channel_->isOpen() : (fd_ >= 0); }
         [[nodiscard]] inline bool ownsFd() const noexcept { return ownsFd_; }
+        [[nodiscard]] inline const std::shared_ptr<IDatagramChannel> &channel() const noexcept { return channel_; }
         [[nodiscard]] inline const sockaddr_in &localAddr() const noexcept { return localAddr_; }
         [[nodiscard]] inline uint16_t localPort() const noexcept { return ntohs(localAddr_.sin_port); }
+
+        inline void setChannel(std::shared_ptr<IDatagramChannel> channel) noexcept
+        {
+            close();
+            channel_ = std::move(channel);
+            localAddr_ = {};
+            if (channel_ && channel_->fd() >= 0)
+            {
+                socklen_t len = sizeof(localAddr_);
+                ::getsockname(channel_->fd(), reinterpret_cast<sockaddr *>(&localAddr_), &len);
+            }
+        }
 
         inline void setFd(int fd, bool ownsFd = true) noexcept
         {
@@ -162,6 +189,11 @@ namespace mynet
 
         inline void close() noexcept
         {
+            if (channel_)
+            {
+                channel_->closeChannel();
+                channel_.reset();
+            }
             if (ownsFd_ && fd_ >= 0)
             {
                 ::close(fd_);

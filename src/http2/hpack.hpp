@@ -1,7 +1,7 @@
 #pragma once
 
 /**
- * @file handler/http/v2/hpack.hpp
+ * @file http2/hpack.hpp
  * @brief RFC 7541 HPACK 首部压缩编解码器（静态表、动态表与 Huffman 解码）。
  *
  * 真实的 HTTP/2 客户端（curl/nghttp2、浏览器）总是以 HPACK 压缩首部块发送请求，
@@ -15,8 +15,8 @@
  * 动态表是连接级状态：同一连接上的所有流共享一个 HpackDecoder 实例。
  */
 
-#include "../common.hpp"
-#include "../huffman.hpp"
+#include "http/common.hpp"
+#include "http/huffman.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -29,7 +29,7 @@
 
 namespace mynet
 {
-    namespace http::v2
+    namespace http2
     {
         using Header = mynet::http::Header;
 
@@ -561,5 +561,5 @@ namespace mynet
                 encodeString(out, header.value);
             }
         };
-    } // namespace http::v2
+    } // namespace http2
 } // namespace mynet

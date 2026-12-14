@@ -1,12 +1,12 @@
 #pragma once
 
 /**
- * @file http/h2_transport.hpp
+ * @file http2/transport.hpp
  * @brief HTTP/2 流式传输层适配器 (ITransport, 兼容 v2rayhttp / H2)
  */
 
 #include "../transport.hpp"
-#include "v2/frame.hpp"
+#include "frame.hpp"
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -15,7 +15,7 @@
 #include <string>
 #include <vector>
 
-namespace mynet::http
+namespace mynet::http2
 {
 
     class Http2Transport final : public mynet::transport::ITransport

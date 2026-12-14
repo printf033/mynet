@@ -1,29 +1,35 @@
 #pragma once
 
 /**
- * @file handler/http/v2/handler.hpp
- * @brief HTTP/2 协议处理器：分帧、流表与基于信用的流多路复用。
+ * @file http2/handler.hpp
+ * @brief HTTP/2 连接级多路复用协调器。
  *
- * 本文件是 HTTP/2 的唯一实现入口，包含 mux 协议常量、STREAM_ERROR 与
- * HandlerHttp2，并把公开名字转发到 http::v2 命名空间，与 http::v1::HandlerHttp、
- * http::v3::HandlerHttp3 的用法保持一致。
+ * 帧解码、首部块解析、响应序列化和每流响应适配分别由相邻模块负责。
  */
 
-#include "../common.hpp"
+#include "http/common.hpp"
 #include "config/log.hpp"
 #include "connection.hpp"
 #include "frame.hpp"
 #include "hpack.hpp"
 #include "objectPool.hpp"
+#include "parser.hpp"
+#include "protocol.hpp"
 #include "requestBuffer.hpp"
+#include "response.hpp"
+#include "serializer.hpp"
+#include "stream.hpp"
 #include "streamTable.hpp"
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <expected>
+#include <functional>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -33,61 +39,17 @@
 
 namespace mynet
 {
-
-    /**
-     * @brief HTTP/2 SETTINGS 帧参数标识符枚举 (RFC 7540 Section 6.5.2)
-     */
-    enum class SETTINGS_ID : uint16_t
+    namespace http2
     {
-        HEADER_TABLE_SIZE = 0x1,
-        ENABLE_PUSH = 0x2,
-        MAX_CONCURRENT_STREAMS = 0x3,
-        INITIAL_WINDOW_SIZE = 0x4,
-        MAX_FRAME_SIZE = 0x5,
-        MAX_HEADER_LIST_SIZE = 0x6
-    };
-
-    /**
-     * @namespace mux
-     * @brief 流多路复用的协议常量与设置项标识符。
-     */
-    namespace mux
-    {
-        inline constexpr uint32_t kInitialWindowSize = (64 << 10) - 1;
-        inline constexpr uint32_t kDefaultMaxStreams = 128;
-        inline constexpr uint16_t kSettingMaxConcurrentStreams =
-            std::to_underlying(SETTINGS_ID::MAX_CONCURRENT_STREAMS);
-        inline constexpr uint16_t kSettingInitialWindowSize = std::to_underlying(SETTINGS_ID::INITIAL_WINDOW_SIZE);
-        inline constexpr uint16_t kSettingMaxFrameSize = std::to_underlying(SETTINGS_ID::MAX_FRAME_SIZE);
-        inline constexpr uint16_t kSettingMaxHeaderListSize = std::to_underlying(SETTINGS_ID::MAX_HEADER_LIST_SIZE);
-    } // namespace mux
-
-    /**
-     * @enum STREAM_ERROR
-     * @brief 多路复用流或连接提前终止的错误原因枚举。
-     */
-    enum class STREAM_ERROR : uint8_t
-    {
-        NO_ERROR = 0x0,
-        PROTOCOL_ERROR = 0x1,
-        INTERNAL_ERROR = 0x2,
-        FLOW_CONTROL_ERROR = 0x3,
-        STREAM_CLOSED = 0x5,
-        FRAME_SIZE_ERROR = 0x6,
-        REFUSED_STREAM = 0x7,
-        CANCEL = 0x8,
-        COMPRESSION_ERROR = 0x9,
-        ENHANCE_YOUR_CALM = 0xb
-    };
 
     /**
      * @class HandlerHttp2
      * @brief HTTP/2 协议处理器：将单一字节流解复用为多个独立逻辑交互流。
      *
      * 实现 HandlerConnection 契约概念，可直接作为连接的协议处理器。
-     * 负责分帧解码、流控窗口管理、流生命周期跟踪与响应数据序列化。
+     * 负责连接控制帧、流准入、流控窗口和请求/响应生命周期协调。
      *
-     * 与 HandlerHttp（HTTP/1.x）、HandlerHttp3（HTTP/3）命名对齐。
+     * 与 HTTP/1 方向处理器及 HandlerHttp3（HTTP/3）保持协议版本区分。
      *
      * @tparam StreamHandler 每条独立流所实例化的协议处理器类型。
      */
@@ -95,14 +57,31 @@ namespace mynet
         requires MandatoryMethodConnection<StreamHandler>
     class HandlerHttp2 : public Handler
     {
+        template <typename>
+        friend class ResponseSinkAdapter;
+
     public:
         using Stream = StreamHandler;
+        using RequestCallback = std::function<void(http::Request, http::ResponseSink)>;
+        using ResponseContext = ::mynet::http2::ResponseContext<HandlerHttp2<StreamHandler>>;
+        using StreamSlot = ::mynet::http2::StreamSlot<StreamHandler, HandlerHttp2<StreamHandler>>;
 
         /// @brief RFC 9113 Section 3.4 客户端连接前言（连接的第一段 24 字节）
-        static constexpr std::string_view kClientPreface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+        static constexpr std::string_view kClientPreface = Http2Parser::kClientPreface;
 
         HandlerHttp2() noexcept = default;
-        ~HandlerHttp2() noexcept override = default;
+        ~HandlerHttp2() noexcept override
+        {
+            streams_.clear(
+                [this]([[maybe_unused]] uint32_t id, StreamSlot &slot)
+                {
+                    slot.invalidateResponse();
+                    if (slot.handler != nullptr)
+                    {
+                        streamPool_.release(slot.handler);
+                    }
+                });
+        }
         HandlerHttp2(const HandlerHttp2 &) =
             delete; // an http2 handler owns the stream table and the frames bound to it
         HandlerHttp2 &
@@ -137,6 +116,8 @@ namespace mynet
         [[nodiscard]] inline size_t maxConcurrentStreams() const noexcept { return maxStreams_; }
 
         [[nodiscard]] inline size_t openStreams() const noexcept { return streams_.size(); }
+
+        inline void setRequestHandler(RequestCallback callback) { requestCallback_ = std::move(callback); }
 
         /**
          * @brief 设置连接级与活跃流的请求解析缓冲上限
@@ -221,6 +202,7 @@ namespace mynet
             streams_.clear(
                 [this]([[maybe_unused]] const uint32_t id, StreamSlot &slot)
                 {
+                    slot.invalidateResponse();
                     if (slot.handler != nullptr)
                     {
                         streamPool_.release(slot.handler);
@@ -244,20 +226,14 @@ namespace mynet
             consecutivePriorityFrames_ = 0;
             settingsSent_ = false;
             goawayReceived_ = false;
-            prefaceConsumed_ = false;
             pendingDecode_ = false;
             pumpStalled_ = false;
             pumpedBytes_ = 0;
-            awaitingContinuation_ = false;
-            headerBlockStreamId_ = 0;
-            std::string().swap(headerBlock_);
-            contEndStream_ = false;
-            contFrameCount_ = 0;
-            contEmptyFrames_ = 0;
+            parser_.reset();
             peerMaxHeaderListBytes_ = std::numeric_limits<size_t>::max();
             recvMaxFrameSize_ = frame::kDefaultMaxFrameSize;
             sendMaxFrameSize_ = frame::kDefaultMaxFrameSize;
-            decoder_.setMaxFrameSize(recvMaxFrameSize_);
+            parser_.setMaxFrameSize(recvMaxFrameSize_);
             hpackDecoder_.reset();
             hpackEncoder_.reset();
             outScratch_.clear();
@@ -284,7 +260,7 @@ namespace mynet
             // 协议下限是 16384，配置值低于它会让合规对端被误判为超长帧。
             recvMaxFrameSize_ = std::clamp(static_cast<uint32_t>(cfg.maxFrameSize), frame::kDefaultMaxFrameSize,
                                            static_cast<uint32_t>(0x00ffffffu));
-            decoder_.setMaxFrameSize(recvMaxFrameSize_);
+            parser_.setMaxFrameSize(recvMaxFrameSize_);
             initialWindow_ = cfg.initialWindowSize;
             // 连接级接收窗口的下限是协议默认 65535：SETTINGS 只能改 stream 级，
             // 而连接级窗口无法被"缩小"——对端始终按 65535 起算。若本端记账值比
@@ -319,7 +295,7 @@ namespace mynet
             {
                 return false;
             }
-            if (!slot->handler->pushResponse(data)) [[unlikely]]
+            if (!data.empty() && !slot->handler->pushResponse(data)) [[unlikely]]
             {
                 return false;
             }
@@ -331,6 +307,7 @@ namespace mynet
                 slot->localEnded = true;
             }
             pumpStream(streamId, *slot);
+            flushAsyncWrite();
             return true;
         }
 
@@ -348,90 +325,34 @@ namespace mynet
             {
                 return false;
             }
-            appendHeaderBlock(streamId, headerBlock, endStream);
+            http2::ResponseSerializer::appendHeaderBlock(outScratch_, streamId, headerBlock, endStream,
+                                                         sendMaxFrameSize_);
             (void)flushOut();
+            flushAsyncWrite();
             return true;
         }
 
-        /**
-         * @brief 向指定流发送完整的 HTTP/2 响应（首部与载荷，复用连接层设施）
-         *
-         * @param streamId 目标流 ID
-         * @param headerBlock 编码后的首部块载荷
-         * @param body 数据体
-         * @return 是否成功发送
-         */
-        inline bool sendResponse(uint32_t streamId, std::string_view headerBlock, std::string_view body)
+        inline bool sendResponseHead(uint32_t streamId, const http::ResponseHead &response)
         {
-            if (!sendHeaders(streamId, headerBlock, body.empty()))
+            if (response.statusCode < 100 || response.statusCode > 599)
             {
                 return false;
             }
-            if (!body.empty())
-            {
-                return sendData(streamId, body, true);
-            }
-            return true;
-        }
-
-        /**
-         * @brief 以 HPACK 编码的响应首部 + 数据体发送一次完整响应
-         *
-         * 这是与标准客户端（curl/nghttp2、浏览器）互通所需的入口：:status 与
-         * 附加首部由本方法编码，调用方不再手写首部块。响应 DATA 仍由流控与
-         * 分片路径（pumpStream）驱动。
-         *
-         * @param streamId 目标流 ID
-         * @param status HTTP 状态码
-         * @param body 响应体（可为空）
-         * @param extra 附加响应首部
-         * @return 流不存在或响应队列拒收时返回 false
-         */
-        inline bool sendResponse(uint32_t streamId, uint32_t status, std::string_view body,
-                                 std::span<const http::v2::Header> extra = {})
-        {
-            StreamSlot *slot = stream(streamId);
-            if (slot == nullptr || slot->handler == nullptr) [[unlikely]]
-            {
-                return false;
-            }
-            std::vector<http::v2::Header> headers;
-            headers.reserve(2 + extra.size());
-            headers.push_back({":status", std::to_string(status)});
-            if (!body.empty())
-            {
-                headers.push_back({"content-length", std::to_string(body.size())});
-            }
-            for (const auto &header : extra)
-            {
-                headers.push_back(header);
-            }
+            const auto headers = http::responseToHeaderBlock(response);
             size_t listBytes = 0;
             for (const auto &header : headers)
             {
-                listBytes += header.name.size() + header.value.size() + http::v2::hpack::kEntryOverhead;
+                listBytes += header.name.size() + header.value.size() + http2::hpack::kEntryOverhead;
             }
             if (listBytes > peerMaxHeaderListBytes_) [[unlikely]]
             {
-                // 超出对端宣告的上限。绝不能静默跳过：流的对端已经 END_STREAM，
-                // 若这里直接返回，pumpStream 会补一个"没有 HEADERS 的 END_STREAM"，
-                // 对端只能按连接级协议错误处理。显式重置该流才是可恢复的结果。
                 LOG_WARN("HandlerHttp2: response header list for stream {} ({} bytes) exceeds the peer limit {}",
                          streamId, listBytes, peerMaxHeaderListBytes_);
                 sendResetStream(streamId, STREAM_ERROR::ENHANCE_YOUR_CALM);
                 closeStream(streamId);
                 return false;
             }
-            // 先把数据体放进流响应队列，再发 HEADERS：否则 pumpStream 会在
-            // 首部发出后立刻判定"无待发响应"并结束流，数据体将永远发不出去。
-            if (!body.empty() && !slot->handler->pushResponse(body)) [[unlikely]]
-            {
-                return false;
-            }
-            appendHeaderBlock(streamId, http::v2::HpackEncoder::encode(headers), false);
-            (void)flushOut();
-            pumpStream(streamId, *slot);
-            return true;
+            return sendHeaders(streamId, http2::HpackEncoder::encode(headers), false);
         }
 
         // ---- 协议前端可重写的钩子函数 ----
@@ -450,12 +371,10 @@ namespace mynet
         virtual void onStreamHeaders([[maybe_unused]] uint32_t id, [[maybe_unused]] std::string_view block) noexcept {}
 
         /**
-         * @brief 流的首部被 HPACK 解码后调用的钩子。
-         * @param id 流标识符。
-         * @param headers 解码后的首部字段（含 :method / :path 等伪首部）。
+         * @brief Shared semantic request-head hook; DATA remains delivered incrementally per stream.
          */
-        virtual void onStreamHeadersDecoded([[maybe_unused]] uint32_t id,
-                                            [[maybe_unused]] const std::vector<http::v2::Header> &headers) noexcept
+        virtual void onHttpRequestHeaders([[maybe_unused]] uint32_t id,
+                                          [[maybe_unused]] const http::Request &request) noexcept
         {
         }
 
@@ -465,7 +384,7 @@ namespace mynet
          * @param headers 解码后的尾部首部字段。
          */
         virtual void onStreamTrailers([[maybe_unused]] uint32_t id,
-                                      [[maybe_unused]] const std::vector<http::v2::Header> &headers) noexcept
+                                      [[maybe_unused]] const std::vector<http2::Header> &headers) noexcept
         {
         }
 
@@ -509,12 +428,15 @@ namespace mynet
             }
             // 客户端连接前言是连接上的第一段字节：不消费它，帧解码器会把 "PRI "
             // 读成 5 MiB 的载荷长度并直接判 FRAME_TOO_LARGE，任何真实客户端都连不上。
-            if (!prefaceConsumed_) [[unlikely]]
+            auto prefaceResult = parser_.consumePreface(requestBuffer_);
+            if (!prefaceResult) [[unlikely]]
             {
-                if (!consumePreface())
-                {
-                    return;
-                }
+                protocolFailure(STREAM_ERROR::PROTOCOL_ERROR, prefaceResult.error());
+                return;
+            }
+            if (!*prefaceResult)
+            {
+                return;
             }
             while (true)
             {
@@ -546,7 +468,7 @@ namespace mynet
                     return;
                 }
 
-                std::expected<std::optional<FrameView>, FRAME_ERROR> parsed = decoder_.nextView(requestBuffer_);
+                std::expected<std::optional<FrameView>, FRAME_ERROR> parsed = parser_.nextFrame(requestBuffer_);
                 if (!parsed) [[unlikely]]
                 {
                     protocolFailure(STREAM_ERROR::PROTOCOL_ERROR, toString(parsed.error()));
@@ -573,25 +495,6 @@ namespace mynet
          * @return true 表示前言已完整消费（或此前已消费）；false 表示数据不足，需等待更多字节。
          *         前言内容不匹配时触发连接级 PROTOCOL_ERROR 并返回 false。
          */
-        [[nodiscard]] inline bool consumePreface()
-        {
-            const size_t available = requestBuffer_.readableBytes();
-            const size_t compare = std::min(available, kClientPreface.size());
-            if (compare > 0 && std::string_view(requestBuffer_.readableBegin(), compare) !=
-                                   kClientPreface.substr(0, compare)) [[unlikely]]
-            {
-                protocolFailure(STREAM_ERROR::PROTOCOL_ERROR, "invalid HTTP/2 client connection preface");
-                return false;
-            }
-            if (available < kClientPreface.size())
-            {
-                return false; // 前言尚未收齐，等待后续字节
-            }
-            requestBuffer_.retrieve(kClientPreface.size());
-            prefaceConsumed_ = true;
-            return true;
-        }
-
         inline void ensureStreamPool()
         {
             if (streamPool_.capacity() == 0 || !streams_.ready()) [[unlikely]]
@@ -617,20 +520,6 @@ namespace mynet
             }
         }
 
-        struct StreamSlot
-        {
-            StreamHandler *handler = nullptr;
-            int64_t sendWindow = mux::kInitialWindowSize;
-            uint32_t recvWindow = mux::kInitialWindowSize;
-            uint32_t pendingOffset = 0;   ///< 在途 chunk 已发出的字节数（partial 发送游标）
-            bool headersReceived = false; ///< 本流已收到请求首部（后续 HEADERS 只可能是 trailers）
-            bool remoteEnded = false;
-            bool localEnded = false; ///< 本端已声明 END_STREAM（half-closed local）
-            bool finalSent = false;
-            bool readPaused = false; ///< 出站响应未排空：暂缓恢复本流接收窗口，阻断慢读对端继续注入
-            std::string pending{};   ///< 在途响应块（collectResponses 阶段只保留一个，发送不完驻留）
-        };
-
         // ---- 帧分发处理 ----
 
         inline void handleFrame(const FrameView &frame)
@@ -640,14 +529,8 @@ namespace mynet
             // RFC 9113 §6.2：首部块一旦开始分片，只能由同一流的 CONTINUATION 续接，
             // 期间连接上不得出现任何其他帧。这条规则同时是 CVE-2024-27983 的防线：
             // 攻击者无法用廉价帧打断/重置首部累积状态。
-            if (awaitingContinuation_) [[unlikely]]
+            if (parser_.awaitingContinuation()) [[unlikely]]
             {
-                if (frame.type != FRAME_TYPE::CONTINUATION || frame.streamId != headerBlockStreamId_)
-                {
-                    protocolFailure(STREAM_ERROR::PROTOCOL_ERROR,
-                                    "a frame arrived in the middle of a fragmented header block");
-                    return;
-                }
                 handleContinuation(frame);
                 return;
             }
@@ -704,126 +587,33 @@ namespace mynet
 
         inline void handleHeaders(const FrameView &frame)
         {
-            // 流标识合法性必须在进入分片等待之前判定：否则一条必然被拒的连接可以
-            // 先堆满重组缓冲（甚至让 stream 0 的 CONTINUATION 被接受），才拿到错误。
-            if (frame.streamId == 0 || (frame.streamId % 2) == 0) [[unlikely]]
-            {
-                protocolFailure(STREAM_ERROR::PROTOCOL_ERROR, "HEADERS on a stream the peer may not open");
-                return;
-            }
-            std::string_view block;
-            if (!unframePayload(frame, block)) [[unlikely]]
-            {
-                return;
-            }
-            if (frame.hasFlag(FrameFlags::kPriority))
-            {
-                if (block.size() < 5) [[unlikely]]
-                {
-                    protocolFailure(STREAM_ERROR::PROTOCOL_ERROR,
-                                    "HEADERS carries a priority field that is not 5 bytes");
-                    return;
-                }
-                block.remove_prefix(5);
-            }
-
-            const bool endStream = frame.hasFlag(FrameFlags::kEndStream);
-            if (frame.hasFlag(FrameFlags::kEndHeaders)) [[likely]]
-            {
-                completeHeaderBlock(frame.streamId, block, endStream);
-                return;
-            }
-
-            // 首部块跨帧：**无条件**进入等待状态，即使这条流随后会被拒绝。
-            // 少记一步就会把紧随其后的同流 CONTINUATION 判成连接级错误，
-            // 在并发流打满时把同一连接上的其他在途流一起拖死。
-            if (block.size() > kMaxHeaderBlockBytes) [[unlikely]]
-            {
-                // 首部块本身已超出可安全重组的规模：此时既无法保持解码器同步，
-                // 也无法吞完后续分片，只能终止连接。
-                protocolFailure(STREAM_ERROR::COMPRESSION_ERROR, "header block exceeds the reassembly limit");
-                return;
-            }
-            headerBlockStreamId_ = frame.streamId;
-            contEndStream_ = endStream;
-            contFrameCount_ = 0;
-            contEmptyFrames_ = 0;
-            awaitingContinuation_ = true;
-            headerBlock_.assign(block);
+            handleHeaderBlockResult(parser_.beginHeaders(frame));
         }
 
-        /**
-         * @brief 处理分片首部块中的 CONTINUATION 帧
-         *
-         * 累积期间只接受同一流的 CONTINUATION（由 handleFrame 保证）。整块收齐后
-         * 统一交给 completeHeaderBlock() 解码——无论该流是否会被接纳，都必须执行
-         * 解码以保持连接级 HPACK 动态表与对端同步。
-         */
         inline void handleContinuation(const FrameView &frame)
         {
-            if ((frame.flags & ~FrameFlags::kEndHeaders) != 0) [[unlikely]]
-            {
-                protocolFailure(STREAM_ERROR::PROTOCOL_ERROR, "CONTINUATION carries undefined flags");
-                return;
-            }
-            // 字节上限约束内存，帧数上限只防"零长 CONTINUATION"这类不占字节却
-            // 消耗解析轮次的洪水；合规客户端用极小分片发送不会因此被误杀。
-            if (++contFrameCount_ > kMaxContinuationFrames) [[unlikely]]
-            {
-                protocolFailure(STREAM_ERROR::ENHANCE_YOUR_CALM, "excessive CONTINUATION frames (continuation flood)");
-                return;
-            }
-            if (frame.payload.empty())
-            {
-                ++contEmptyFrames_;
-                if (contEmptyFrames_ > kMaxEmptyContinuationFrames) [[unlikely]]
-                {
-                    protocolFailure(STREAM_ERROR::ENHANCE_YOUR_CALM,
-                                    "excessive empty CONTINUATION frames (continuation flood)");
-                    return;
-                }
-            }
-            else
-            {
-                contEmptyFrames_ = 0;
-            }
-
-            if (headerBlock_.size() + frame.payload.size() > kMaxHeaderBlockBytes) [[unlikely]]
-            {
-                // 无法在不越界的前提下重组：继续吞分片也无法恢复解码器同步，
-                // 只能按压缩错误终止连接（此时后续帧本就不再处理）。
-                protocolFailure(STREAM_ERROR::COMPRESSION_ERROR, "header block exceeds the reassembly limit");
-                return;
-            }
-            headerBlock_.append(frame.payload);
-
-            if (!frame.hasFlag(FrameFlags::kEndHeaders))
-            {
-                return;
-            }
-
-            const uint32_t id = headerBlockStreamId_;
-            const bool endStream = contEndStream_;
-            std::string block = std::move(headerBlock_);
-            awaitingContinuation_ = false;
-            headerBlockStreamId_ = 0;
-            std::string().swap(headerBlock_); // 归还重组缓冲，避免长连接常驻大块
-            contEndStream_ = false;
-            contFrameCount_ = 0;
-            contEmptyFrames_ = 0;
-            completeHeaderBlock(id, block, endStream);
+            handleHeaderBlockResult(parser_.continueHeaders(frame));
         }
 
-        /**
-         * @brief 首部块完整到达后的统一收尾：HPACK 解码 + 流准入 + 通知应用 + END_STREAM
-         *
-         * 解码**先于**流准入判定：动态表是连接级状态，跳过任意一个首部块（哪怕它的
-         * 流被拒绝）都会让本端索引空间与对端整体错位，后续请求会被静默解出错误的首部。
-         */
+        inline void handleHeaderBlockResult(http2::HeaderBlockParser::Result result)
+        {
+            if (!result) [[unlikely]]
+            {
+                protocolFailure(result.error().code, result.error().reason);
+                return;
+            }
+            if (!result->has_value())
+            {
+                return;
+            }
+
+            const http2::HeaderBlock &block = **result;
+            this->completeHeaderBlock(block.streamId, block.block, block.endStream);
+            parser_.releaseCompletedBlock();
+        }
+
         inline void completeHeaderBlock(uint32_t id, std::string_view block, bool endStream)
         {
-            // 与压缩状态无关的两项准入判定放在解码之前：不递增的流标识是协议违约，
-            // 先报错可以避免为一个非法请求维护解码器状态。
             StreamSlot *slot = stream(id);
             if (slot == nullptr && id <= lastPeerStreamId_) [[unlikely]]
             {
@@ -834,25 +624,18 @@ namespace mynet
             auto decoded = hpackDecoder_.decode(block);
             if (!decoded) [[unlikely]]
             {
-                if (decoded.error() == http::v2::HPACK_ERROR::HEADER_LIST_TOO_LARGE)
+                if (decoded.error() == http2::HPACK_ERROR::HEADER_LIST_TOO_LARGE)
                 {
-                    // 块已完整解析，动态表仍然同步：首部规模超限只是这条流的问题。
-                    // 仍要推进已见流标识，否则对端在途的 DATA / RST_STREAM 会被判成
-                    // idle-stream 连接错误。
                     lastPeerStreamId_ = std::max(lastPeerStreamId_, id);
                     sendResetStream(id, STREAM_ERROR::ENHANCE_YOUR_CALM);
                     closeStream(id);
                     return;
                 }
-                // RFC 7541 Section 4.3：压缩状态一旦失步，整条连接无法继续
-                protocolFailure(STREAM_ERROR::COMPRESSION_ERROR, http::v2::toString(decoded.error()));
+                protocolFailure(STREAM_ERROR::COMPRESSION_ERROR, http2::toString(decoded.error()));
                 return;
             }
 
-            // 解码成功后再碰准入逻辑：**即使随后拒绝这条流**，也必须推进已见流标识，
-            // 否则紧随其后的同流帧会被判成 idle-stream，一次超限请求就拖垮整条连接。
             lastPeerStreamId_ = std::max(lastPeerStreamId_, id);
-
             if (slot == nullptr)
             {
                 if (goawayReceived_) [[unlikely]]
@@ -864,7 +647,6 @@ namespace mynet
                 slot = openStream(id);
                 if (slot == nullptr) [[unlikely]]
                 {
-                    // 表已同步，仅拒绝这一条流：并发打满不再牵连整条连接
                     sendResetStream(id, STREAM_ERROR::REFUSED_STREAM);
                     return;
                 }
@@ -877,9 +659,6 @@ namespace mynet
 
             if (slot->headersReceived) [[unlikely]]
             {
-                // RFC 9113 §8.1：同一流上第二次 HEADERS 只能是 tailers，且必须终结
-                // 请求（带 END_STREAM）。把它当普通首部再通知一次，应用会看到两份
-                // "请求头"，进而把 trailers 误当成新的请求。
                 if (!endStream) [[unlikely]]
                 {
                     protocolFailure(STREAM_ERROR::PROTOCOL_ERROR, "a second HEADERS frame without END_STREAM");
@@ -896,11 +675,10 @@ namespace mynet
 
             slot->headersReceived = true;
             onStreamHeaders(id, block);
-            onStreamHeadersDecoded(id, *decoded);
+            slot->request = http::requestFromHeaderBlock(2, *decoded);
+            onHttpRequestHeaders(id, slot->request);
             if (endStream)
             {
-                // 钩子可以在此直接回一条完整响应并关闭本流（早响应）：slot 引用可能
-                // 已随 closeStream 失效，必须重新查表而不是继续用旧引用。
                 if (StreamSlot *again = stream(id); again != nullptr)
                 {
                     endRemoteSide(id, *again);
@@ -1314,15 +1092,7 @@ namespace mynet
                          streams_.size(), id);
                 return nullptr;
             }
-            slot->handler = handler;
-            slot->sendWindow = static_cast<int64_t>(initialSendWindow_);
-            slot->recvWindow = streamRecvLimit_;
-            slot->pendingOffset = 0;
-            slot->headersReceived = false;
-            slot->remoteEnded = false; // 墓碑复用槽位继承旧流标志：全部状态字段显式复位
-            slot->localEnded = false;
-            slot->finalSent = false;
-            slot->pending.clear();
+            slot->initialize(handler, static_cast<int64_t>(initialSendWindow_), streamRecvLimit_);
             onStreamOpen(id);
             return slot;
         }
@@ -1336,6 +1106,15 @@ namespace mynet
             // 必须重新查表，绝不能继续使用旧引用。
             if (StreamSlot *again = stream(id); again != nullptr)
             {
+                if (requestCallback_ && !again->localEnded && !again->responseContext)
+                {
+                    startRequestResponse(id, *again);
+                }
+                again = stream(id);
+                if (again == nullptr)
+                {
+                    return;
+                }
                 if (again->finalSent)
                 {
                     closeStream(id); // 双方都已 END_STREAM，流在此闭合
@@ -1352,12 +1131,110 @@ namespace mynet
             {
                 return;
             }
+            slot->invalidateResponse();
             if (slot->handler != nullptr)
             {
                 streamPool_.release(slot->handler);
             }
             streams_.erase(id);
             onStreamClose(id);
+        }
+
+        inline void startRequestResponse(uint32_t id, StreamSlot &slot)
+        {
+            if (slot.handler == nullptr)
+            {
+                return;
+            }
+            slot.request.body.assign(slot.handler->requestBegin(), slot.handler->requestBytes());
+            auto context = std::make_shared<ResponseContext>();
+            context->owner.store(this, std::memory_order_release);
+            context->postTask = loopSchedulerPost();
+            context->streamId = id;
+            slot.responseContext = context;
+            auto sink = ResponseSinkAdapter<HandlerHttp2<StreamHandler>>::create(context);
+            requestCallback_(std::move(slot.request), std::move(sink));
+        }
+
+        [[nodiscard]] bool responseContextActive(const ResponseContext &context) noexcept
+        {
+            const StreamSlot *slot = streams_.find(context.streamId);
+            return context.active.load(std::memory_order_acquire) && slot != nullptr &&
+                   slot->responseContext.get() == &context;
+        }
+
+        void beginResponse(ResponseContext &context, http::ResponseHead head)
+        {
+            if (!responseContextActive(context) || head.statusCode < 100 || head.statusCode > 599)
+            {
+                failResponse(context, "invalid response status");
+                return;
+            }
+            if (!sendResponseHead(context.streamId, head))
+            {
+                return;
+            }
+            context.started = true;
+        }
+
+        void writeResponse(ResponseContext &context, std::string chunk)
+        {
+            if (!responseContextActive(context) || !context.started || chunk.empty())
+            {
+                return;
+            }
+            if (!sendData(context.streamId, chunk))
+            {
+                failResponse(context, "failed to queue response data");
+            }
+        }
+
+        void finishResponse(ResponseContext &context)
+        {
+            if (!responseContextActive(context))
+            {
+                return;
+            }
+            if (!context.started)
+            {
+                http::ResponseHead head;
+                head.statusCode = 500;
+                (void)sendResponseHead(context.streamId, head);
+            }
+            (void)sendData(context.streamId, {}, true);
+        }
+
+        void failResponse(ResponseContext &context, std::string reason)
+        {
+            if (!responseContextActive(context))
+            {
+                return;
+            }
+            LOG_WARN("HandlerHttp2: stream {} response failed: {}", context.streamId, reason);
+            if (!context.started)
+            {
+                http::ResponseHead head;
+                head.statusCode = 500;
+                if (sendResponseHead(context.streamId, head))
+                {
+                    (void)sendData(context.streamId, {}, true);
+                }
+            }
+            else
+            {
+                sendResetStream(context.streamId, STREAM_ERROR::CANCEL);
+                closeStream(context.streamId);
+            }
+        }
+
+        void cancelResponse(ResponseContext &context)
+        {
+            if (!responseContextActive(context))
+            {
+                return;
+            }
+            sendResetStream(context.streamId, STREAM_ERROR::CANCEL);
+            closeStream(context.streamId);
         }
 
         // ---- 响应发送路径 ----
@@ -1396,11 +1273,7 @@ namespace mynet
                 {
                     return;
                 }
-                FrameView frame{.streamId = id,
-                                .type = FRAME_TYPE::DATA,
-                                .flags = 0,
-                                .payload = std::string_view(chunkData, allowed)};
-                appendFrame(outScratch_, frame);
+                http2::ResponseSerializer::appendData(outScratch_, id, std::string_view(chunkData, allowed));
                 if (!flushOut()) [[unlikely]]
                 {
                     // 队列满：本帧已计入 pendingOffset，字节留在 outScratch_ 中，
@@ -1434,15 +1307,15 @@ namespace mynet
                     sendWindowUpdate(id, increment);
                 }
             }
+            if (slot.responseContext && !slot.localEnded)
+            {
+                return;
+            }
             if ((!slot.remoteEnded && !slot.localEnded) || slot.finalSent)
             {
                 return;
             }
-            Frame last;
-            last.streamId = id;
-            last.type = FRAME_TYPE::DATA;
-            last.flags = FrameFlags::kEndStream;
-            appendFrame(outScratch_, last);
+            http2::ResponseSerializer::appendData(outScratch_, id, {}, true);
             (void)flushOut();
             slot.finalSent = true;
             // 只有对端也已结束发送，流才真正闭合；否则停在 half-closed(local)，
@@ -1585,25 +1458,6 @@ namespace mynet
          * HEADERS + CONTINUATION（END_HEADERS 落在最后一片）。CONTINUATION 必须
          * 紧跟同一流的首部帧，因此本函数一次性把整组帧写入 outScratch_。
          */
-        inline void appendHeaderBlock(uint32_t id, std::string_view block, bool endStream)
-        {
-            const size_t limit = std::max<size_t>(1, sendMaxFrameSize_);
-            size_t offset = 0;
-            do
-            {
-                const size_t chunk = std::min(limit, block.size() - offset);
-                const bool last = offset + chunk == block.size();
-                FrameView frame{.streamId = id,
-                                .type = offset == 0 ? FRAME_TYPE::HEADERS : FRAME_TYPE::CONTINUATION,
-                                .flags =
-                                    static_cast<uint8_t>((last ? FrameFlags::kEndHeaders : 0) |
-                                                         ((offset == 0 && endStream) ? FrameFlags::kEndStream : 0)),
-                                .payload = block.substr(offset, chunk)};
-                appendFrame(outScratch_, frame);
-                offset += chunk;
-            } while (offset < block.size());
-        }
-
         inline void sendWindowUpdate(uint32_t id, uint32_t increment)
         {
             char payload[4];
@@ -1760,41 +1614,21 @@ namespace mynet
         static constexpr size_t kMaxConsecutiveEmptyFrames = 32;
         static constexpr size_t kMaxConsecutiveWindowUpdates = 100;
         static constexpr size_t kMaxConsecutivePriorityFrames = 64;
-        /// @brief 单个首部块（HEADERS + CONTINUATION 累积）的压缩字节上限
-        ///
-        /// 必须显著高于 SETTINGS 宣告的**解压后**列表上限：Huffman 最坏情况是
-        /// 30 位/字节（码长 28~30 的符号），即膨胀 3.75 倍，加上每字段的索引开销
-        /// 后，一个刚好卡在列表上限的合规块仍可能接近 246 KiB。留 4 倍余量
-        /// （256 KiB）后，真正过大的列表由解码器按流级错误裁决，而不是在重组
-        /// 阶段就被误判。此倍数不得下调。
-        static constexpr size_t kMaxHeaderBlockBytes = 4 * http::v2::hpack::kMaxHeaderListBytes;
-        /// @brief 单个首部块允许的分片帧数上限（防零长帧洪水，内存由字节上限兜底）
-        static constexpr size_t kMaxContinuationFrames = 4096;
-        /// @brief 连续零长 CONTINUATION 帧上限
-        static constexpr size_t kMaxEmptyContinuationFrames = 32;
-
         ObjectPool<StreamHandler> streamPool_{};
-        mux::StreamTable<StreamSlot> streams_{};
-        FrameDecoder decoder_{};
-        http::v2::HpackDecoder hpackDecoder_{};
-        http::v2::HpackEncoder hpackEncoder_{};
+        ::mynet::mux::StreamTable<StreamSlot> streams_{};
+        RequestCallback requestCallback_{};
+        http2::Http2Parser parser_{};
+        http2::HpackDecoder hpackDecoder_{};
+        http2::HpackEncoder hpackEncoder_{};
         std::string outScratch_{};
         /// 本端宣告的接收帧上限（SETTINGS_MAX_FRAME_SIZE），只约束入站解码。
         uint32_t recvMaxFrameSize_ = frame::kDefaultMaxFrameSize;
         /// 对端宣告的接收帧上限，只约束出站分片（默认协议值，收到 SETTINGS 后更新）。
         uint32_t sendMaxFrameSize_ = frame::kDefaultMaxFrameSize;
-        bool prefaceConsumed_ = false;
         /// 上一轮 handle() 因出站背压提前返回（剩余字节仍在请求缓冲里）
         bool pendingDecode_ = false;
         /// 有流因响应队列压满而停在发送半路（队列腾空后必须再泵一次）
         bool pumpStalled_ = false;
-        /// 正在等待 CONTINUATION 收尾的首部块状态（连接级：同一时刻只能有一个）
-        bool awaitingContinuation_ = false;
-        uint32_t headerBlockStreamId_ = 0;
-        std::string headerBlock_{};
-        bool contEndStream_ = false;
-        size_t contFrameCount_ = 0;
-        size_t contEmptyFrames_ = 0;
         /// 对端 SETTINGS_MAX_HEADER_LIST_SIZE，约束本端出站首部。
         /// 0 表示对端不接受任何首部（RFC 9113 未给 0 开特例），不是"无限制"。
         size_t peerMaxHeaderListBytes_ = std::numeric_limits<size_t>::max();
@@ -1822,18 +1656,12 @@ namespace mynet
         bool goawayReceived_ = false;
     };
 
-    namespace http::v2
-    {
         using ::mynet::Frame;
         using ::mynet::FRAME_ERROR;
         using ::mynet::FRAME_TYPE;
         using ::mynet::FrameDecoder;
-        using ::mynet::STREAM_ERROR;
         namespace FrameFlags = ::mynet::FrameFlags;
 
-        // HandlerHttp2 定义在本文件的 ::mynet 命名空间内；此处将名字引入 http::v2，
-        // 使 http::v2::HandlerHttp2 与 http::v1::HandlerHttp、http::v3::HandlerHttp3 用法一致。
-        using ::mynet::HandlerHttp2;
-    } // namespace http::v2
+    } // namespace http2
 
 } // namespace mynet

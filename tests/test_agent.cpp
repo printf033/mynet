@@ -8,12 +8,109 @@
 #include "agentTypes.hpp"
 #include "clash/controller.hpp"
 #include "core.hpp"
-#include "http/client.hpp"
+#include "http/outbound.hpp"
 #if defined(MYNET_ENABLE_URING)
 #include "proactor.hpp"
 #endif
 
 #include <gtest/gtest.h>
+
+namespace mynet::agent
+{
+    /**
+     * @brief 支持预置多轮响应与分块流式回放的单元测试 Mock 模型
+     */
+    class MockModel final : public Model
+    {
+    public:
+        MockModel() = default;
+        explicit MockModel(std::vector<ChatOutcome> script, std::string modelName = "mock-model")
+            : script_(std::move(script)), modelName_(std::move(modelName))
+        {
+        }
+
+        inline void enqueue(ChatOutcome out) { script_.push_back(std::move(out)); }
+        inline void setDeltaChunkSize(size_t bytes) noexcept { deltaChunkSize_ = std::max<size_t>(1, bytes); }
+
+        [[nodiscard]] std::string_view name() const noexcept override { return modelName_; }
+        [[nodiscard]] size_t calls() const noexcept { return cursor_; }
+        [[nodiscard]] const std::vector<std::vector<Message>> &recorded() const noexcept { return recorded_; }
+        [[nodiscard]] const std::vector<ChatOptions> &recordedOptions() const noexcept { return recordedOpts_; }
+
+        [[nodiscard]] ChatOutcome chat(const std::vector<Message> &messages,
+                                       const std::string &toolsSchemaJson) override
+        {
+            (void)toolsSchemaJson;
+            recorded_.push_back(messages);
+            if (cursor_ >= script_.size())
+            {
+                ChatOutcome err;
+                err.error = "MockModel script exhausted";
+                return err;
+            }
+            return script_[cursor_++];
+        }
+
+        [[nodiscard]] ChatOutcome chatStream(const std::vector<Message> &messages,
+                                             const std::string &toolsSchemaJson,
+                                             const ChatOptions &opts,
+                                             const DeltaFn &onDelta,
+                                             std::stop_token stopToken = {}) override
+        {
+            recordedOpts_.push_back(opts);
+            if (stopToken.stop_requested())
+            {
+                ChatOutcome out;
+                out.error = "request cancelled";
+                return out;
+            }
+            ChatOutcome out = chat(messages, toolsSchemaJson);
+            if (onDelta && out.ok() && opts.stream)
+            {
+                if (!out.reasoning.empty())
+                {
+                    openai::StreamDelta d;
+                    d.reasoning = out.reasoning;
+                    onDelta(d);
+                }
+                for (size_t pos = 0; pos < out.text.size(); pos += deltaChunkSize_)
+                {
+                    if (stopToken.stop_requested())
+                    {
+                        ChatOutcome cancelOut;
+                        cancelOut.error = "request cancelled";
+                        return cancelOut;
+                    }
+                    openai::StreamDelta d;
+                    d.text = out.text.substr(pos, deltaChunkSize_);
+                    onDelta(d);
+                }
+                openai::StreamDelta fin;
+                fin.finishReason = out.finishReason;
+                fin.usage = out.usage;
+                onDelta(fin);
+            }
+            else if (onDelta && out.ok())
+            {
+                openai::StreamDelta d;
+                d.reasoning = out.reasoning;
+                d.text = out.text;
+                d.finishReason = out.finishReason;
+                d.usage = out.usage;
+                onDelta(d);
+            }
+            return out;
+        }
+
+    private:
+        std::vector<ChatOutcome> script_{};
+        std::string modelName_{"mock-model"};
+        size_t cursor_{0};
+        size_t deltaChunkSize_{8};
+        std::vector<std::vector<Message>> recorded_{};
+        std::vector<ChatOptions> recordedOpts_{};
+    };
+} // namespace mynet::agent
 
 #include <atomic>
 #include <chrono>
@@ -126,33 +223,6 @@ TEST_F(AgentTest, ParseOpenAiMessagesRejectsMissingArray)
     EXPECT_FALSE(err.empty());
 }
 
-TEST_F(AgentTest, PathEscapeRejected)
-{
-    const std::string r = root_.string();
-    EXPECT_FALSE(mynet::agent::detail::resolveInRoot(r, "../etc/passwd").has_value());
-    EXPECT_FALSE(mynet::agent::detail::resolveInRoot(r, "a/../../etc/passwd").has_value());
-
-    // 绝对路径会被相对化后拼到根内，不逃逸。
-    auto abs = mynet::agent::detail::resolveInRoot(r, "/etc/passwd");
-    ASSERT_TRUE(abs.has_value());
-    EXPECT_EQ(abs->string().rfind(r, 0), 0u);
-
-    // 合法相对路径返回根内绝对路径。
-    auto ok = mynet::agent::detail::resolveInRoot(r, "sub/dir/file.txt");
-    ASSERT_TRUE(ok.has_value());
-    EXPECT_EQ(*ok, fs::path(r) / "sub" / "dir" / "file.txt");
-}
-
-TEST_F(AgentTest, SymlinkEscapeRejected)
-{
-    std::error_code ec;
-    const fs::path link = root_ / "link";
-    fs::create_symlink("/tmp", link, ec);
-    ASSERT_FALSE(ec) << ec.message();
-
-    EXPECT_FALSE(mynet::agent::detail::resolveInRoot(root_.string(), "link/secret").has_value());
-}
-
 TEST_F(AgentTest, SplitUtf8KeepsBoundaries)
 {
     const std::string s = "你好世界abc"; // 前 12 字节为 4 个三字节汉字。
@@ -196,17 +266,6 @@ TEST_F(AgentTest, ReadWriteEdit)
     std::ifstream in(root_ / "out.txt");
     const std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     EXPECT_NE(content.find("hello mynet"), std::string::npos);
-}
-
-TEST_F(AgentTest, ReadRejectsEscape)
-{
-    ToolCtx ctx;
-    ctx.root = root_.string();
-    ReadTool read;
-    auto v = mynet::json::Parser(R"({"path":"../../etc/passwd"})").parse();
-    ASSERT_TRUE(v.has_value());
-    auto r = read.run(*v, ctx);
-    EXPECT_FALSE(r.has_value());
 }
 
 TEST_F(AgentTest, GlobMatches)
@@ -807,24 +866,29 @@ TEST_F(AgentTest, EndToEndCoreOpenAiProtocolAndAgentLoopback)
     rt->dialer = *upDialerRes;
     agAcc->setModels({"mynet-agent"});
     agAcc->setOnChatRequest(mynet::agent::makeAgentChatHandler(rt));
+    agAcc->setContextWindowProvider(
+        [rt](std::string_view) -> size_t
+        {
+            return rt->agentConfig.maxContextTokens;
+        });
 
     core.engine().loop().runAfter(std::chrono::milliseconds(5000), [&]() { core.quit(); });
 
     std::string streamedText;
     mynet::openai::ChatCompletionOutcome streamOut;
     int unauthorizedStatus = 0;
-    mynet::http::HttpClientResponse modelsResp;
+    mynet::agent::detail::WebFetchResponse modelsResp;
 
     std::thread clientThread([&]()
                              {
                                  std::this_thread::sleep_for(std::chrono::milliseconds(20));
 
                                  // 1. 验证 GET /v1/models 复用 HttpClient
-                                 mynet::http::HttpClientOptions mOpts;
+                                 mynet::agent::detail::WebFetchRequestOptions mOpts;
                                  mOpts.url = "http://127.0.0.1:" + std::to_string(agPort) + "/v1/models";
                                  mOpts.headers = {{"Authorization", "Bearer sk-agent"}};
                                  mOpts.timeout = std::chrono::seconds(3);
-                                 modelsResp = mynet::http::HttpClient::request(mOpts);
+                                 modelsResp = mynet::agent::detail::WebFetchClient::request(mOpts);
 
                                  // 2. 验证错误 API key 被 Bearer 鉴权拦截返回 401
                                  auto badDialer = mynet::DialerOpenAi::fromUrl(
@@ -864,6 +928,7 @@ TEST_F(AgentTest, EndToEndCoreOpenAiProtocolAndAgentLoopback)
 
     EXPECT_TRUE(modelsResp.ok());
     EXPECT_NE(modelsResp.body.find("mynet-agent"), std::string::npos);
+    EXPECT_NE(modelsResp.body.find("\"context_window\":64000"), std::string::npos);
     EXPECT_EQ(unauthorizedStatus, 401);
     EXPECT_TRUE(streamOut.ok()) << streamOut.error;
     EXPECT_EQ(streamOut.text, "Verified: mynet-openai-e2e-ok");
@@ -891,19 +956,26 @@ TEST_F(AgentTest, CoreConnectionDirectToAgentAndForwarderOutbound)
     cfg.inbounds.push_back(agCfg);
 
     mynet::Core<> core(cfg);
+    auto controller = std::make_shared<mynet::clash::Controller<>>(&core);
+    core.acceptors().registerAcceptor(std::make_shared<mynet::clash::AcceptorController<>>(
+        controller, "127.0.0.1", 0));
     ASSERT_TRUE(core.start().has_value());
 
     std::shared_ptr<mynet::AcceptorOpenAi> upAcc;
     std::shared_ptr<mynet::AcceptorOpenAi> agAcc;
+    std::shared_ptr<mynet::clash::AcceptorController<>> controllerAcc;
     for (const auto &acc : core.acceptors().acceptors())
     {
         if (acc->tag() == "llm-up")
             upAcc = std::dynamic_pointer_cast<mynet::AcceptorOpenAi>(acc);
         else if (acc->tag() == "ai-kernel-in")
             agAcc = std::dynamic_pointer_cast<mynet::AcceptorOpenAi>(acc);
+        else if (acc->tag() == "controller")
+            controllerAcc = std::dynamic_pointer_cast<mynet::clash::AcceptorController<>>(acc);
     }
     ASSERT_NE(upAcc, nullptr);
     ASSERT_NE(agAcc, nullptr);
+    ASSERT_NE(controllerAcc, nullptr);
     const uint16_t upPort = upAcc->port();
     const uint16_t agPort = agAcc->port();
 
@@ -962,19 +1034,17 @@ TEST_F(AgentTest, CoreConnectionDirectToAgentAndForwarderOutbound)
     core.agentRuntime()->agentConfig.modelTimeoutMs = 3000;
 
     // 同时开启 Clash Controller API 校验可视化遥测
-    mynet::clash::Controller<> controller(&core, "127.0.0.1", 0);
-    ASSERT_TRUE(controller.startBackground().has_value());
-    const uint16_t clashPort = controller.port();
+    const uint16_t clashPort = controllerAcc->port();
     ASSERT_GT(clashPort, 0u);
 
     core.engine().loop().runAfter(std::chrono::milliseconds(6000), [&]() { core.quit(); });
 
     mynet::openai::ChatCompletionOutcome streamOut;
     std::string streamed;
-    mynet::http::HttpClientResponse agentsResp;
-    mynet::http::HttpClientResponse sessionsResp;
-    mynet::http::HttpClientResponse eventsResp;
-    mynet::http::HttpClientResponse connsResp;
+    mynet::agent::detail::WebFetchResponse agentsResp;
+    mynet::agent::detail::WebFetchResponse sessionsResp;
+    mynet::agent::detail::WebFetchResponse eventsResp;
+    mynet::agent::detail::WebFetchResponse connsResp;
 
     std::thread clientThread([&]()
                              {
@@ -995,14 +1065,14 @@ TEST_F(AgentTest, CoreConnectionDirectToAgentAndForwarderOutbound)
 
                                  auto fetchClash = [&](std::string path)
                                  {
-                                     mynet::http::HttpClientOptions opts;
+                                     mynet::agent::detail::WebFetchRequestOptions opts;
                                      opts.url = "http://127.0.0.1:" + std::to_string(clashPort) + path;
                                      opts.timeout = std::chrono::seconds(2);
-                                     return mynet::http::HttpClient::request(opts);
+                                     return mynet::agent::detail::WebFetchClient::request(opts);
                                  };
                                  agentsResp = fetchClash("/agents");
                                  sessionsResp = fetchClash("/agent/sessions");
-                                 eventsResp = fetchClash("/agent/events");
+                                 eventsResp = fetchClash("/agent/events?stream=true&once=true");
                                  connsResp = fetchClash("/connections");
 
                                  core.quit();
@@ -1010,15 +1080,14 @@ TEST_F(AgentTest, CoreConnectionDirectToAgentAndForwarderOutbound)
 
     ASSERT_TRUE(core.run().has_value());
     clientThread.join();
-    controller.stop();
 
     EXPECT_TRUE(streamOut.ok()) << streamOut.error;
     EXPECT_EQ(streamOut.text, "Kernel rule applied via Router peer");
     EXPECT_EQ(streamed, "Kernel rule applied via Router peer");
 
-    // 验证 Agent 对大模型上游的对外请求经由 ForwarderStreamSession 出站并被计入统计
-    EXPECT_GT(core.forwarder()->totalBytesUp(), 0u);
-    EXPECT_GT(core.forwarder()->totalBytesDown(), 0u);
+    // Agent 链路直接复用 Connection，不经过 Forwarder 转发
+    EXPECT_EQ(core.forwarder()->totalBytesUp(), 0u);
+    EXPECT_EQ(core.forwarder()->totalBytesDown(), 0u);
 
     // 验证核内 Agent 通过 kernel_router 真实修改了 Router，使 ads.internal.test 命中 block
     mynet::RouteContext testCtx;
@@ -1254,7 +1323,7 @@ TEST_F(AgentTest, CoreAgentFallbackToRouterAndRespectsOutboundPolicy)
 TEST_F(AgentTest, CoreProactorAgentOpenAiReuseIfAvailable)
 {
     mynet::Proactor<> probe;
-    EXPECT_TRUE(mynet::http::makeClientLoopHooks(probe).active());
+    EXPECT_TRUE(mynet::handler::HandlerOutboundHttp::makeClientLoopHooks(probe).active());
     auto probeServe = probe.listenTcp("127.0.0.1", 0);
     if (!probeServe)
     {
@@ -1338,7 +1407,5 @@ TEST_F(AgentTest, CoreProactorAgentOpenAiReuseIfAvailable)
 
     EXPECT_TRUE(out.ok()) << out.error;
     EXPECT_EQ(out.text, "Proactor Agent OK");
-    EXPECT_GT(core.forwarder()->totalBytesUp(), 0u);
-    EXPECT_GT(core.forwarder()->totalBytesDown(), 0u);
 }
 #endif

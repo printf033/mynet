@@ -20,6 +20,8 @@
 #include "configHolder.hpp"
 #include "connection.hpp"
 #include "datagram.hpp"
+#include "datagramChannel.hpp"
+#include "streamChannel.hpp"
 #include "dialer.hpp"
 #include "ebpf.hpp"
 #include "error.hpp"
@@ -245,6 +247,8 @@ namespace mynet
         std::function<bool(int fd, uint32_t events)> modWatch{};
         std::function<void(int fd)> delWatch{};
         std::function<void(std::function<void()>)> postTask{};
+        std::function<uint64_t(std::chrono::milliseconds, std::function<void()>)> runEvery{};
+        std::function<void(uint64_t)> cancelTimer{};
 
         // Proactor (io_uring) 原生异步接管钩子：存在时由引擎以 SQE/CQE 直接驱动 connect/recv/send/splice
         bool deferOutboundConnect{false};
@@ -265,107 +269,6 @@ namespace mynet
     /**
      * @brief 传输层无关字节流通道抽象 (IStreamChannel)
      *
-     * 将数据平面的读取/写入能力从内核 `int fd` 解耦，使得 Socket、TLS 内存流、WebSocket 流、
-     * HTTP/2 逻辑流与 HTTP/3 QUIC 流都能通过同一套接口交由 Forwarder 桥接与中继。
-     */
-    class IStreamChannel
-    {
-    public:
-        virtual ~IStreamChannel() noexcept = default;
-
-        [[nodiscard]] virtual int fd() const noexcept { return -1; }
-        [[nodiscard]] virtual bool isOpen() const noexcept = 0;
-        [[nodiscard]] virtual bool isPassthrough() const noexcept { return false; }
-        [[nodiscard]] virtual Result<size_t> readBytes(std::span<uint8_t> dst) noexcept = 0;
-        [[nodiscard]] virtual Result<size_t> writeBytes(std::span<const uint8_t> src) noexcept = 0;
-        virtual void closeChannel() noexcept = 0;
-    };
-
-    /**
-     * @brief 基于 POSIX 非阻塞描述符的 IStreamChannel 实现
-     */
-    class SocketStreamChannel final : public IStreamChannel
-    {
-    private:
-        int fd_{-1};
-        bool ownsFd_{false};
-        bool closed_{false};
-
-    public:
-        explicit SocketStreamChannel(int fd = -1, bool ownsFd = false) noexcept
-            : fd_(fd),
-              ownsFd_(ownsFd),
-              closed_(fd < 0)
-        {
-        }
-
-        ~SocketStreamChannel() noexcept override
-        {
-            if (ownsFd_ && fd_ >= 0)
-            {
-                ::close(fd_);
-            }
-            fd_ = -1;
-        }
-
-        [[nodiscard]] int fd() const noexcept override { return fd_; }
-        [[nodiscard]] bool isOpen() const noexcept override { return !closed_ && fd_ >= 0; }
-        [[nodiscard]] bool isPassthrough() const noexcept override { return isOpen(); }
-
-        [[nodiscard]] Result<size_t> readBytes(std::span<uint8_t> dst) noexcept override
-        {
-            if (fd_ < 0 || closed_ || dst.empty())
-            {
-                return size_t{0};
-            }
-            const ssize_t n = ::read(fd_, dst.data(), dst.size());
-            if (n > 0)
-            {
-                return static_cast<size_t>(n);
-            }
-            if (n == 0)
-            {
-                closed_ = true;
-                return std::unexpected(ERR::CONNECT_FAILED);
-            }
-            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == ENOTCONN)
-            {
-                return size_t{0};
-            }
-            closed_ = true;
-            return std::unexpected(ERR::CONNECT_FAILED);
-        }
-
-        [[nodiscard]] Result<size_t> writeBytes(std::span<const uint8_t> src) noexcept override
-        {
-            if (fd_ < 0 || closed_ || src.empty())
-            {
-                return size_t{0};
-            }
-            const ssize_t n = ::send(fd_, src.data(), src.size(), MSG_NOSIGNAL);
-            if (n >= 0)
-            {
-                return static_cast<size_t>(n);
-            }
-            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == ENOTCONN)
-            {
-                return size_t{0};
-            }
-            closed_ = true;
-            return std::unexpected(ERR::CONNECT_FAILED);
-        }
-
-        void closeChannel() noexcept override
-        {
-            closed_ = true;
-            if (ownsFd_ && fd_ >= 0)
-            {
-                ::close(fd_);
-                fd_ = -1;
-            }
-        }
-    };
-
     /**
      * @brief 双向流式转发会话 (Stream Forwarding Session)
      *
@@ -437,6 +340,7 @@ namespace mynet
         PendingSlice inboundPending_{};
         ForwarderLoopHooks loopHooks_{};
         bool outboundWatched_{false};
+        uint64_t outboundTimerId_{};
         bool ownsOutboundFd_{false};
 
         sockaddr_in outboundTargetAddr_{};
@@ -537,6 +441,30 @@ namespace mynet
             inboundChannelDriven_ = (inboundChannel_ != nullptr);
         }
         inline void setOutboundChannel(std::shared_ptr<IStreamChannel> ch) noexcept { outboundChannel_ = std::move(ch); }
+
+        inline void setInboundConnection(const Connection &conn)
+        {
+            if (conn.channel())
+            {
+                setInboundChannel(conn.channel());
+            }
+            else if (conn.fd() >= 0)
+            {
+                setInboundChannel(std::make_shared<SocketStreamChannel>(conn.fd(), false));
+            }
+        }
+
+        inline void setOutboundConnection(const Connection &conn)
+        {
+            if (conn.channel())
+            {
+                setOutboundChannel(conn.channel());
+            }
+            else if (conn.fd() >= 0)
+            {
+                setOutboundChannel(std::make_shared<SocketStreamChannel>(conn.fd(), false));
+            }
+        }
         inline void setLoopHooks(ForwarderLoopHooks hooks) noexcept { loopHooks_ = std::move(hooks); }
         inline void setOwnsOutboundFd(bool owns) noexcept { ownsOutboundFd_ = owns; }
 
@@ -606,6 +534,20 @@ namespace mynet
                                             self->close();
                                         }
                                     });
+            if (outboundWatched_ && outboundChannel_ != nullptr && loopHooks_.runEvery &&
+                loopHooks_.cancelTimer && outboundTimerId_ == 0)
+            {
+                std::weak_ptr<ForwarderStreamSession> weak = weak_from_this();
+                outboundTimerId_ = loopHooks_.runEvery(std::chrono::milliseconds(10), [weak]
+                {
+                    if (auto self = weak.lock(); self != nullptr && !self->isClosed() &&
+                                                       self->outboundChannel_ != nullptr)
+                    {
+                        self->outboundChannel_->onTimer();
+                        (void)self->pump();
+                    }
+                });
+            }
 #endif
             return outboundWatched_;
         }
@@ -687,6 +629,28 @@ namespace mynet
                 const int resolvedOutFd = (outFd >= 0) ? outFd : out.fd();
                 outboundChannel_ =
                     (resolvedOutFd >= 0) ? std::make_shared<SocketStreamChannel>(resolvedOutFd, false) : nullptr;
+            }
+            if (inboundChannel_ != nullptr)
+            {
+                std::weak_ptr<ForwarderStreamSession> weak = weak_from_this();
+                inboundChannel_->setReadReadyCallback([weak]
+                {
+                    if (auto self = weak.lock(); self != nullptr && !self->isClosed())
+                    {
+                        (void)self->pump();
+                    }
+                });
+            }
+            if (outboundChannel_ != nullptr)
+            {
+                std::weak_ptr<ForwarderStreamSession> weak = weak_from_this();
+                outboundChannel_->setReadReadyCallback([weak]
+                {
+                    if (auto self = weak.lock(); self != nullptr && !self->isClosed())
+                    {
+                        (void)self->pump();
+                    }
+                });
             }
 
             if (in.targetAddress().has_value())
@@ -2041,6 +2005,11 @@ namespace mynet
             closePipes();
 
             const int outFd = outboundFd();
+            if (outboundTimerId_ != 0 && loopHooks_.cancelTimer)
+            {
+                loopHooks_.cancelTimer(outboundTimerId_);
+                outboundTimerId_ = 0;
+            }
             if (proactorManaged_ && loopHooks_.retireSession)
             {
                 if (loopHooks_.retireSession(id_, ownsOutboundFd_))
@@ -2305,6 +2274,10 @@ namespace mynet
 
         inline void setOutboundFd(int fd, bool ownsFd = true) noexcept { outbound_.setFd(fd, ownsFd); }
         inline void setOutboundDatagram(Datagram dgram) noexcept { outbound_ = std::move(dgram); }
+        inline void setOutboundChannel(std::shared_ptr<IDatagramChannel> channel) noexcept
+        {
+            outbound_.setChannel(std::move(channel));
+        }
         inline void setLoopHooks(ForwarderLoopHooks hooks) noexcept { loopHooks_ = std::move(hooks); }
 
         inline bool installOutboundWatch(std::function<void(const DatagramView &)> onReply)
@@ -2486,7 +2459,9 @@ namespace mynet
         bridgeDispatched(Handler &inbound, std::unique_ptr<Handler> outbound, int inFd, int outFd, bool ownsOutboundFd,
                          bool connecting, bool connectDeferred, const sockaddr_in &peerAddr, const Address &target,
                          std::string outboundTag, std::optional<ForwarderConfig> cfg = std::nullopt,
-                         std::shared_ptr<IStreamChannel> outboundChannel = nullptr)
+                         std::shared_ptr<IStreamChannel> outboundChannel = nullptr,
+                         std::shared_ptr<IStreamChannel> inboundChannel = nullptr,
+                         std::unique_ptr<Handler> ownedInbound = nullptr)
         {
             const ForwarderConfig actualConfig = cfg.value_or(defaultConfig_);
             const uint64_t sid = nextSessionId_.fetch_add(1, std::memory_order_relaxed);
@@ -2496,42 +2471,21 @@ namespace mynet
             session->setOutboundConnectState(connecting, connectDeferred, peerAddr);
             session->setTarget(target);
             session->setOutboundTag(std::move(outboundTag));
+            Handler *inPtr = &inbound;
+            if (ownedInbound != nullptr)
+            {
+                session->setOwnedInbound(std::move(ownedInbound));
+                inPtr = session->inbound();
+            }
             session->setOwnedOutbound(std::move(outbound));
 
             Handler *outPtr = session->outbound();
             const int resolvedInFd = (inFd >= 0) ? inFd : inbound.fd();
             [[maybe_unused]] auto preFlushed =
-                (outboundChannel != nullptr)
-                    ? session->attachChannels(inbound, nullptr, *outPtr, std::move(outboundChannel), resolvedInFd, outFd,
-                                              false)
-                    : session->attach(inbound, *outPtr, resolvedInFd, outFd, false);
-            recordAndStoreSession(session);
-            return session;
-        }
-
-        /**
-         * @brief 为核内本地发起的客户端请求（如 Agent 调用大模型 / HTTP）创建托管于 Forwarder 的出站转发会话
-         */
-        std::shared_ptr<ForwarderStreamSession>
-        bridgeClient(std::unique_ptr<Handler> clientInbound, std::unique_ptr<Handler> outbound, int outFd,
-                     bool ownsOutboundFd, bool connecting, bool connectDeferred, const sockaddr_in &peerAddr,
-                     const Address &target, std::string outboundTag,
-                     std::optional<ForwarderConfig> cfg = std::nullopt)
-        {
-            const ForwarderConfig actualConfig = cfg.value_or(defaultConfig_);
-            const uint64_t sid = nextSessionId_.fetch_add(1, std::memory_order_relaxed);
-            auto session = std::make_shared<ForwarderStreamSession>(sid, actualConfig);
-            session->setSockmapFd(sockmapFd_);
-            session->setOwnsOutboundFd(ownsOutboundFd);
-            session->setOutboundConnectState(connecting, connectDeferred, peerAddr);
-            session->setTarget(target);
-            session->setOutboundTag(std::move(outboundTag));
-            session->setOwnedInbound(std::move(clientInbound));
-            session->setOwnedOutbound(std::move(outbound));
-
-            Handler *inPtr = session->inbound();
-            Handler *outPtr = session->outbound();
-            [[maybe_unused]] auto preFlushed = session->attach(*inPtr, *outPtr, -1, outFd, false);
+                (outboundChannel != nullptr || inboundChannel != nullptr)
+                    ? session->attachChannels(*inPtr, std::move(inboundChannel), *outPtr, std::move(outboundChannel),
+                                              resolvedInFd, outFd, false)
+                    : session->attach(*inPtr, *outPtr, resolvedInFd, outFd, false);
             recordAndStoreSession(session);
             return session;
         }

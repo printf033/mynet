@@ -18,36 +18,19 @@ using namespace mynet::clash;
 namespace
 {
 
-    std::string httpExchange(uint16_t port, const std::string &request)
+    std::string httpExchange(Controller<> &controller, const std::string &request)
     {
-        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-        if (fd < 0)
-            return "";
-
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_port = htons(port);
-        ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
-
-        if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) < 0)
-        {
-            ::close(fd);
-            return "";
-        }
-
-        ::send(fd, request.data(), request.size(), 0);
-
+        handler::HandlerInboundHttp inbound(
+            [&controller](http::Request req, http::ResponseSink sink) {
+                controller.handleRequest(std::move(req), std::move(sink));
+            });
+        [[maybe_unused]] auto appendResult = inbound.appendRequest(request);
+        inbound.handle();
         std::string response;
-        char buf[4096];
-        while (true)
+        while (inbound.hasResponse())
         {
-            ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-            if (n <= 0)
-                break;
-            response.append(buf, static_cast<size_t>(n));
+            response.append(inbound.takeResponse());
         }
-
-        ::close(fd);
         return response;
     }
 
@@ -70,18 +53,11 @@ TEST(ControllerTest, RestApiEndpoints)
         std::make_shared<DialerUrlTest>("auto", std::vector<std::string>{"direct", "block"}, &core.dialers());
     core.dialers().registerDialer(urltest);
 
-    // 绑定端口 19890
-    const uint16_t apiPort = 19890;
-    Controller ctrl(&core, "127.0.0.1", apiPort);
-    ASSERT_TRUE(ctrl.startBackground().has_value());
-    EXPECT_TRUE(ctrl.isRunning());
-
-    // 等待服务监听线程就绪
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    Controller ctrl(&core);
 
     // 1. GET /version
     {
-        std::string resp = httpExchange(apiPort, "GET /version HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        std::string resp = httpExchange(ctrl, "GET /version HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         EXPECT_NE(resp.find("200 OK"), std::string::npos);
         EXPECT_NE(resp.find(R"("version":"1.0.0")"), std::string::npos);
         EXPECT_NE(resp.find("Access-Control-Allow-Origin: *"), std::string::npos);
@@ -89,14 +65,14 @@ TEST(ControllerTest, RestApiEndpoints)
 
     // 2. GET /configs
     {
-        std::string resp = httpExchange(apiPort, "GET /configs HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        std::string resp = httpExchange(ctrl, "GET /configs HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         EXPECT_NE(resp.find("200 OK"), std::string::npos);
         EXPECT_NE(resp.find(R"("mode":"rule")"), std::string::npos);
     }
 
     // 3. GET /proxies
     {
-        std::string resp = httpExchange(apiPort, "GET /proxies HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        std::string resp = httpExchange(ctrl, "GET /proxies HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         EXPECT_NE(resp.find("200 OK"), std::string::npos);
         EXPECT_NE(resp.find(R"("proxy")"), std::string::npos);
         EXPECT_NE(resp.find(R"("Selector")"), std::string::npos);
@@ -110,39 +86,37 @@ TEST(ControllerTest, RestApiEndpoints)
                              "Host: 127.0.0.1\r\n"
                              "Content-Length: 16\r\n\r\n"
                              R"({"name":"block"})";
-        std::string resp = httpExchange(apiPort, putReq);
+        std::string resp = httpExchange(ctrl, putReq);
         EXPECT_NE(resp.find("204 No Content"), std::string::npos);
         EXPECT_EQ(sel->selected(), "block");
     }
 
     // 5. GET /proxies/direct/delay
     {
-        std::string resp = httpExchange(apiPort, "GET /proxies/direct/delay HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        std::string resp = httpExchange(ctrl, "GET /proxies/direct/delay HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         EXPECT_NE(resp.find("200 OK"), std::string::npos);
         EXPECT_NE(resp.find(R"("delay":1)"), std::string::npos);
     }
 
     // 6. GET /traffic 与 GET /rules
     {
-        std::string respTraffic = httpExchange(apiPort, "GET /traffic HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        std::string respTraffic = httpExchange(ctrl, "GET /traffic HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         EXPECT_NE(respTraffic.find("200 OK"), std::string::npos);
         EXPECT_NE(respTraffic.find(R"("up":)"), std::string::npos);
 
-        std::string respRules = httpExchange(apiPort, "GET /rules HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        std::string respRules = httpExchange(ctrl, "GET /rules HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         EXPECT_NE(respRules.find("200 OK"), std::string::npos);
         EXPECT_NE(respRules.find(R"("rules":[)"), std::string::npos);
     }
 
     // 7. OPTIONS 跨域预检
     {
-        std::string resp = httpExchange(apiPort, "OPTIONS /proxies HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        std::string resp = httpExchange(ctrl, "OPTIONS /proxies HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         EXPECT_NE(resp.find("204 No Content"), std::string::npos);
         EXPECT_NE(resp.find("Access-Control-Allow-Origin: *"), std::string::npos);
         EXPECT_NE(resp.find("Access-Control-Allow-Methods:"), std::string::npos);
     }
 
-    ctrl.stop();
-    EXPECT_FALSE(ctrl.isRunning());
 }
 
 // =============================================================================

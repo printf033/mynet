@@ -1,0 +1,683 @@
+#pragma once
+
+#include "../forwarder.hpp"
+#include "../handler.hpp"
+
+#include <nghttp3/nghttp3.h>
+#include <ngtcp2/ngtcp2.h>
+#include <ngtcp2/ngtcp2_crypto.h>
+#include <ngtcp2/ngtcp2_crypto_ossl.h>
+#include <openssl/rand.h>
+
+#include <algorithm>
+#include <arpa/inet.h>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <climits>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <string>
+#include <string_view>
+
+namespace mynet::http3
+{
+    class ClientChannel final : public IStreamChannel
+    {
+        static constexpr size_t kMaxBufferedBytes = 16 * 1024 * 1024;
+        static constexpr size_t kMaxQueuedPackets = 1024;
+
+        handler::HandlerOutbound *handler_{};
+        int fd_{-1};
+        sockaddr_in local_{};
+        sockaddr_in remote_{};
+        ngtcp2_path path_{};
+        ngtcp2_conn *quic_{};
+        nghttp3_conn *http_{};
+        SSL_CTX *sslContext_{};
+        SSL *ssl_{};
+        ngtcp2_crypto_ossl_ctx *tls_{};
+        ngtcp2_crypto_conn_ref connRef_{};
+        int64_t streamId_{-1};
+        bool tunnelOpen_{false};
+        bool statusSeen_{false};
+        bool failed_{false};
+        bool closed_{false};
+        bool responseEnded_{false};
+        size_t bodyReadOffset_{};
+        size_t bodyWriteOffset_{};
+        std::string receivedBody_{};
+        std::string outgoingBody_{};
+        std::deque<std::string> pendingPackets_{};
+
+        static ngtcp2_tstamp now() noexcept
+        {
+            return static_cast<ngtcp2_tstamp>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count());
+        }
+
+        static void randomBytes(uint8_t *dest, size_t len, const ngtcp2_rand_ctx *) noexcept
+        {
+            if (len <= static_cast<size_t>(INT_MAX))
+            {
+                (void)RAND_bytes(dest, static_cast<int>(len));
+            }
+        }
+
+        static int newConnectionId(ngtcp2_conn *, ngtcp2_cid *cid, ngtcp2_stateless_reset_token *token,
+                                   size_t cidlen, void *) noexcept
+        {
+            cid->datalen = cidlen;
+            if (cidlen > sizeof(cid->data) || cidlen > static_cast<size_t>(INT_MAX) ||
+                RAND_bytes(cid->data, static_cast<int>(cidlen)) != 1 ||
+                RAND_bytes(token->data, sizeof(token->data)) != 1)
+            {
+                return NGTCP2_ERR_CALLBACK_FAILURE;
+            }
+            return 0;
+        }
+
+        static nghttp3_nv makeNv(const char *name, std::string &value)
+        {
+            return nghttp3_nv{reinterpret_cast<uint8_t *>(const_cast<char *>(name)),
+                              reinterpret_cast<uint8_t *>(value.data()), std::strlen(name), value.size(),
+                              NGHTTP3_NV_FLAG_NONE};
+        }
+
+        static nghttp3_ssize readTunnelData(nghttp3_conn *, int64_t, nghttp3_vec *vec, size_t veccnt,
+                                            uint32_t *flags, void *connData, void *)
+        {
+            auto &self = *static_cast<ClientChannel *>(connData);
+            if (veccnt == 0)
+            {
+                return NGHTTP3_ERR_CALLBACK_FAILURE;
+            }
+            const size_t available = self.outgoingBody_.size() - self.bodyWriteOffset_;
+            if (available == 0)
+            {
+                if (self.closed_)
+                {
+                    *flags |= NGHTTP3_DATA_FLAG_EOF;
+                    return 0;
+                }
+                return NGHTTP3_ERR_WOULDBLOCK;
+            }
+            vec[0].base = reinterpret_cast<uint8_t *>(self.outgoingBody_.data() + self.bodyWriteOffset_);
+            vec[0].len = available;
+            self.bodyWriteOffset_ += available;
+            return 1;
+        }
+
+        static int ackedTunnelData(nghttp3_conn *, int64_t, uint64_t datalen, void *connData, void *)
+        {
+            auto &self = *static_cast<ClientChannel *>(connData);
+            const size_t acknowledged = std::min<size_t>(static_cast<size_t>(datalen), self.bodyWriteOffset_);
+            if (acknowledged != 0)
+            {
+                self.outgoingBody_.erase(0, acknowledged);
+                self.bodyWriteOffset_ -= acknowledged;
+            }
+            return 0;
+        }
+
+        static int receiveHeader(nghttp3_conn *, int64_t streamId, int32_t, nghttp3_rcbuf *name,
+                                 nghttp3_rcbuf *value, uint8_t, void *connData, void *)
+        {
+            auto &self = *static_cast<ClientChannel *>(connData);
+            if (streamId != self.streamId_)
+            {
+                return 0;
+            }
+            const nghttp3_vec nameBuf = nghttp3_rcbuf_get_buf(name);
+            const nghttp3_vec valueBuf = nghttp3_rcbuf_get_buf(value);
+            const std::string_view key(reinterpret_cast<const char *>(nameBuf.base), nameBuf.len);
+            const std::string_view field(reinterpret_cast<const char *>(valueBuf.base), valueBuf.len);
+            if (key == ":status")
+            {
+                self.statusSeen_ = true;
+                self.tunnelOpen_ = field == "200";
+                if (!self.tunnelOpen_)
+                {
+                    self.fail();
+                }
+            }
+            return 0;
+        }
+
+        static int endHeaders(nghttp3_conn *, int64_t streamId, int, void *connData, void *)
+        {
+            auto &self = *static_cast<ClientChannel *>(connData);
+            if (streamId == self.streamId_ && (!self.statusSeen_ || !self.tunnelOpen_))
+            {
+                self.fail();
+            }
+            if (streamId == self.streamId_ && self.tunnelOpen_ && self.handler_ != nullptr)
+            {
+                self.handler_->setStage(handler::OutboundStage::STREAMING);
+            }
+            return 0;
+        }
+
+        static int receiveData(nghttp3_conn *, int64_t streamId, const uint8_t *data, size_t len, void *connData,
+                               void *)
+        {
+            auto &self = *static_cast<ClientChannel *>(connData);
+            if (streamId != self.streamId_)
+            {
+                return 0;
+            }
+            const size_t buffered = self.receivedBody_.size() - self.bodyReadOffset_;
+            if (len > kMaxBufferedBytes - std::min(kMaxBufferedBytes, buffered))
+            {
+                self.fail();
+                return NGHTTP3_ERR_CALLBACK_FAILURE;
+            }
+            if (self.bodyReadOffset_ != 0)
+            {
+                self.receivedBody_.erase(0, self.bodyReadOffset_);
+                self.bodyReadOffset_ = 0;
+            }
+            self.receivedBody_.append(reinterpret_cast<const char *>(data), len);
+            return 0;
+        }
+
+        static int endStream(nghttp3_conn *, int64_t streamId, void *connData, void *)
+        {
+            auto &self = *static_cast<ClientChannel *>(connData);
+            if (streamId == self.streamId_)
+            {
+                self.responseEnded_ = true;
+            }
+            return 0;
+        }
+
+        static int streamClose(nghttp3_conn *, int64_t streamId, uint64_t, void *connData, void *)
+        {
+            auto &self = *static_cast<ClientChannel *>(connData);
+            if (streamId == self.streamId_ && !self.closed_)
+            {
+                self.fail();
+            }
+            return 0;
+        }
+
+        static int setupHttp3(ngtcp2_conn *, void *connData)
+        {
+            auto &self = *static_cast<ClientChannel *>(connData);
+            const unsigned char *selectedAlpn = nullptr;
+            unsigned int selectedAlpnLen = 0;
+            SSL_get0_alpn_selected(self.ssl_, &selectedAlpn, &selectedAlpnLen);
+            if (selectedAlpnLen != 2 || std::memcmp(selectedAlpn, "h3", 2) != 0)
+            {
+                self.fail();
+                return NGTCP2_ERR_CALLBACK_FAILURE;
+            }
+            nghttp3_callbacks callbacks{};
+            callbacks.acked_stream_data = ackedTunnelData;
+            callbacks.stream_close = streamClose;
+            callbacks.recv_data = receiveData;
+            callbacks.recv_header = receiveHeader;
+            callbacks.end_headers = endHeaders;
+            callbacks.end_stream = endStream;
+
+            nghttp3_settings settings;
+            nghttp3_settings_default(&settings);
+            settings.qpack_max_dtable_capacity = 4096;
+            settings.qpack_blocked_streams = 100;
+            if (nghttp3_conn_client_new(&self.http_, &callbacks, &settings, nullptr, &self) != 0)
+            {
+                self.fail();
+                return NGTCP2_ERR_CALLBACK_FAILURE;
+            }
+
+            int64_t controlId = -1;
+            int64_t encoderId = -1;
+            int64_t decoderId = -1;
+            if (ngtcp2_conn_open_uni_stream(self.quic_, &controlId, nullptr) != 0 ||
+                ngtcp2_conn_open_uni_stream(self.quic_, &encoderId, nullptr) != 0 ||
+                ngtcp2_conn_open_uni_stream(self.quic_, &decoderId, nullptr) != 0 ||
+                nghttp3_conn_bind_control_stream(self.http_, controlId) != 0 ||
+                nghttp3_conn_bind_qpack_streams(self.http_, encoderId, decoderId) != 0 ||
+                ngtcp2_conn_open_bidi_stream(self.quic_, &self.streamId_, nullptr) != 0)
+            {
+                self.fail();
+                return NGTCP2_ERR_CALLBACK_FAILURE;
+            }
+
+            std::string method{"CONNECT"};
+            std::string authority{self.handler_->target().toString()};
+            std::string userAgent{"mynet/1.0"};
+            nghttp3_nv fields[] = {
+                makeNv(":method", method),
+                makeNv(":authority", authority),
+                makeNv("user-agent", userAgent),
+            };
+            const nghttp3_data_reader reader{.read_data = readTunnelData};
+            if (nghttp3_conn_submit_request(self.http_, self.streamId_, fields, std::size(fields), &reader, nullptr) != 0)
+            {
+                self.fail();
+                return NGTCP2_ERR_CALLBACK_FAILURE;
+            }
+            return 0;
+        }
+
+        static int receiveStreamData(ngtcp2_conn *conn, uint32_t flags, int64_t streamId, uint64_t,
+                                     const uint8_t *data, size_t len, void *connData, void *)
+        {
+            auto &self = *static_cast<ClientChannel *>(connData);
+            if (self.http_ == nullptr)
+            {
+                return 0;
+            }
+            const nghttp3_ssize consumed = nghttp3_conn_read_stream2(
+                self.http_, streamId, data, len, (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0,
+                ngtcp2_conn_get_timestamp(conn));
+            if (consumed < 0 ||
+                ngtcp2_conn_extend_max_stream_offset(conn, streamId, static_cast<uint64_t>(consumed)) != 0)
+            {
+                self.fail();
+                return NGTCP2_ERR_CALLBACK_FAILURE;
+            }
+            ngtcp2_conn_extend_max_offset(conn, static_cast<uint64_t>(consumed));
+            return 0;
+        }
+
+        void fail() noexcept
+        {
+            failed_ = true;
+            if (handler_ != nullptr)
+            {
+                handler_->setStage(handler::OutboundStage::ERROR);
+            }
+        }
+
+        bool sendPacket(const uint8_t *packet, size_t len)
+        {
+            const ssize_t sent = ::send(fd_, packet, len, MSG_DONTWAIT | MSG_NOSIGNAL);
+            if (sent == static_cast<ssize_t>(len))
+            {
+                return true;
+            }
+            if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+            {
+                if (pendingPackets_.size() >= kMaxQueuedPackets)
+                {
+                    return false;
+                }
+                pendingPackets_.emplace_back(reinterpret_cast<const char *>(packet), len);
+                return true;
+            }
+            return false;
+        }
+
+        bool flushPendingPackets()
+        {
+            while (!pendingPackets_.empty())
+            {
+                const std::string &packet = pendingPackets_.front();
+                const ssize_t sent = ::send(fd_, packet.data(), packet.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
+                if (sent == static_cast<ssize_t>(packet.size()))
+                {
+                    pendingPackets_.pop_front();
+                    continue;
+                }
+                if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+                {
+                    return true;
+                }
+                return false;
+            }
+            return true;
+        }
+
+        bool flushQuic()
+        {
+            if (failed_ || quic_ == nullptr || !flushPendingPackets())
+            {
+                return false;
+            }
+            std::array<uint8_t, 64 * 1024> packet{};
+            std::array<nghttp3_vec, 16> vectors{};
+            for (size_t attempts = 0; attempts < 64; ++attempts)
+            {
+                ngtcp2_pkt_info packetInfo{};
+                ngtcp2_ssize written = 0;
+                if (http_ == nullptr)
+                {
+                    written = ngtcp2_conn_write_pkt(quic_, &path_, &packetInfo, packet.data(), packet.size(), now());
+                }
+                else
+                {
+                    int64_t streamId = -1;
+                    int fin = 0;
+                    const nghttp3_ssize vectorCount =
+                        nghttp3_conn_writev_stream(http_, &streamId, &fin, vectors.data(), vectors.size());
+                    if (vectorCount < 0)
+                    {
+                        return false;
+                    }
+                    ngtcp2_ssize dataLen = -1;
+                    uint32_t flags = NGTCP2_WRITE_STREAM_FLAG_MORE | NGTCP2_WRITE_STREAM_FLAG_PADDING;
+                    if (fin)
+                    {
+                        flags |= NGTCP2_WRITE_STREAM_FLAG_FIN;
+                    }
+                    written = ngtcp2_conn_writev_stream(
+                        quic_, &path_, &packetInfo, packet.data(), packet.size(), &dataLen, flags, streamId,
+                        reinterpret_cast<const ngtcp2_vec *>(vectors.data()), static_cast<size_t>(vectorCount), now());
+                    if (written == NGTCP2_ERR_STREAM_DATA_BLOCKED)
+                    {
+                        nghttp3_conn_block_stream(http_, streamId);
+                        continue;
+                    }
+                    if (written == NGTCP2_ERR_WRITE_MORE)
+                    {
+                        if (nghttp3_conn_add_write_offset(http_, streamId, static_cast<size_t>(dataLen)) != 0)
+                        {
+                            return false;
+                        }
+                        continue;
+                    }
+                    if (written >= 0 && dataLen >= 0 &&
+                        nghttp3_conn_add_write_offset(http_, streamId, static_cast<size_t>(dataLen)) != 0)
+                    {
+                        return false;
+                    }
+                }
+                if (written < 0)
+                {
+                    return false;
+                }
+                if (written == 0)
+                {
+                    return true;
+                }
+                if (!sendPacket(packet.data(), static_cast<size_t>(written)))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        bool receivePackets()
+        {
+            std::array<uint8_t, 64 * 1024> packet{};
+            for (size_t i = 0; i < 64; ++i)
+            {
+                const ssize_t len = ::recv(fd_, packet.data(), packet.size(), MSG_DONTWAIT);
+                if (len < 0)
+                {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+                    {
+                        return true;
+                    }
+                    return false;
+                }
+                if (len == 0)
+                {
+                    continue;
+                }
+                ngtcp2_pkt_info packetInfo{};
+                const int rv = ngtcp2_conn_read_pkt(quic_, &path_, &packetInfo, packet.data(),
+                                                    static_cast<size_t>(len), now());
+                if (rv != 0 && rv != NGTCP2_ERR_DISCARD_PKT)
+                {
+                    return false;
+                }
+                if (!flushQuic())
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        bool initialize(std::string_view host, std::string_view caFile)
+        {
+            static const int cryptoInitResult = ngtcp2_crypto_ossl_init();
+            if (cryptoInitResult != 0)
+            {
+                return false;
+            }
+            socklen_t localLen = sizeof(local_);
+            if (::getsockname(fd_, reinterpret_cast<sockaddr *>(&local_), &localLen) != 0)
+            {
+                return false;
+            }
+            socklen_t remoteLen = sizeof(remote_);
+            if (::getpeername(fd_, reinterpret_cast<sockaddr *>(&remote_), &remoteLen) != 0)
+            {
+                return false;
+            }
+            path_.local = {reinterpret_cast<ngtcp2_sockaddr *>(&local_), sizeof(local_)};
+            path_.remote = {reinterpret_cast<ngtcp2_sockaddr *>(&remote_), sizeof(remote_)};
+            path_.user_data = this;
+            connRef_.get_conn = [](ngtcp2_crypto_conn_ref *ref) {
+                return static_cast<ClientChannel *>(ref->user_data)->quic_;
+            };
+            connRef_.user_data = this;
+
+            ngtcp2_callbacks callbacks{};
+            callbacks.client_initial = ngtcp2_crypto_client_initial_cb;
+            callbacks.recv_retry = ngtcp2_crypto_recv_retry_cb;
+            callbacks.recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb;
+            callbacks.handshake_completed = setupHttp3;
+            callbacks.encrypt = ngtcp2_crypto_encrypt_cb;
+            callbacks.decrypt = ngtcp2_crypto_decrypt_cb;
+            callbacks.hp_mask = ngtcp2_crypto_hp_mask_cb;
+            callbacks.recv_stream_data = receiveStreamData;
+            callbacks.rand = randomBytes;
+            callbacks.update_key = ngtcp2_crypto_update_key_cb;
+            callbacks.delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb;
+            callbacks.delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
+            callbacks.version_negotiation = ngtcp2_crypto_version_negotiation_cb;
+            callbacks.get_new_connection_id2 = newConnectionId;
+            callbacks.get_path_challenge_data2 = ngtcp2_crypto_get_path_challenge_data2_cb;
+
+            ngtcp2_cid dcid{};
+            ngtcp2_cid scid{};
+            dcid.datalen = 8;
+            scid.datalen = 8;
+            if (RAND_bytes(dcid.data, static_cast<int>(dcid.datalen)) != 1 ||
+                RAND_bytes(scid.data, static_cast<int>(scid.datalen)) != 1)
+            {
+                return false;
+            }
+            ngtcp2_settings quicSettings;
+            ngtcp2_settings_default(&quicSettings);
+            quicSettings.initial_ts = now();
+            ngtcp2_transport_params params;
+            ngtcp2_transport_params_default(&params);
+            params.initial_max_stream_data_bidi_local = 1 << 20;
+            params.initial_max_stream_data_bidi_remote = 1 << 20;
+            params.initial_max_stream_data_uni = 1 << 20;
+            params.initial_max_data = 16 << 20;
+            params.initial_max_streams_bidi = 100;
+            params.initial_max_streams_uni = 10;
+            params.max_idle_timeout = 30 * NGTCP2_SECONDS;
+            if (ngtcp2_conn_client_new(&quic_, &dcid, &scid, &path_, NGTCP2_PROTO_VER_V1, &callbacks,
+                                       &quicSettings, &params, nullptr, this) != 0)
+            {
+                return false;
+            }
+
+            sslContext_ = SSL_CTX_new(TLS_client_method());
+            if (sslContext_ == nullptr)
+            {
+                return false;
+            }
+            if (caFile.empty())
+            {
+                if (SSL_CTX_set_default_verify_paths(sslContext_) != 1)
+                {
+                    return false;
+                }
+            }
+            else
+            {
+                const std::string caPath(caFile);
+                if (SSL_CTX_load_verify_locations(sslContext_, caPath.c_str(), nullptr) != 1)
+                {
+                    return false;
+                }
+            }
+            SSL_CTX_set_verify(sslContext_, SSL_VERIFY_PEER, nullptr);
+            if (ngtcp2_crypto_ossl_ctx_new(&tls_, nullptr) != 0)
+            {
+                return false;
+            }
+            ssl_ = SSL_new(sslContext_);
+            if (ssl_ == nullptr)
+            {
+                return false;
+            }
+            ngtcp2_crypto_ossl_ctx_set_ssl(tls_, ssl_);
+            if (ngtcp2_crypto_ossl_configure_client_session(ssl_) != 0)
+            {
+                return false;
+            }
+            SSL_set_app_data(ssl_, &connRef_);
+            SSL_set_connect_state(ssl_);
+            if (host.empty() || (host.find('\0') != std::string_view::npos))
+            {
+                return false;
+            }
+            const std::string hostString(host);
+            in_addr ip{};
+            if (::inet_pton(AF_INET, hostString.c_str(), &ip) == 1)
+            {
+                if (X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl_), hostString.c_str()) != 1)
+                {
+                    return false;
+                }
+            }
+            else
+            {
+                if (SSL_set_tlsext_host_name(ssl_, hostString.c_str()) != 1 ||
+                    X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl_), hostString.c_str(), 0) != 1)
+                {
+                    return false;
+                }
+            }
+            const uint8_t alpn[] = {2, 'h', '3'};
+            if (SSL_set_alpn_protos(ssl_, alpn, sizeof(alpn)) != 0)
+            {
+                return false;
+            }
+            ngtcp2_conn_set_tls_native_handle(quic_, tls_);
+            return flushQuic();
+        }
+
+    public:
+        ClientChannel(handler::HandlerOutbound *handler, int fd, std::string_view host, std::string_view caFile = {})
+            : handler_(handler), fd_(fd)
+        {
+            if (!initialize(host, caFile))
+            {
+                fail();
+            }
+        }
+
+        ~ClientChannel() override
+        {
+            nghttp3_conn_del(http_);
+            ngtcp2_conn_del(quic_);
+            if (ssl_ != nullptr)
+            {
+                SSL_set_app_data(ssl_, nullptr);
+                SSL_free(ssl_);
+            }
+            if (tls_ != nullptr)
+            {
+                ngtcp2_crypto_ossl_ctx_del(tls_);
+            }
+            SSL_CTX_free(sslContext_);
+        }
+
+        [[nodiscard]] int fd() const noexcept override { return fd_; }
+        [[nodiscard]] bool isOpen() const noexcept override { return !closed_ && !failed_; }
+
+        void onTimer() noexcept override
+        {
+            if (failed_ || quic_ == nullptr || now() < ngtcp2_conn_get_expiry2(quic_))
+            {
+                return;
+            }
+            if (ngtcp2_conn_handle_expiry(quic_, now()) != 0 || !flushQuic())
+            {
+                fail();
+            }
+        }
+
+        Result<size_t> readBytes(std::span<uint8_t> dst) noexcept override
+        {
+            if (failed_ || closed_)
+            {
+                return std::unexpected(ERR::CONNECT_FAILED);
+            }
+            if (!receivePackets() || !flushQuic())
+            {
+                fail();
+                return std::unexpected(ERR::CONNECT_FAILED);
+            }
+            const size_t available = receivedBody_.size() - bodyReadOffset_;
+            if (available == 0)
+            {
+                if (responseEnded_)
+                {
+                    fail();
+                    return std::unexpected(ERR::CONNECT_FAILED);
+                }
+                return size_t{0};
+            }
+            const size_t count = std::min(available, dst.size());
+            std::memcpy(dst.data(), receivedBody_.data() + bodyReadOffset_, count);
+            bodyReadOffset_ += count;
+            if (bodyReadOffset_ == receivedBody_.size())
+            {
+                receivedBody_.clear();
+                bodyReadOffset_ = 0;
+            }
+            return count;
+        }
+
+        Result<size_t> writeBytes(std::span<const uint8_t> src) noexcept override
+        {
+            if (src.empty())
+            {
+                return size_t{0};
+            }
+            if (failed_ || closed_ || !tunnelOpen_ ||
+                src.size() > kMaxBufferedBytes -
+                                 std::min(kMaxBufferedBytes, outgoingBody_.size()))
+            {
+                return std::unexpected(ERR::CONNECT_FAILED);
+            }
+            outgoingBody_.append(reinterpret_cast<const char *>(src.data()), src.size());
+            if (http_ == nullptr || nghttp3_conn_resume_stream(http_, streamId_) != 0 || !flushQuic())
+            {
+                fail();
+                return std::unexpected(ERR::CONNECT_FAILED);
+            }
+            return src.size();
+        }
+
+        void closeChannel() noexcept override
+        {
+            if (closed_)
+            {
+                return;
+            }
+            closed_ = true;
+            if (http_ != nullptr && streamId_ >= 0)
+            {
+                (void)nghttp3_conn_resume_stream(http_, streamId_);
+                (void)flushQuic();
+            }
+        }
+    };
+} // namespace mynet::http3

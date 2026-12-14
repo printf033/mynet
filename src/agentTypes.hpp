@@ -7,7 +7,9 @@
 
 #include "config/json.hpp"
 #include "configHolder.hpp"
-#include "openai/openai.hpp"
+#include "openai/protocol.hpp"
+#include "openai/inbound.hpp"
+#include "openai/outbound.hpp"
 
 #include <cctype>
 #include <cstdint>

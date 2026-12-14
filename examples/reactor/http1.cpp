@@ -1,7 +1,7 @@
 #include "common/endpoint.hpp"
+#include "common/handlers.hpp"
 #include "config/log.hpp"
 #include "error.hpp"
-#include "http/v1/handler.hpp"
 #include "reactor.hpp"
 
 // epoll 驱动的 HTTP/1.x 服务端。用法：
@@ -9,9 +9,7 @@
 //     ./reactor_http1              # 监听 0.0.0.0:8888
 //     ./reactor_http1 0.0.0.0:9000
 //
-// HandlerHttp<REQUEST> 基于 llhttp 解析请求，并把请求体原样装进 200 OK 响应
-// （Content-Length + Keep-Alive 语义由 llhttp 的解析结论决定）。它演示的是
-// "协议处理器 = 状态机 + 响应队列" 的最小闭环，可作为替换业务逻辑的起点。
+// HandlerInboundHttp 用 llhttp 解析请求，并将请求交给可替换的后端回调。
 
 int main(int argc, char *argv[])
 {
@@ -28,8 +26,7 @@ int main(int argc, char *argv[])
     LOG_INFO("listening on {} (http/1.x, reactor)", listen.text);
 
     using namespace mynet;
-    using Handler = http::v1::HandlerHttp<http::v1::HTTP_MODE::REQUEST>;
-    if (auto res = Reactor<AcceptorBase<Handler>>().runTcp(listen.ip, listen.port()); !res)
+    if (auto res = Reactor<AcceptorBase<example::HttpEchoHandler>>().runTcp(listen.ip, listen.port()); !res)
     {
         LOG_ERROR("mynet: {}", toString(res.error()));
         return toExitCode(res.error());

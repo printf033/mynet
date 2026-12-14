@@ -7,3 +7,6 @@
 [submodule "thirdparty/mynet-tui"]
 	path = thirdparty/mynet-tui
 	url = https://github.com/printf033/mynet-tui.git
+[submodule "thirdparty/luajit"]
+	path = thirdparty/luajit
+	url = https://github.com/LuaJIT/LuaJIT.git

@@ -12,8 +12,8 @@
  */
 
 #include "../config/log.hpp"
-#include "../config/singbox.hpp"
 #include "../core.hpp"
+#include "../connectorUnix.hpp"
 #include "frame.hpp"
 #include "proto.hpp"
 #include <atomic>
@@ -25,7 +25,6 @@
 #include <memory>
 #include <string>
 #include <sys/socket.h>
-#include <sys/un.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -116,20 +115,7 @@ namespace mynet::throne
                 std::string err;
                 if (!loadReq.coreConfig.empty())
                 {
-                    auto parsed = config::singbox::parseSingBoxConfig(loadReq.coreConfig);
-                    if (!parsed)
-                    {
-                        err = "Failed to parse sing-box JSON configuration: " + parsed.error();
-                    }
-                    else if (core_ != nullptr)
-                    {
-                        core_->applyConfig(*parsed);
-                        if (auto res = core_->start(); !res)
-                        {
-                            err = std::string("Failed to start core topology: ") +
-                                  std::string(mynet::toString(res.error()));
-                        }
-                    }
+                    err = "Sing-box JSON config is not supported in kernel; use Lua config";
                 }
                 if (err.empty() && onStart_)
                 {
@@ -156,11 +142,7 @@ namespace mynet::throne
                 std::string err;
                 if (!loadReq.coreConfig.empty())
                 {
-                    auto parsed = config::singbox::parseSingBoxConfig(loadReq.coreConfig);
-                    if (!parsed)
-                    {
-                        err = "Configuration syntax error: " + parsed.error();
-                    }
+                    err = "Sing-box JSON config is not supported in kernel; use Lua config";
                 }
                 resp.payload = proto::encodeErrorResp(err);
             }
@@ -433,33 +415,29 @@ namespace mynet::throne
         void runWorker()
         {
             int fd = -1;
+            ERR lastError = ERR::CONNECT_FAILED;
+            ConnectorUnix connector;
             // 最多重试 10 次，每次间隔 200ms 等待 GUI 创建好 UDS 节点
             for (int attempt = 1; attempt <= 10 && running_.load(std::memory_order_relaxed); ++attempt)
             {
-                fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-                if (fd < 0)
+                auto result = connector.connect(socketPath_);
+                if (result)
                 {
-                    break;
-                }
-
-                sockaddr_un addr{};
-                addr.sun_family = AF_UNIX;
-                std::strncpy(addr.sun_path, socketPath_.c_str(), sizeof(addr.sun_path) - 1);
-
-                if (::connect(fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) == 0)
-                {
+                    fd = *result;
                     LOG_INFO("Throne IPC connected successfully to {}", socketPath_);
                     break;
                 }
 
-                ::close(fd);
-                fd = -1;
+                lastError = result.error();
+                if (lastError != ERR::CONNECT_FAILED)
+                    break;
+
                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
             }
 
             if (fd < 0)
             {
-                LOG_ERROR("Throne IPC failed to connect to {}", socketPath_);
+                LOG_ERROR("Throne IPC failed to connect to {}: {}", socketPath_, mynet::toString(lastError));
                 running_.store(false, std::memory_order_release);
                 return;
             }

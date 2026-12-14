@@ -207,7 +207,6 @@ TEST(ThroneIpcTest, EndToEndSocketPairInteraction)
     // 2. 模拟 Throne GUI 配置下发: Start
     {
         proto::LoadConfigReq loadReq;
-        loadReq.coreConfig = R"({"inbounds":[{"type":"mixed","listen_port":1080}]})";
         std::string payload = proto::encodeLoadConfigReq(loadReq);
 
         auto resp = sendAndRecv(2, "Start", payload);
@@ -344,154 +343,13 @@ TEST(ThroneIpcTest, JsonParserBasics)
     EXPECT_EQ(val["nested"]["key"].asString(), "val");
 }
 
-TEST(ThroneIpcTest, SingBoxConfigParsingAndMapping)
-{
-    std::string_view singboxJson = R"json({
-        "log": {
-            "level": "info"
-        },
-        "inbounds": [
-            {
-                "type": "mixed",
-                "tag": "mixed-in",
-                "listen": "127.0.0.1",
-                "listen_port": 7890,
-                "sniff": true
-            },
-            {
-                "type": "socks",
-                "tag": "socks-in",
-                "listen": "0.0.0.0",
-                "listen_port": 1080
-            }
-        ],
-        "outbounds": [
-            {
-                "type": "direct",
-                "tag": "direct"
-            },
-            {
-                "type": "block",
-                "tag": "block"
-            },
-            {
-                "type": "vless",
-                "tag": "vless-out",
-                "server": "1.2.3.4",
-                "server_port": 443,
-                "uuid": "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
-            },
-            {
-                "type": "selector",
-                "tag": "proxy",
-                "outbounds": ["vless-out", "direct"],
-                "default": "vless-out"
-            }
-        ],
-        "route": {
-            "final": "proxy",
-            "rules": [
-                {
-                    "domain_suffix": [".cn", "baidu.com"],
-                    "outbound": "direct"
-                },
-                {
-                    "ip_cidr": ["10.0.0.0/8", "192.168.0.0/16"],
-                    "outbound": "direct"
-                },
-                {
-                    "port": [80, 443],
-                    "outbound": "proxy"
-                }
-            ]
-        },
-        "experimental": {
-            "clash_api": {
-                "external_controller": "127.0.0.1:9090",
-                "secret": "my_secret_token"
-            }
-        }
-    })json";
-
-    auto cfgRes = mynet::config::singbox::parseSingBoxConfig(singboxJson);
-    ASSERT_TRUE(cfgRes.has_value());
-    const auto &cfg = *cfgRes;
-
-    // 校验 Inbounds
-    ASSERT_EQ(cfg.inbounds.size(), 2u);
-    EXPECT_EQ(cfg.inbounds[0].protocol, "mixed");
-    EXPECT_EQ(cfg.inbounds[0].port, 7890);
-    EXPECT_TRUE(cfg.inbounds[0].enableSniffing);
-    EXPECT_EQ(cfg.inbounds[1].protocol, "socks5");
-    EXPECT_EQ(cfg.inbounds[1].port, 1080);
-
-    // 校验 Outbounds
-    ASSERT_EQ(cfg.outbounds.size(), 4u);
-    EXPECT_EQ(cfg.outbounds[0].type, "direct");
-    EXPECT_EQ(cfg.outbounds[1].type, "block");
-    EXPECT_EQ(cfg.outbounds[2].type, "vless");
-    EXPECT_EQ(cfg.outbounds[2].host, "1.2.3.4");
-    EXPECT_EQ(cfg.outbounds[2].port, 443);
-    EXPECT_EQ(cfg.outbounds[2].uuid, "a1b2c3d4-e5f6-7890-abcd-ef1234567890");
-
-    EXPECT_EQ(cfg.outbounds[3].type, "selector");
-    EXPECT_EQ(cfg.outbounds[3].defaultTag, "vless-out");
-    ASSERT_EQ(cfg.outbounds[3].outbounds.size(), 2u);
-
-    // 校验 Route
-    EXPECT_EQ(cfg.router.defaultOutbound, "proxy");
-    ASSERT_EQ(cfg.router.rules.size(), 3u);
-    EXPECT_EQ(cfg.router.rules[0].outbound, "direct");
-    ASSERT_EQ(cfg.router.rules[0].domainSuffixes.size(), 2u);
-    EXPECT_EQ(cfg.router.rules[0].domainSuffixes[0], ".cn");
-
-    EXPECT_EQ(cfg.router.rules[1].outbound, "direct");
-    ASSERT_EQ(cfg.router.rules[1].ipCidrs.size(), 2u);
-
-    EXPECT_EQ(cfg.router.rules[2].outbound, "proxy");
-    ASSERT_EQ(cfg.router.rules[2].portRanges.size(), 2u);
-
-    // 校验 Clash API
-    EXPECT_TRUE(cfg.controller.enabled);
-    EXPECT_EQ(cfg.controller.host, "127.0.0.1");
-    EXPECT_EQ(cfg.controller.port, 9090);
-    EXPECT_EQ(cfg.controller.secret, "my_secret_token");
-}
-
-TEST(ThroneIpcTest, ThroneStartAppliesSingBoxConfigToCore)
+TEST(ThroneIpcTest, StartRejectsJsonConfig)
 {
     auto core = std::make_shared<mynet::Core<>>();
     ThroneIpcService service(core);
 
-    std::string_view singboxJson = R"json({
-        "inbounds": [
-            {
-                "type": "mixed",
-                "tag": "mixed-in",
-                "listen": "127.0.0.1",
-                "listen_port": 17890
-            }
-        ],
-        "outbounds": [
-            {
-                "type": "direct",
-                "tag": "direct"
-            },
-            {
-                "type": "vless",
-                "tag": "vless-us",
-                "server": "us.proxy.example",
-                "server_port": 443,
-                "uuid": "00000000-0000-0000-0000-000000000000"
-            }
-        ],
-        "route": {
-            "final": "vless-us"
-        }
-    })json";
-
     proto::LoadConfigReq req;
-    req.coreConfig = singboxJson;
+    req.coreConfig = R"({"inbounds":[]})";
 
     RequestFrame reqFrame{
         .reqId = 101,
@@ -502,20 +360,8 @@ TEST(ThroneIpcTest, ThroneStartAppliesSingBoxConfigToCore)
     auto resp = service.dispatch(reqFrame);
     EXPECT_EQ(resp.reqId, 101u);
     EXPECT_EQ(resp.status, 0);
-    EXPECT_TRUE(proto::decodeErrorResp(resp.payload).empty());
-
-    // 验证核心已被自动装配
-    EXPECT_TRUE(core->acceptors().has("mixed-in"));
-    EXPECT_TRUE(core->dialers().has("vless-us"));
-    EXPECT_EQ(core->router().defaultOutbound(), "vless-us");
-
-    // 验证 Stop
-    RequestFrame stopFrame{
-        .reqId = 102,
-        .methodName = "Stop",
-        .payload = "",
-    };
-    auto stopResp = service.dispatch(stopFrame);
-    EXPECT_EQ(stopResp.reqId, 102u);
-    EXPECT_EQ(stopResp.status, 0);
+    EXPECT_EQ(
+        proto::decodeErrorResp(resp.payload),
+        "Sing-box JSON config is not supported in kernel; use Lua config");
+    EXPECT_FALSE(core->acceptors().has("mixed-in"));
 }

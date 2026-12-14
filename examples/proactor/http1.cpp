@@ -1,7 +1,7 @@
 #include "common/endpoint.hpp"
+#include "common/handlers.hpp"
 #include "config/log.hpp"
 #include "error.hpp"
-#include "http/v1/handler.hpp"
 #include "proactor.hpp"
 
 // io_uring 驱动的 HTTP/1.x 服务端。用法：
@@ -9,7 +9,7 @@
 //     ./proactor_http1              # 监听 0.0.0.0:8888
 //     ./proactor_http1 0.0.0.0:9000
 //
-// 与 reactor_http1 共用 HandlerHttp<REQUEST>：解析状态机与响应生成完全一致，
+// 与 reactor_http1 共用 HandlerInboundHttp：解析状态机与后端回调完全一致，
 // 区别仅在于把已解析字节送进处理器的读写路径。
 
 int main(int argc, char *argv[])
@@ -27,8 +27,7 @@ int main(int argc, char *argv[])
     LOG_INFO("listening on {} (http/1.x, proactor)", listen.text);
 
     using namespace mynet;
-    using Handler = http::v1::HandlerHttp<http::v1::HTTP_MODE::REQUEST>;
-    if (auto res = Proactor<AcceptorBase<Handler>>().runTcp(listen.ip, listen.port()); !res)
+    if (auto res = Proactor<AcceptorBase<example::HttpEchoHandler>>().runTcp(listen.ip, listen.port()); !res)
     {
         LOG_ERROR("mynet: {}", toString(res.error()));
         return toExitCode(res.error());

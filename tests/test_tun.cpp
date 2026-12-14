@@ -1,6 +1,4 @@
-#include "../src/config/singbox.hpp"
-#include "../src/core.hpp"
-#include "../src/tun/inbound.hpp"
+#include "../src/tun/acceptor.hpp"
 #include "../src/tun/engine.hpp"
 #include "../src/tun/packet.hpp"
 #include <arpa/inet.h>
@@ -233,63 +231,4 @@ TEST(AcceptorTunTest, MockModeLifecycle)
     tun->close();
     EXPECT_FALSE(tun->isRunning());
     EXPECT_EQ(tun->tunFd(), -1);
-}
-
-TEST(SingBoxTunConfigTest, ParseAndApplyToCore)
-{
-    const std::string_view singBoxJson = R"({
-        "inbounds": [
-            {
-                "type": "tun",
-                "tag": "tun-in",
-                "interface_name": "throne-tun",
-                "address": ["172.19.0.1/30"],
-                "mtu": 9000,
-                "auto_route": true,
-                "strict_route": false,
-                "sniff": true
-            },
-            {
-                "type": "mixed",
-                "tag": "mixed-in",
-                "listen": "127.0.0.1",
-                "listen_port": 2080
-            }
-        ],
-        "outbounds": [
-            {
-                "type": "direct",
-                "tag": "direct"
-            }
-        ],
-        "route": {
-            "final": "direct"
-        }
-    })";
-
-    auto parsed = config::singbox::parseSingBoxConfig(singBoxJson);
-    ASSERT_TRUE(parsed.has_value());
-    EXPECT_EQ(parsed->inbounds.size(), 2u);
-
-    const auto &tunCfg = parsed->inbounds[0];
-    EXPECT_EQ(tunCfg.protocol, "tun");
-    EXPECT_EQ(tunCfg.tag, "tun-in");
-    EXPECT_EQ(tunCfg.ifName, "throne-tun");
-    EXPECT_EQ(tunCfg.inetIp, "172.19.0.1");
-    EXPECT_EQ(tunCfg.inetMask, "255.255.255.252");
-    EXPECT_EQ(tunCfg.mtu, 9000u);
-    EXPECT_TRUE(tunCfg.enableSniffing);
-
-    Core core;
-    core.applyConfig(*parsed);
-
-    EXPECT_TRUE(core.acceptors().has("tun-in"));
-    EXPECT_TRUE(core.acceptors().has("mixed-in"));
-
-    auto tunAcceptor = std::dynamic_pointer_cast<AcceptorTun>(core.acceptors().get("tun-in"));
-    ASSERT_NE(tunAcceptor, nullptr);
-    EXPECT_EQ(tunAcceptor->ifName(), "throne-tun");
-    EXPECT_EQ(tunAcceptor->inetIp(), "172.19.0.1");
-    EXPECT_EQ(tunAcceptor->netmask(), "255.255.255.252");
-    EXPECT_EQ(tunAcceptor->mtu(), 9000u);
 }

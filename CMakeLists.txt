@@ -58,6 +58,9 @@ option(MYNET_BUILD_EXAMPLES "Build example applications" ${MYNET_IS_TOP_LEVEL})
 option(MYNET_BUILD_TESTS   "Build tests"               ${MYNET_IS_TOP_LEVEL})
 option(MYNET_BUILD_BENCH   "Build benchmarks"          ${MYNET_IS_TOP_LEVEL})
 option(MYNET_ENABLE_LUA    "Enable sandboxed Lua hot-configuration support (requires LuaJIT)" ON)
+if(NOT MYNET_ENABLE_LUA)
+    message(FATAL_ERROR "The mynetd kernel requires Lua configuration support; configure with -DMYNET_ENABLE_LUA=ON")
+endif()
 
 # -----------------------------------------------------------------------------
 # Subprojects & Dependencies
@@ -67,6 +70,60 @@ set(MYLOG_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(MYLOG_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(MYLOG_BUILD_BENCH OFF CACHE BOOL "" FORCE)
 add_subdirectory(thirdparty/mylog)
+
+# -----------------------------------------------------------------------------
+# QUIC / HTTP/3 dependencies
+# Prefer distro-provided libraries, and fetch pinned upstream releases when
+# they are unavailable. ngtcp2's OpenSSL backend requires QUIC-capable OpenSSL.
+# -----------------------------------------------------------------------------
+option(MYNET_FETCH_QUIC_DEPS "Fetch ngtcp2 and nghttp3 when system packages are unavailable" ON)
+
+find_package(PkgConfig QUIET)
+if(PKG_CONFIG_FOUND)
+    pkg_check_modules(MYNET_NGTCP2 QUIET IMPORTED_TARGET libngtcp2>=1.26)
+    pkg_check_modules(MYNET_NGTCP2_CRYPTO QUIET IMPORTED_TARGET libngtcp2_crypto_ossl>=1.26)
+    pkg_check_modules(MYNET_NGHTTP3 QUIET IMPORTED_TARGET libnghttp3>=1.19)
+endif()
+
+if(MYNET_NGTCP2_FOUND AND MYNET_NGTCP2_CRYPTO_FOUND AND MYNET_NGHTTP3_FOUND)
+    set(MYNET_QUIC_LIBRARIES
+        PkgConfig::MYNET_NGTCP2_CRYPTO
+        PkgConfig::MYNET_NGTCP2
+        PkgConfig::MYNET_NGHTTP3
+    )
+elseif(MYNET_FETCH_QUIC_DEPS)
+    enable_language(C)
+    include(FetchContent)
+
+    set(ENABLE_LIB_ONLY ON)
+    set(ENABLE_STATIC_LIB ON)
+    set(ENABLE_SHARED_LIB OFF)
+    set(ENABLE_OPENSSL ON)
+    set(BUILD_TESTING OFF)
+
+    FetchContent_Declare(
+        nghttp3
+        GIT_REPOSITORY https://github.com/ngtcp2/nghttp3.git
+        GIT_TAG v1.19.0
+        GIT_SHALLOW TRUE
+    )
+    FetchContent_Declare(
+        ngtcp2
+        GIT_REPOSITORY https://github.com/ngtcp2/ngtcp2.git
+        GIT_TAG v1.26.0
+        GIT_SHALLOW TRUE
+    )
+    FetchContent_MakeAvailable(nghttp3 ngtcp2)
+
+    if(NOT TARGET ngtcp2_crypto_ossl)
+        message(FATAL_ERROR "ngtcp2 was fetched without its OpenSSL QUIC backend")
+    endif()
+    set(MYNET_QUIC_LIBRARIES ngtcp2_crypto_ossl ngtcp2 nghttp3)
+else()
+    message(FATAL_ERROR
+        "ngtcp2 >= 1.26, ngtcp2_crypto_ossl >= 1.26 and nghttp3 >= 1.19 are required "
+        "(or enable MYNET_FETCH_QUIC_DEPS)")
+endif()
 
 # -----------------------------------------------------------------------------
 # Targets

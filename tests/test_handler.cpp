@@ -1,7 +1,8 @@
-// HandlerConnection 与 HandlerHttp：协议前端对驱动它的连接所承担的契约——
+// HandlerConnection 与 HTTP 入站：协议前端对驱动它的连接所承担的契约——
 // 读取数据的请求缓冲区、消费输出的响应队列，以及介于两者之间的背压信用额度。
 #include "connection.hpp"
-#include "http/v1/handler.hpp"
+#include "http/inbound.hpp"
+#include "http/parser.hpp"
 #include <fcntl.h>
 #include <gtest/gtest.h>
 #include <string>
@@ -10,13 +11,24 @@
 #include <utility>
 
 using namespace mynet;
-using namespace mynet::http::v1;
+using namespace mynet::handler;
+using namespace mynet::http;
 
 namespace
 {
     void feed(Handler &handler, const std::string &bytes)
     {
         [[maybe_unused]] auto _ = handler.appendRequest(bytes.data(), static_cast<ssize_t>(bytes.size()));
+    }
+
+    std::string drainResponses(Handler &handler)
+    {
+        std::string bytes;
+        while (handler.hasResponse())
+        {
+            bytes.append(handler.takeResponse());
+        }
+        return bytes;
     }
 
     /**
@@ -144,97 +156,150 @@ TEST(HandlerConnection, ResetClearsRequestsResponsesAndTheCloseFlag)
     EXPECT_FALSE(handler.closeAfterResponse());
 }
 
-// ---- HandlerHttp 单元测试 ----
+// ---- HTTP/1 parser and inbound tests ----
 
-TEST(HandlerHttp, ParsesRequestLineHeadersAndBody)
+class TestRequestParser : public HttpParser<HTTP_MODE::REQUEST>
 {
-    HandlerHttp<HTTP_MODE::REQUEST> handler;
-    feed(handler, "POST /submit?x=1 HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nhello");
-    handler.handle();
+public:
+    std::vector<std::string> chunks;
+    bool complete{false};
+    bool failed{false};
 
-    EXPECT_EQ(handler.url(), "/submit?x=1");
-    EXPECT_EQ(handler.body(), "hello");
-    EXPECT_EQ(handler.headerValue("Host"), "example.com");
-    EXPECT_EQ(handler.headerValue("host"), "example.com"); // 首部查找忽略大小写
-    EXPECT_EQ(handler.headerValue("Missing"), "");
-    EXPECT_EQ(std::string(handler.methodName()), "POST");
-    EXPECT_EQ(handler.httpMajor(), 1);
-    EXPECT_EQ(handler.httpMinor(), 1);
-    EXPECT_TRUE(handler.keepAlive());
-    EXPECT_FALSE(handler.closeAfterResponse());
+    void onBodyChunk(std::string_view chunk) noexcept override { chunks.emplace_back(chunk); }
+    void onMessageComplete() noexcept override { complete = true; }
+    void onParseError([[maybe_unused]] const char *) noexcept override { failed = true; }
+};
+
+TEST(HttpParser, ParsesRequestAndIncrementalInput)
+{
+    TestRequestParser parser;
+    auto first = parser.parse("POST /submit?x=1 HTTP/1.1\r\nHost: ex");
+    EXPECT_EQ(first.consumed, std::string_view("POST /submit?x=1 HTTP/1.1\r\nHost: ex").size());
+    EXPECT_EQ(parser.url(), "/submit?x=1");
+    EXPECT_NE(parser.headerValue("Host"), "example.com");
+
+    auto second = parser.parse("ample.com\r\nContent-Length: 5\r\n\r\nhello");
+    EXPECT_TRUE(second.messageComplete);
+    EXPECT_FALSE(second.failed);
+    EXPECT_EQ(parser.body(), "hello");
+    EXPECT_EQ(parser.headerValue("host"), "example.com");
+    EXPECT_EQ(parser.headerValue("Missing"), "");
+    EXPECT_STREQ(parser.methodName(), "POST");
+    EXPECT_EQ(parser.httpMajor(), 1);
+    EXPECT_EQ(parser.httpMinor(), 1);
+    EXPECT_TRUE(parser.keepAlive());
 }
 
-TEST(HandlerHttp, AnswersWithAMinimalKeepAliveEcho)
+TEST(HttpInbound, BackendCreatesResponseAndHonorsConnectionClose)
 {
-    HandlerHttp<HTTP_MODE::REQUEST> handler;
-    feed(handler, "POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\nhi");
+    HandlerInboundHttp handler(
+        [](http::Request request, http::ResponseSink sink)
+        {
+            EXPECT_EQ(request.majorVersion, 1u);
+            EXPECT_EQ(request.minorVersion, 1u);
+            EXPECT_EQ(request.method, "POST");
+            EXPECT_EQ(request.target, "/echo");
+            EXPECT_EQ(request.authority, "example.com");
+            EXPECT_EQ(request.headers.size(), 3u);
+            if (request.headers.size() == 3)
+            {
+                EXPECT_EQ(request.headers[1].name, "Content-Length");
+                EXPECT_EQ(request.headers[1].value, "5");
+            }
+            http::ResponseHead head;
+            head.headers.emplace_back("X-App", "mynet");
+            EXPECT_TRUE(sink.begin(std::move(head)));
+            EXPECT_TRUE(sink.write(std::move(request.body)));
+            EXPECT_TRUE(sink.finish());
+        });
+    feed(handler, "POST /echo HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello");
     handler.handle();
-    ASSERT_TRUE(handler.hasResponse());
-    const std::string response = handler.takeResponse();
-    EXPECT_EQ(response.rfind("HTTP/1.1 200 OK\r\n", 0), size_t{0});
-    EXPECT_NE(response.find("Content-Length: 2\r\n"), std::string::npos);
-    EXPECT_NE(response.find("Connection: keep-alive\r\n"), std::string::npos);
-    EXPECT_EQ(response.substr(response.size() - 2), "hi");
-}
 
-TEST(HandlerHttp, Http10WithoutConnectionKeepAliveIsNotKeepAlive)
-{
-    HandlerHttp<HTTP_MODE::REQUEST> handler;
-    feed(handler, "GET / HTTP/1.0\r\n\r\n");
-    handler.handle();
-    EXPECT_FALSE(handler.keepAlive());
-    // 回写字节级断言：HTTP/1.0 无 Connection 头时响应必须带 Connection: close，
-    // 防止 onMessageComplete 动态回写逻辑回归为恒 keep-alive
     ASSERT_TRUE(handler.hasResponse());
-    const std::string response = handler.takeResponse();
+    const std::string response = drainResponses(handler);
+    EXPECT_NE(response.find("HTTP/1.1 200 OK\r\n"), std::string::npos);
+    EXPECT_NE(response.find("X-App: mynet\r\n"), std::string::npos);
     EXPECT_NE(response.find("Connection: close\r\n"), std::string::npos);
-    EXPECT_EQ(response.find("Connection: keep-alive"), std::string::npos);
+    EXPECT_NE(response.find("\r\n\r\nhello"), std::string::npos);
     EXPECT_TRUE(handler.closeAfterResponse());
 }
 
-TEST(HandlerHttp, Http11WithConnectionCloseSetsCloseAfterResponse)
+TEST(HttpInbound, ParsesPipelinedRequests)
 {
-    HandlerHttp<HTTP_MODE::REQUEST> handler;
-    feed(handler, "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n");
+    size_t calls = 0;
+    HandlerInboundHttp handler(
+        [&calls](http::Request request, http::ResponseSink sink)
+        {
+            ++calls;
+            http::ResponseHead head;
+            EXPECT_TRUE(sink.begin(std::move(head)));
+            EXPECT_TRUE(sink.write(std::move(request.target)));
+            EXPECT_TRUE(sink.finish());
+        });
+    feed(handler, "GET /first HTTP/1.1\r\n\r\nGET /second HTTP/1.1\r\nConnection: close\r\n\r\n");
     handler.handle();
-    EXPECT_FALSE(handler.keepAlive());
-    EXPECT_TRUE(handler.closeAfterResponse());
-    ASSERT_TRUE(handler.hasResponse());
-    const std::string response = handler.takeResponse();
-    EXPECT_NE(response.find("Connection: close\r\n"), std::string::npos);
+
+    EXPECT_EQ(calls, 2u);
+    const std::string responses = drainResponses(handler);
+    EXPECT_NE(responses.find("\r\n\r\n6\r\n/first\r\n0\r\n\r\n"), std::string::npos);
+    EXPECT_NE(responses.find("\r\n\r\n/second"), std::string::npos);
 }
 
-TEST(HandlerHttp, ARequestSplitAcrossTwoAppendsStillParses)
+TEST(HttpInbound, DelayedResponseKeepsPipelinedRequestPending)
 {
-    HandlerHttp<HTTP_MODE::REQUEST> handler;
-    feed(handler, "GET /split HTTP/1.1\r\nHost: ex");
+    size_t calls = 0;
+    http::ResponseSink firstResponse;
+    HandlerInboundHttp handler(
+        [&calls, &firstResponse](http::Request request, http::ResponseSink response)
+        {
+            ++calls;
+            if (request.target == "/first")
+            {
+                firstResponse = std::move(response);
+                return;
+            }
+            http::ResponseHead head;
+            (void)response.begin(std::move(head));
+            (void)response.write(std::move(request.target));
+            (void)response.finish();
+        });
+
+    feed(handler, "GET /first HTTP/1.1\r\n\r\nGET /second HTTP/1.1\r\nConnection: close\r\n\r\n");
     handler.handle();
-    // llhttp 支持增量解析，因此在首次追加结束时请求行已被解析完成：
-    // 当首部段仍处于打开状态时 URL 已可读，且首部值尚非最终完整值。
-    // 本测试验证第二次追加会无缝续接同一条消息，而非被当作全新消息处理。
-    EXPECT_EQ(handler.url(), "/split");
-    EXPECT_NE(handler.headerValue("Host"), "example.com");
-    feed(handler, "ample.com\r\n\r\n");
-    handler.handle();
-    EXPECT_EQ(handler.url(), "/split");
-    EXPECT_EQ(handler.headerValue("Host"), "example.com");
+    EXPECT_EQ(calls, 1u);
+    EXPECT_FALSE(handler.hasResponse());
+
+    http::ResponseHead head;
+    EXPECT_TRUE(firstResponse.begin(std::move(head)));
+    EXPECT_TRUE(firstResponse.write("first"));
+    EXPECT_TRUE(firstResponse.finish());
+    EXPECT_EQ(calls, 2u);
+    const std::string responses = drainResponses(handler);
+    EXPECT_NE(responses.find("5\r\nfirst\r\n0\r\n\r\n"), std::string::npos);
+    EXPECT_NE(responses.find("\r\n\r\n/second"), std::string::npos);
 }
 
-TEST(HandlerHttp, ParseErrorAnswers400AndCloses)
+TEST(HttpInbound, ParseErrorReturns400AndCloses)
 {
-    HandlerHttp<HTTP_MODE::REQUEST> handler;
+    HandlerInboundHttp handler;
     feed(handler, "\x01\x02 not a request \x03\r\n\r\n");
     handler.handle();
     ASSERT_TRUE(handler.hasResponse());
-    const std::string response = handler.takeResponse();
-    EXPECT_NE(response.find("400 Bad Request"), std::string::npos);
+    EXPECT_NE(handler.takeResponse().find("400 Bad Request"), std::string::npos);
     EXPECT_TRUE(handler.closeAfterResponse());
 }
 
-TEST(HandlerHttp, NullHeaderNameDoesNotCrash)
+TEST(HttpParser, PreservesEmptyHeadersAndHandlesNullLookup)
 {
-    HandlerHttp<HTTP_MODE::REQUEST> handler;
-    EXPECT_TRUE(handler.headerValue(nullptr).empty());
+    TestRequestParser parser;
+    const auto result = parser.parse("GET / HTTP/1.1\r\nHost: localhost\r\nX-Empty:\r\nX-Next: foo\r\n\r\n");
+    EXPECT_TRUE(result.messageComplete);
+    EXPECT_TRUE(parser.headerValue(nullptr).empty());
+    EXPECT_EQ(parser.headerValue("X-Empty"), "");
+    EXPECT_EQ(parser.headerValue("X-Next"), "foo");
+    ASSERT_EQ(parser.headers().size(), 3u);
+    EXPECT_EQ(parser.headers()[1].first, "X-Empty");
+    EXPECT_EQ(parser.headers()[2].first, "X-Next");
 }
 
 TEST(HandlerConnection, NullPushResponseDoesNotCrash)
@@ -245,84 +310,39 @@ TEST(HandlerConnection, NullPushResponseDoesNotCrash)
     EXPECT_FALSE(handler.hasResponse());
 }
 
-TEST(HandlerHttp, EmptyHeaderValueIsPreserved)
+TEST(HttpParser, UrlTooLongIsRejected)
 {
-    HandlerHttp<HTTP_MODE::REQUEST> handler;
-    feed(handler, "GET / HTTP/1.1\r\nHost: localhost\r\nX-Empty:\r\n\r\n");
-    handler.handle();
-    EXPECT_EQ(handler.headerValue("Host"), "localhost");
-    EXPECT_EQ(handler.headerValue("X-Empty"), "");
-    // 验证 X-Empty 确实存在于首部列表中
-    bool found = false;
-    for (const auto &h : handler.headers())
-    {
-        if (h.first == "X-Empty")
-        {
-            found = true;
-            EXPECT_EQ(h.second, "");
-        }
-    }
-    EXPECT_TRUE(found);
-}
-
-TEST(HandlerHttp, EmptyHeaderFollowedByAnotherHeaderDoesNotMerge)
-{
-    HandlerHttp<HTTP_MODE::REQUEST> handler;
-    feed(handler, "GET / HTTP/1.1\r\nHost: localhost\r\nX-Empty:\r\nX-Next: foo\r\n\r\n");
-    handler.handle();
-    EXPECT_EQ(handler.headerValue("Host"), "localhost");
-    EXPECT_EQ(handler.headerValue("X-Empty"), "");
-    EXPECT_EQ(handler.headerValue("X-Next"), "foo");
-    EXPECT_EQ(handler.headerValue("X-EmptyX-Next"), "");
-    ASSERT_EQ(handler.headers().size(), 3u);
-    EXPECT_EQ(handler.headers()[0].first, "Host");
-    EXPECT_EQ(handler.headers()[1].first, "X-Empty");
-    EXPECT_EQ(handler.headers()[1].second, "");
-    EXPECT_EQ(handler.headers()[2].first, "X-Next");
-    EXPECT_EQ(handler.headers()[2].second, "foo");
-}
-
-TEST(HandlerHttp, UrlTooLongReturns400)
-{
-    HandlerHttp<HTTP_MODE::REQUEST> handler;
+    TestRequestParser parser;
     std::string longUrl = "GET /" + std::string(9000, 'a') + " HTTP/1.1\r\nHost: localhost\r\n\r\n";
-    feed(handler, longUrl);
-    handler.handle();
-    ASSERT_TRUE(handler.hasResponse());
-    EXPECT_NE(handler.takeResponse().find("400 Bad Request"), std::string::npos);
-    EXPECT_TRUE(handler.closeAfterResponse());
+    const auto result = parser.parse(longUrl);
+    EXPECT_TRUE(result.failed);
+    EXPECT_TRUE(parser.failed);
 }
 
-TEST(HandlerHttp, TooManyHeadersReturns400)
+TEST(HttpParser, TooManyHeadersAreRejected)
 {
-    HandlerHttp<HTTP_MODE::REQUEST> handler;
+    TestRequestParser parser;
     std::string req = "GET / HTTP/1.1\r\nHost: localhost\r\n";
     for (int i = 0; i < 110; ++i)
     {
         req += "X-H-" + std::to_string(i) + ": val\r\n";
     }
     req += "\r\n";
-    feed(handler, req);
-    handler.handle();
-    ASSERT_TRUE(handler.hasResponse());
-    EXPECT_NE(handler.takeResponse().find("400 Bad Request"), std::string::npos);
-    EXPECT_TRUE(handler.closeAfterResponse());
+    const auto result = parser.parse(req);
+    EXPECT_TRUE(result.failed);
 }
 
-TEST(HandlerHttp, TotalHeadersTooLongReturns400)
+TEST(HttpParser, TotalHeaderLimitIsEnforced)
 {
-    HandlerHttp<HTTP_MODE::REQUEST> handler;
+    TestRequestParser parser;
     std::string req = "GET / HTTP/1.1\r\nHost: localhost\r\n";
     for (int i = 0; i < 10; ++i)
     {
         req += "X-Large-" + std::to_string(i) + ": " + std::string(8000, 'v') + "\r\n";
     }
     req += "\r\n";
-    feed(handler, req);
-    handler.handle();
-    ASSERT_TRUE(handler.hasResponse());
-    EXPECT_NE(handler.takeResponse().find("400 Bad Request"), std::string::npos);
-    EXPECT_TRUE(handler.closeAfterResponse());
+    const auto result = parser.parse(req);
+    EXPECT_TRUE(result.failed);
 }
 
 TEST(HandlerDatagram, StandsAloneWithoutTheStreamFacilities)
@@ -576,9 +596,9 @@ TEST(DatagramQueue, ResetClearsElementsAndPreservesCapacity)
     EXPECT_EQ(queue.front().bytes, "dns_query_3");
 }
 
-TEST(HandlerHttp, LifecycleAndFd)
+TEST(HttpInbound, LifecycleAndFd)
 {
-    http::v1::HandlerHttp<HTTP_MODE::REQUEST> handler;
+    handler::HandlerInboundHttp handler;
     EXPECT_EQ(handler.fd(), -1);
 
     handler.onConnect(42);
@@ -588,61 +608,49 @@ TEST(HandlerHttp, LifecycleAndFd)
     EXPECT_EQ(handler.fd(), -1);
 }
 
-TEST(HandlerHttp, SendResponseAndProcess)
+TEST(HttpInbound, ResponseSerializationAndBackendDispatch)
 {
-    http::v1::HandlerHttp<HTTP_MODE::REQUEST> handler;
+    handler::HandlerInboundHttp handler(
+        [](http::Request, http::ResponseSink sink)
+        {
+            http::ResponseHead head;
+            head.headers.emplace_back("X-App", "mynet");
+            EXPECT_TRUE(sink.begin(std::move(head)));
+            EXPECT_TRUE(sink.write("hello "));
+            EXPECT_TRUE(sink.write("world"));
+            EXPECT_TRUE(sink.finish());
+        });
 
-    // 1. sendResponse 直接推入格式化的 HTTP/1.1 报文
-    auto res = handler.sendResponse(200, "OK", {{"X-App", "mynet"}}, "hello world");
-    ASSERT_TRUE(res.has_value());
-    ASSERT_TRUE(handler.hasResponse());
-    std::string resp = handler.takeResponse();
-    EXPECT_NE(resp.find("HTTP/1.1 200 OK\r\n"), std::string::npos);
-    EXPECT_NE(resp.find("Content-Length: 11\r\n"), std::string::npos);
-    EXPECT_NE(resp.find("X-App: mynet\r\n"), std::string::npos);
-    EXPECT_NE(resp.find("\r\n\r\nhello world"), std::string::npos);
-
-    // 2. 模拟请求解析完成后的 handle() 业务响应行为
-    std::string rawReq = "POST /echo HTTP/1.1\r\nContent-Length: 5\r\n\r\n12345";
+    const std::string rawReq = "POST /echo HTTP/1.1\r\n\r\n12345";
     feed(handler, rawReq);
     handler.handle();
     ASSERT_TRUE(handler.hasResponse());
-    std::string echoResp = handler.takeResponse();
-    EXPECT_NE(echoResp.find("HTTP/1.1 200 OK\r\n"), std::string::npos);
-    EXPECT_NE(echoResp.find("Content-Length: 5\r\n"), std::string::npos);
-    EXPECT_NE(echoResp.find("\r\n\r\n12345"), std::string::npos);
+    const std::string response = drainResponses(handler);
+    EXPECT_NE(response.find("HTTP/1.1 200 OK\r\n"), std::string::npos);
+    EXPECT_NE(response.find("Transfer-Encoding: chunked\r\n"), std::string::npos);
+    EXPECT_NE(response.find("X-App: mynet\r\n"), std::string::npos);
+    EXPECT_NE(response.find("\r\n\r\n6\r\nhello \r\n5\r\nworld\r\n0\r\n\r\n"), std::string::npos);
 }
 
-class StreamTestHttpHandler : public http::v1::HandlerHttp<HTTP_MODE::REQUEST>
+TEST(HttpParser, StreamingBodyChunksAreNotBuffered)
 {
-public:
-    std::vector<std::string> chunks;
-    void onBodyChunk(std::string_view chunk) noexcept override { chunks.emplace_back(chunk); }
-};
+    TestRequestParser parser;
+    parser.enableStreamingBody(true);
+    EXPECT_TRUE(parser.isStreamingBody());
 
-TEST(HandlerHttp, StreamingBodyPassThroughZeroCopy)
-{
-    StreamTestHttpHandler handler;
-    handler.enableStreamingBody(true);
-    EXPECT_TRUE(handler.isStreamingBody());
+    const std::string req1 = "POST /upload HTTP/1.1\r\nContent-Length: 10\r\n\r\n12345";
+    [[maybe_unused]] const auto firstResult = parser.parse(req1);
 
-    std::string req1 = "POST /upload HTTP/1.1\r\nContent-Length: 10\r\n\r\n12345";
-    feed(handler, req1);
-    handler.handle();
+    EXPECT_EQ(parser.chunks.size(), 1u);
+    EXPECT_EQ(parser.chunks[0], "12345");
+    EXPECT_TRUE(parser.body().empty());
 
-    EXPECT_EQ(handler.chunks.size(), 1u);
-    EXPECT_EQ(handler.chunks[0], "12345");
-    // 关键验证：开启 streaming 后，body_ 保持为空，杜绝堆累积硬拷贝
-    EXPECT_TRUE(handler.body().empty());
+    const auto result = parser.parse("67890");
 
-    // 第二段数据到达
-    std::string req2 = "67890";
-    feed(handler, req2);
-    handler.handle();
-
-    EXPECT_EQ(handler.chunks.size(), 2u);
-    EXPECT_EQ(handler.chunks[1], "67890");
-    EXPECT_TRUE(handler.body().empty());
+    EXPECT_TRUE(result.messageComplete);
+    EXPECT_EQ(parser.chunks.size(), 2u);
+    EXPECT_EQ(parser.chunks[1], "67890");
+    EXPECT_TRUE(parser.body().empty());
 }
 
 namespace
@@ -701,7 +709,7 @@ TEST(Handler, LazyDatagramQueueAllocation)
 
 TEST(Handler, MuxInboundHandlerVariantDispatchAndReset)
 {
-    class TestMux final : public MuxInboundHandler<Handler, HandlerHttp<HTTP_MODE::REQUEST>>
+    class TestMux final : public MuxInboundHandler<Handler, handler::HandlerInboundHttp>
     {
     public:
         void handle() override

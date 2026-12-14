@@ -27,7 +27,7 @@ server = {
     host = "0.0.0.0",
 
     -- 监听端口号（合法区间 [1, 65535]）[启动]
-    port = 8888,
+    port = 4221,
 
     -- TCP 监听队列最大等待握手连接数（合法区间 [1, 65535]）[启动]
     backlog = 128,
@@ -378,7 +378,7 @@ geo = {
 -- -----------------------------------------------------------------------------
 controller = {
     -- 是否启用 RESTful 控制 API 监听 [启动]
-    enabled = false,
+    enabled = true,
 
     -- API 绑定监听地址 [启动]
     host = "127.0.0.1",
@@ -411,4 +411,108 @@ logger = {
 
     -- 遇到 FATAL 日志后的动作："none" | "exit" | "abort"
     fatalAction = "none"
+}
+
+-- -----------------------------------------------------------------------------
+-- 21. 核内 AI Agent 核心配置（支持 SIGHUP / API /reload 热更新）
+-- -----------------------------------------------------------------------------
+agent = {
+    -- 是否启用核内 AI Agent [热]
+    enabled = true,
+
+    -- Agent 工作区根目录 [热]
+    workspace = ".",
+
+    -- Agent 自身鉴权密钥（留空不鉴权）[热]
+    apiKey = "",
+
+    -- 对外暴露的模型名 [热]
+    model = "mynet-agent",
+
+    -- 上游大模型 Base URL [热]
+    upstreamUrl = "https://free.hiyo.top/v1",
+
+    -- 上游大模型 API Key [热]
+    upstreamApiKey = "",
+
+    -- 上游大模型名称 [热]
+    upstreamModel = "gpt-6-luna",
+
+    -- 系统提示词（留空则使用内核默认提示词）[热]
+    systemPrompt = "",
+
+    -- 单次对话最大轮次 [热]
+    maxTurns = 24,
+
+    -- 最大并行工具调用数 [热]
+    maxParallelToolCalls = 8,
+
+    -- 上下文最大 Token 数 [热]
+    maxContextTokens = 64000,
+
+    -- 上下文压缩触发阈值比例 [热]
+    compactThresholdRatio = 0.80,
+
+    -- 压缩时保留的最近消息数 [热]
+    keepRecentMessages = 8,
+
+    -- 工具输出溢出落盘阈值（字节）[热]
+    toolSpilloverLimit = 32768,
+
+    -- Bash 工具超时时间（毫秒）[热]
+    bashTimeoutMs = 30000,
+
+    -- 模型请求超时时间（毫秒）[热]
+    modelTimeoutMs = 120000,
+
+    -- 最大生成 Token 数（0 表示由上游默认控制）[热]
+    maxTokens = 0,
+
+    -- 推理力度：auto / low / medium / high / xhigh [热]
+    effort = "auto",
+
+    -- 是否自动批准工具执行 [热]
+    autoApprove = true,
+
+    -- 是否启用流式输出 [热]
+    enableStreaming = true,
+
+    -- 是否启用上下文压缩 [热]
+    enableCompaction = true,
+
+    -- 是否启用重复调用保护 [热]
+    enableRepeatGuard = true,
+
+    -- 是否启用前缀稳定性优化 [热]
+    enablePrefixStability = true,
+
+    -- 最大续写次数 [热]
+    maxContinuations = 2,
+
+    -- 最大空响应重试次数 [热]
+    maxEmptyRetries = 2
+}
+
+--------------------------------------------------------------------------------
+-- 17. LLM 渠道管理（mynet-tui 渠道配置）[热]
+--------------------------------------------------------------------------------
+channels = {
+    {
+        name = "9router-local",
+        provider = "openai-compatible",
+        baseUrl = "http://localhost:20128/v1",
+        apiKey = "",
+        model = "gemini/gemini-3.8-flash",
+        enabled = true,
+        priority = 1,
+    },
+    {
+        name = "hiyo-luna",
+        provider = "openai-compatible",
+        baseUrl = "https://free.hiyo.top/v1",
+        apiKey = "",
+        model = "gpt-6-luna",
+        enabled = true,
+        priority = 2,
+    },
 }

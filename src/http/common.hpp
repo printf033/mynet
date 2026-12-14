@@ -5,7 +5,11 @@
  * @brief HTTP 跨版本 (HTTP/1.x, HTTP/2, HTTP/3) 统一通用基础设施与协议常量定义。
  */
 
+#include <charconv>
 #include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -25,6 +29,200 @@ namespace mynet::http
 
         bool operator==(const Header &o) const noexcept = default;
     };
+
+    /**
+     * @brief HTTP semantic request shared by the version-specific wire codecs.
+     */
+    struct Request
+    {
+        std::string method{};
+        std::string target{};
+        std::string scheme{};
+        std::string authority{};
+        std::string protocol{};
+        uint8_t majorVersion{1};
+        uint8_t minorVersion{1};
+        std::vector<Header> headers{};
+        std::string body{};
+        bool keepAlive{true};
+    };
+
+    /**
+     * @brief HTTP semantic response shared by the version-specific wire codecs.
+     */
+    struct Response
+    {
+        int statusCode{200};
+        std::string statusText{};
+        std::vector<Header> headers{};
+        std::string body{};
+        bool keepAlive{true};
+    };
+
+    /**
+     * @brief Protocol-independent response metadata for asynchronous responses.
+     */
+    struct ResponseHead
+    {
+        int statusCode{200};
+        std::string statusText{};
+        std::vector<Header> headers{};
+        bool keepAlive{true};
+    };
+
+    /**
+     * @brief A shared, thread-safe handle for producing a response in ordered events.
+     *
+     * The transport adapter owns framing and scheduling. Body chunks are passed by
+     * value so a producer may release or reuse its buffer as soon as write returns.
+     */
+    class ResponseSink
+    {
+    public:
+        using BeginCallback = std::function<bool(ResponseHead)>;
+        using WriteCallback = std::function<bool(std::string)>;
+        using FinishCallback = std::function<bool()>;
+        using FailCallback = std::function<void(std::string)>;
+        using CancelCallback = std::function<void()>;
+
+    private:
+        enum class State : uint8_t
+        {
+            OPEN,
+            STARTED,
+            FINISHED,
+            FAILED,
+            CANCELLED
+        };
+
+        struct SharedState
+        {
+            std::mutex mutex{};
+            State state{State::OPEN};
+            BeginCallback begin{};
+            WriteCallback write{};
+            FinishCallback finish{};
+            FailCallback fail{};
+            CancelCallback cancel{};
+        };
+
+        std::shared_ptr<SharedState> state_{};
+
+    public:
+        ResponseSink() = default;
+
+        ResponseSink(BeginCallback begin, WriteCallback write, FinishCallback finish, FailCallback fail = {},
+                     CancelCallback cancel = {})
+            : state_(std::make_shared<SharedState>())
+        {
+            state_->begin = std::move(begin);
+            state_->write = std::move(write);
+            state_->finish = std::move(finish);
+            state_->fail = std::move(fail);
+            state_->cancel = std::move(cancel);
+        }
+
+        [[nodiscard]] bool begin(ResponseHead head) const
+        {
+            if (!state_)
+            {
+                return false;
+            }
+            std::lock_guard lock(state_->mutex);
+            if (state_->state != State::OPEN || !state_->begin)
+            {
+                return false;
+            }
+            if (!state_->begin(std::move(head)))
+            {
+                state_->state = State::FAILED;
+                return false;
+            }
+            state_->state = State::STARTED;
+            return true;
+        }
+
+        [[nodiscard]] bool write(std::string chunk) const
+        {
+            if (!state_)
+            {
+                return false;
+            }
+            std::lock_guard lock(state_->mutex);
+            if (state_->state != State::STARTED || !state_->write)
+            {
+                return false;
+            }
+            if (!state_->write(std::move(chunk)))
+            {
+                state_->state = State::FAILED;
+                return false;
+            }
+            return true;
+        }
+
+        [[nodiscard]] bool finish() const
+        {
+            if (!state_)
+            {
+                return false;
+            }
+            std::lock_guard lock(state_->mutex);
+            if (state_->state != State::STARTED || !state_->finish)
+            {
+                return false;
+            }
+            state_->state = State::FINISHED;
+            return state_->finish();
+        }
+
+        [[nodiscard]] bool fail(std::string reason) const
+        {
+            if (!state_)
+            {
+                return false;
+            }
+            std::lock_guard lock(state_->mutex);
+            if (state_->state == State::FINISHED || state_->state == State::FAILED ||
+                state_->state == State::CANCELLED)
+            {
+                return false;
+            }
+            state_->state = State::FAILED;
+            if (state_->fail)
+            {
+                state_->fail(std::move(reason));
+            }
+            return true;
+        }
+
+        void cancel() const
+        {
+            if (!state_)
+            {
+                return;
+            }
+            std::lock_guard lock(state_->mutex);
+            if (state_->state == State::FINISHED || state_->state == State::FAILED ||
+                state_->state == State::CANCELLED)
+            {
+                return;
+            }
+            state_->state = State::CANCELLED;
+            if (state_->cancel)
+            {
+                state_->cancel();
+            }
+        }
+
+        [[nodiscard]] explicit operator bool() const noexcept { return static_cast<bool>(state_); }
+    };
+
+    namespace proxy
+    {
+        inline constexpr uint8_t kCmdConnect = 0x01;
+        inline constexpr uint8_t kCmdPlain = 0x02;
+    } // namespace proxy
 
     /**
      * @brief ASCII 大小写不敏感字符比对
@@ -239,6 +437,117 @@ namespace mynet::http
     [[nodiscard]] constexpr std::string_view statusReason(StatusCode code) noexcept
     {
         return statusReason(std::to_underlying(code));
+    }
+
+    [[nodiscard]] inline Request requestFromHeaderBlock(uint8_t majorVersion, std::span<const Header> headerBlock)
+    {
+        Request request;
+        request.majorVersion = majorVersion;
+        request.minorVersion = 0;
+        if (const auto value = findHeader(headerBlock, pseudo::kMethod))
+        {
+            request.method = *value;
+        }
+        if (const auto value = findHeader(headerBlock, pseudo::kScheme))
+        {
+            request.scheme = *value;
+        }
+        if (const auto value = findHeader(headerBlock, pseudo::kAuthority))
+        {
+            request.authority = *value;
+        }
+        if (const auto value = findHeader(headerBlock, pseudo::kPath))
+        {
+            request.target = *value;
+        }
+        if (const auto value = findHeader(headerBlock, pseudo::kProtocol))
+        {
+            request.protocol = *value;
+        }
+        for (const auto &header : headerBlock)
+        {
+            if (header.name.empty() || header.name.front() != ':')
+            {
+                request.headers.push_back(header);
+            }
+        }
+        if (request.method == method::kConnect && request.target.empty())
+        {
+            request.target = request.authority;
+        }
+        return request;
+    }
+
+    [[nodiscard]] inline std::vector<Header> requestToHeaderBlock(const Request &request)
+    {
+        std::vector<Header> headers;
+        headers.reserve(request.headers.size() + 5);
+        if (!request.method.empty())
+        {
+            headers.push_back({std::string(pseudo::kMethod), request.method});
+        }
+        if (!request.scheme.empty())
+        {
+            headers.push_back({std::string(pseudo::kScheme), request.scheme});
+        }
+        if (!request.authority.empty())
+        {
+            headers.push_back({std::string(pseudo::kAuthority), request.authority});
+        }
+        if (!request.target.empty())
+        {
+            headers.push_back({std::string(pseudo::kPath), request.target});
+        }
+        if (!request.protocol.empty())
+        {
+            headers.push_back({std::string(pseudo::kProtocol), request.protocol});
+        }
+        headers.insert(headers.end(), request.headers.begin(), request.headers.end());
+        return headers;
+    }
+
+    [[nodiscard]] inline std::optional<Response> responseFromHeaderBlock(std::span<const Header> headerBlock)
+    {
+        const auto status = findHeader(headerBlock, pseudo::kStatus);
+        if (!status || status->size() != 3)
+        {
+            return std::nullopt;
+        }
+        int statusCode = 0;
+        const auto [end, error] = std::from_chars(status->data(), status->data() + status->size(), statusCode);
+        if (error != std::errc{} || end != status->data() + status->size() || statusCode < 100 || statusCode > 599)
+        {
+            return std::nullopt;
+        }
+
+        Response response;
+        response.statusCode = statusCode;
+        for (const auto &header : headerBlock)
+        {
+            if (header.name.empty() || header.name.front() != ':')
+            {
+                response.headers.push_back(header);
+            }
+        }
+        return response;
+    }
+
+    [[nodiscard]] inline std::vector<Header> responseToHeaderBlock(const Response &response)
+    {
+        std::vector<Header> headers;
+        headers.reserve(response.headers.size() + 1);
+        headers.push_back({std::string(pseudo::kStatus), std::to_string(response.statusCode)});
+        headers.insert(headers.end(), response.headers.begin(), response.headers.end());
+        return headers;
+    }
+
+    [[nodiscard]] inline std::vector<Header> responseToHeaderBlock(const ResponseHead &response)
+    {
+        std::vector<Header> headers;
+        headers.reserve(response.headers.size() + 1);
+        headers.push_back({std::string(pseudo::kStatus), std::to_string(response.statusCode)});
+        headers.insert(headers.end(), response.headers.begin(), response.headers.end());
+        return headers;
     }
 
 } // namespace mynet::http

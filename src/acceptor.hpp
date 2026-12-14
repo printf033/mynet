@@ -5,7 +5,7 @@
  * @brief 协议接收器（Acceptor）基类与统一入站抽象。
  *
  * 职责彻底解耦：
- * 1. 作为所有入站协议的统一抽象基类（IAcceptor / InboundBase）；
+ * 1. 作为所有入站协议的统一抽象基类 Acceptor；
  * 2. 托管监听套接字生命周期 (listenFd) 的绑定、非阻塞 accept 与优雅停机；
  * 3. 专职负责特定协议的入站握手 (Inbound Handshake) 与首包特征嗅探 match()；
  * 4. 握手成功后交付装配好对应 Handler 的 Connection 实例。
@@ -51,7 +51,7 @@ namespace mynet
     };
 
     /**
-     * @brief 协议接收器统一抽象基类 (Acceptor / Inbound)
+     * @brief 协议接收器统一抽象基类 (Acceptor)
      *
      * 业务入站端点元数据描述符与协议接收器。
      * 直接管理监听套接字生命周期与非阻塞 accept，并抽象各协议的 match() 与握手逻辑。
@@ -83,6 +83,10 @@ namespace mynet
 
         [[nodiscard]] inline bool attachTransportToHandler(Handler &handler) const
         {
+            if (type_ == "http3")
+            {
+                return true;
+            }
             if (!transportConfig_.enableTls && transportConfig_.type == transport::TransportType::TCP)
             {
                 return true;
@@ -185,10 +189,17 @@ namespace mynet
         {
             transportConfig_ = std::move(cfg);
             ownedSslCtx_.reset();
-            if ((transportConfig_.enableTls || transportConfig_.type == transport::TransportType::TLS) &&
+            const bool usesQuic = transportConfig_.type == transport::TransportType::QUIC || type_ == "http3";
+            if (usesQuic && externalSslCtx_ == nullptr &&
+                (transportConfig_.certFile.empty() || transportConfig_.keyFile.empty()))
+            {
+                return std::unexpected(ERR::SSL_CONFIG_FAILED);
+            }
+            if ((transportConfig_.enableTls || transportConfig_.type == transport::TransportType::TLS || usesQuic) &&
                 externalSslCtx_ == nullptr && !transportConfig_.certFile.empty() && !transportConfig_.keyFile.empty())
             {
-                auto ctxRes = transport::createSharedServerSslContext(transportConfig_);
+                auto ctxRes = transport::createSharedServerSslContext(
+                    transportConfig_, usesQuic ? TlsProtocolType::DatagramQuic : TlsProtocolType::StreamTcp);
                 if (!ctxRes)
                 {
                     return std::unexpected(ctxRes.error());

@@ -1,48 +1,63 @@
 #pragma once
 
-#include "../dialerManager.hpp"
-#include "ssh.hpp"
-#include <memory>
-#include <string>
-#include <string_view>
-#include <utility>
+#include "../handler.hpp"
+#include "protocol.hpp"
 
-namespace mynet
+namespace mynet::handler
 {
 
-    class DialerSsh : public Dialer
+class HandlerOutboundSsh : public HandlerOutbound
     {
     private:
-        std::string serverHost_{};
-        uint16_t serverPort_{22};
         std::string username_{};
         std::string password_{};
+        Address target_{};
+        bool sentBanner_{false};
+        bool peerBannerDone_{false};
 
     public:
-        DialerSsh(std::string tag, std::string serverHost, uint16_t serverPort, std::string username = "",
-                  std::string password = "", DialerOptions options = {})
-            : Dialer(std::move(tag), "ssh", std::move(options)),
-              serverHost_(std::move(serverHost)),
-              serverPort_(serverPort),
-              username_(std::move(username)),
-              password_(std::move(password))
+        HandlerOutboundSsh(std::string username, std::string password, const Address &target)
+            : username_(std::move(username)), password_(std::move(password)), target_(target)
         {
         }
 
-        [[nodiscard]] std::string_view serverHost() const noexcept override { return serverHost_; }
-        [[nodiscard]] uint16_t serverPort() const noexcept override { return serverPort_; }
-
-        Result<OutboundDialResult> dialForwarder(const Address &target, DialContext ctx = {}) override
+        void reset() noexcept override
         {
-            return dialForwarderHelper<handler::HandlerOutboundSsh>(serverHost_, serverPort_, target, ctx, username_,
-                                                                    password_);
+            HandlerOutbound::reset();
+            sentBanner_ = false;
+            peerBannerDone_ = false;
         }
 
-        Result<int> dialDatagram(const Address &target) override
+        void onConnect(int fd) noexcept override
         {
-            (void)target;
-            return std::unexpected(ERR::CONNECT_FAILED);
+            HandlerOutbound::onConnect(fd);
+            if (!sentBanner_)
+            {
+                sentBanner_ = true;
+                static constexpr std::string_view kBanner = "SSH-2.0-mynet_1.0\r\n";
+                [[maybe_unused]] auto _ = pushResponse(kBanner);
+            }
+        }
+
+        void handle() override
+        {
+            if (outboundStage() == OutboundStage::STREAMING)
+                return;
+            if (!peerBannerDone_)
+            {
+                std::string_view view(requestBegin(), requestBytes());
+                const size_t nl = view.find('\n');
+                if (nl == std::string_view::npos)
+                    return;
+                if (!view.starts_with("SSH-2.0-"))
+                {
+                    setStage(OutboundStage::ERROR);
+                    return;
+                }
+                requestConsume(nl + 1);
+                peerBannerDone_ = true;
+                setStage(OutboundStage::STREAMING);
+            }
         }
     };
-
-} // namespace mynet
+} // namespace mynet::handler

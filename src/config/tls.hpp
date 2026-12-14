@@ -6,10 +6,6 @@
 #include <cstring>
 #include <mutex>
 #include <openssl/ssl.h>
-#if __has_include(<openssl/quic.h>) && !defined(OPENSSL_NO_QUIC)
-#include <openssl/quic.h>
-#define MYNET_HAVE_QUIC 1
-#endif
 #include <shared_mutex>
 #include <string>
 #include <string_view>
@@ -145,6 +141,15 @@ namespace mynet
             return SSL_TLSEXT_ERR_NOACK;
         }
 
+        inline int serverAlpnExDataIndex() noexcept
+        {
+            static const int index = SSL_CTX_get_ex_new_index(
+                0, nullptr, nullptr, nullptr,
+                [](void *, void *ptr, CRYPTO_EX_DATA *, int, long, void *) noexcept
+                { delete static_cast<std::vector<std::string> *>(ptr); });
+            return index;
+        }
+
         [[nodiscard]] inline Result<> configureTlsContext(SSL_CTX *ctx, SecurityConfig &options, bool server,
                                                           const std::vector<std::string> *alpnList = nullptr,
                                                           TlsProtocolType proto = TlsProtocolType::StreamTcp) noexcept
@@ -202,7 +207,21 @@ namespace mynet
             }
             if (server && alpnList != nullptr && !alpnList->empty())
             {
-                SSL_CTX_set_alpn_select_cb(ctx, selectServerAlpn, const_cast<std::vector<std::string> *>(alpnList));
+                const int index = serverAlpnExDataIndex();
+                auto *ownedAlpnList = new (std::nothrow) std::vector<std::string>(*alpnList);
+                if (index < 0 || ownedAlpnList == nullptr)
+                {
+                    delete ownedAlpnList;
+                    return std::unexpected(ERR::SSL_CONFIG_FAILED);
+                }
+                auto *previous = static_cast<std::vector<std::string> *>(SSL_CTX_get_ex_data(ctx, index));
+                if (SSL_CTX_set_ex_data(ctx, index, ownedAlpnList) != 1)
+                {
+                    delete ownedAlpnList;
+                    return std::unexpected(ERR::SSL_CONFIG_FAILED);
+                }
+                delete previous;
+                SSL_CTX_set_alpn_select_cb(ctx, selectServerAlpn, ownedAlpnList);
             }
             // 服务端 CA：配置了就启用双向认证。此时客户端必须出示由该 CA 签发的证书，
             // 否则握手直接失败——这比"配置了 CA 但只是摆设"安全得多。
@@ -245,20 +264,7 @@ namespace mynet
                 return std::unexpected(ERR::SSL_CERT_FAILED);
             }
 
-            SSL_CTX *ctx = nullptr;
-            if (proto == TlsProtocolType::DatagramQuic)
-            {
-#ifdef MYNET_HAVE_QUIC
-                ctx = SSL_CTX_new(OSSL_QUIC_server_method());
-#else
-                LOG_ERROR("createServerContext: QUIC is not supported by current OpenSSL build");
-                return std::unexpected(ERR::SSL_CTX_FAILED);
-#endif
-            }
-            else
-            {
-                ctx = SSL_CTX_new(TLS_server_method());
-            }
+            SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
 
             if (ctx == nullptr) [[unlikely]]
             {

@@ -1,5 +1,7 @@
 #include "address.hpp"
-#include "socks/socks5.hpp"
+#include "socks/socks5_protocol.hpp"
+#include "socks/inbound.hpp"
+#include "socks/outbound.hpp"
 #include <gtest/gtest.h>
 #include <string>
 #include <vector>

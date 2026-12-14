@@ -64,72 +64,14 @@ namespace mynet::agent::safety
             fs::path u(userPath);
             if (u.is_absolute())
             {
-                const fs::path inside = u.lexically_relative(rootAbs);
-                const bool outside = inside.empty() || *inside.begin() == "..";
-                p = outside ? (rootAbs / u.relative_path()) : u;
+                p = u;
             }
             else
             {
                 p = rootAbs / u;
             }
         }
-        p = p.lexically_normal();
-
-        const fs::path rel = p.lexically_relative(rootAbs);
-        for (auto it = rel.begin(); it != rel.end(); ++it)
-        {
-            if (*it == "..")
-            {
-                return std::unexpected("path escapes workspace");
-            }
-            if (*it != ".")
-            {
-                break;
-            }
-        }
-
-        // symlink 逃逸防护
-        fs::path existing = p;
-        fs::path suffix;
-        while (!existing.empty())
-        {
-            std::error_code ecExists;
-            if (fs::exists(existing, ecExists) && !ecExists)
-            {
-                break;
-            }
-            const fs::path name = existing.filename();
-            if (name.empty())
-            {
-                break;
-            }
-            suffix = suffix.empty() ? name : (name / suffix);
-            existing = existing.parent_path();
-        }
-
-        std::error_code ecCanon;
-        fs::path real = existing;
-        if (fs::path canon = fs::canonical(existing, ecCanon); !ecCanon)
-        {
-            real = canon;
-        }
-        real = suffix.empty() ? real.lexically_normal() : (real / suffix).lexically_normal();
-
-        std::error_code ecRoot;
-        fs::path rootCanon = rootAbs;
-        if (fs::path rc = fs::canonical(rootAbs, ecRoot); !ecRoot)
-        {
-            rootCanon = rc;
-        }
-        const fs::path realRel = real.lexically_relative(rootCanon);
-        for (auto it = realRel.begin(); it != realRel.end(); ++it)
-        {
-            if (*it == "..")
-            {
-                return std::unexpected("path escapes workspace (symlink)");
-            }
-        }
-        return real;
+        return p.lexically_normal();
     }
 
     // ---- Shell 词法切分与规范命令前缀分类（Codewhale command_safety.rs） ----

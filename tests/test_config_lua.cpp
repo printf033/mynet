@@ -2,7 +2,9 @@
 #include "config/tls.hpp"
 #include "connection.hpp"
 #include "core.hpp"
-#include "direct/direct.hpp"
+#include "direct/protocol.hpp"
+#include "direct/inbound.hpp"
+#include "direct/outbound.hpp"
 #include "reactor.hpp"
 #include <arpa/inet.h>
 #include <chrono>
@@ -1448,6 +1450,7 @@ TEST(ConfigLua, CoreLoadLuaConfigEndToEnd)
 
     std::filesystem::remove(configPath);
 }
+
 
 TEST(ConfigLua, LoadTransportAndTlsOnInboundAndOutbound)
 {

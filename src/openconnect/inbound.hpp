@@ -1,27 +1,36 @@
 #pragma once
 
-#include "../acceptorManager.hpp"
-#include "openconnect.hpp"
-#include <memory>
-#include <string>
-#include <utility>
+#include "../handler.hpp"
+#include "protocol.hpp"
 
-namespace mynet
+namespace mynet::handler
 {
 
-    class AcceptorOpenConnect : public Acceptor
+class HandlerInboundOpenConnect : public HandlerInbound
     {
     public:
-        AcceptorOpenConnect(std::string tag = "openconnect", std::string host = "0.0.0.0", uint16_t port = 443,
-                            bool enableSniffing = false)
-            : Acceptor(std::move(tag), "openconnect", std::move(host), port, enableSniffing)
+        void handle() override
         {
-        }
-
-        [[nodiscard]] std::unique_ptr<Handler> createHandler() override
-        {
-            return std::make_unique<handler::HandlerInboundOpenConnect>();
+            if (inboundStage() == InboundStage::STREAMING)
+                return;
+            std::string_view view(requestBegin(), requestBytes());
+            const size_t hdrEnd = view.find("\r\n\r\n");
+            if (hdrEnd == std::string_view::npos)
+                return;
+            if (view.find("CONNECT ") == std::string_view::npos)
+            {
+                setStage(InboundStage::ERROR);
+                return;
+            }
+            targetAddress_ = Address::fromIPv4(htonl(INADDR_LOOPBACK), 443);
+            requestConsume(hdrEnd + 4);
+            static constexpr std::string_view kResp =
+                "HTTP/1.1 200 CONNECTED\r\nX-CSTP-Version: 1\r\n\r\n";
+            [[maybe_unused]] auto _ = pushResponse(kResp);
+            setStage(InboundStage::STREAMING);
+            onMessageComplete();
+            if (requestCallback_)
+                requestCallback_(0x01, *targetAddress_);
         }
     };
-
-} // namespace mynet
+} // namespace mynet::handler

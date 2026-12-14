@@ -1,11 +1,34 @@
-#include "http/v3/handler.hpp"
+#include "http/common.hpp"
+#include "http3/handler.hpp"
 #include "quic/quic.hpp"
 #include "quic/varint.hpp"
 #include <gtest/gtest.h>
 
 using namespace mynet;
 using namespace mynet::quic;
-using namespace mynet::http::v3;
+using namespace mynet::http3;
+
+TEST(HttpMessage, HTTP3ExtendedConnectMapsToSharedRequest)
+{
+    const std::vector<http::Header> headerBlock = {
+        {":method", "CONNECT"},
+        {":protocol", "connect-udp"},
+        {":scheme", "https"},
+        {":authority", "proxy.example:443"},
+        {":path", "/.well-known/masque/udp/example.com/443/"},
+        {"capsule-protocol", "?1"},
+    };
+
+    const auto request = http::requestFromHeaderBlock(3, headerBlock);
+    EXPECT_EQ(request.majorVersion, 3u);
+    EXPECT_EQ(request.method, "CONNECT");
+    EXPECT_EQ(request.protocol, "connect-udp");
+    EXPECT_EQ(request.scheme, "https");
+    EXPECT_EQ(request.authority, "proxy.example:443");
+    EXPECT_EQ(request.target, "/.well-known/masque/udp/example.com/443/");
+    ASSERT_EQ(request.headers.size(), 1u);
+    EXPECT_EQ(request.headers[0].name, "capsule-protocol");
+}
 
 // ============================================================================
 // 1. Varint Tests (RFC 9000 Section 16)
@@ -268,8 +291,11 @@ TEST(HandlerHttp3, ProcessStreamFramesGeneratesResponse)
     handler.onDatagram(peer, frames.data(), frames.size());
 
     ASSERT_TRUE(handler.hasOutgoing());
-    auto out = handler.takeOutgoing();
-    std::string resp = std::move(out.bytes);
+    std::string resp;
+    while (handler.hasOutgoing())
+    {
+        resp.append(handler.takeOutgoing().bytes);
+    }
     EXPECT_FALSE(resp.empty());
 
     // 解析响应帧
@@ -334,25 +360,25 @@ TEST(HandlerHttp3, OnDatagramProcessesQuicPacketAndReplies)
     EXPECT_TRUE(handler.hasOutgoing());
 
     // 5. 校验回复
-    auto reply = handler.takeOutgoing();
-    EXPECT_EQ(reply.peer.sin_port, htons(54321));
-
-    // 解析回复的短首部报文
-    auto shpRes = parseShortHeaderPacket(reply.bytes, 8);
-    ASSERT_TRUE(shpRes.has_value());
-    EXPECT_EQ(shpRes->dcid, dcid);
-
-    // 解析回复的 STREAM 帧
-    const auto *p = reinterpret_cast<const uint8_t *>(shpRes->payload.data());
-    size_t rem = shpRes->payload.size();
-    auto sfRes = parseStreamFrame(p, rem);
-    ASSERT_TRUE(sfRes.has_value());
-    EXPECT_EQ(sfRes->streamId, 0u);
-    EXPECT_TRUE(sfRes->fin);
+    std::string responseStream;
+    while (handler.hasOutgoing())
+    {
+        auto reply = handler.takeOutgoing();
+        EXPECT_EQ(reply.peer.sin_port, htons(54321));
+        auto shpRes = parseShortHeaderPacket(reply.bytes, 8);
+        ASSERT_TRUE(shpRes.has_value());
+        EXPECT_EQ(shpRes->dcid, dcid);
+        const auto *p = reinterpret_cast<const uint8_t *>(shpRes->payload.data());
+        size_t rem = shpRes->payload.size();
+        auto sfRes = parseStreamFrame(p, rem);
+        ASSERT_TRUE(sfRes.has_value());
+        EXPECT_EQ(sfRes->streamId, 0u);
+        responseStream.append(sfRes->data);
+    }
 
     // 解析内部的 HTTP/3 帧
     RequestBuffer respBuf;
-    [[maybe_unused]] auto _ = respBuf.append(sfRes->data.data(), sfRes->data.size());
+    [[maybe_unused]] auto _ = respBuf.append(responseStream);
     FrameDecoder decoder;
     auto h1Res = decoder.next(respBuf);
     ASSERT_TRUE(h1Res.has_value() && h1Res->has_value());
@@ -517,11 +543,14 @@ TEST(HandlerHttp3, RejectsServerInitiatedStreamIdFromClient)
 class LargeResponseHttp3Handler : public HandlerHttp3<>
 {
 public:
-    void onRequest([[maybe_unused]] uint64_t streamId, [[maybe_unused]] const std::vector<Header> &headers,
-                   [[maybe_unused]] std::string_view body, std::string &responseBody) override
+    void onHttpRequestStream([[maybe_unused]] uint64_t streamId, [[maybe_unused]] http::Request request,
+                             http::ResponseSink response) override
     {
         // 返回 1000 字节响应，远超 50 字节请求的 3 倍反弹阈值 (~150 字节)
-        responseBody.assign(1000, 'X');
+        http::ResponseHead head;
+        (void)response.begin(std::move(head));
+        (void)response.write(std::string(1000, 'X'));
+        (void)response.finish();
     }
 };
 
@@ -552,15 +581,21 @@ TEST(HandlerHttp3, AntiAmplificationLimitBlocksReflectedAmplificationUntilValida
 
     // 输入给 onDatagram：触发 onRequest 生成 1000 字节响应，但被 RFC 9000 Section 8.1 抗放大防护阻断
     handler.onDatagram(peer, packet.data(), packet.size());
-    EXPECT_FALSE(handler.hasOutgoing());
+    EXPECT_TRUE(handler.hasOutgoing()); // HEADERS may fit within the anti-amplification budget
+    while (handler.hasOutgoing())
+    {
+        (void)handler.takeOutgoing();
+    }
 
     // 对该 peer 实施地址验证后，抗放大限制解除
     handler.validateAddress(peer);
-    // 再次发送请求
-    handler.onDatagram(peer, packet.data(), packet.size());
     EXPECT_TRUE(handler.hasOutgoing());
-    auto reply = handler.takeOutgoing();
-    EXPECT_GT(reply.bytes.size(), 1000u);
+    size_t responseBytes = 0;
+    while (handler.hasOutgoing())
+    {
+        responseBytes += handler.takeOutgoing().bytes.size();
+    }
+    EXPECT_GT(responseBytes, 1000u);
 }
 
 TEST(HandlerHttp3, PerConnectionSessionIsolationPreventsCrosstalk)
@@ -615,7 +650,10 @@ TEST(HandlerHttp3, PerConnectionSessionIsolationPreventsCrosstalk)
     EXPECT_EQ(shpB->dcid, dcidB);
 
     // 验证客户端 A 的流不受客户端 B 影响
-    EXPECT_FALSE(handler.hasOutgoing());
+    while (handler.hasOutgoing())
+    {
+        EXPECT_EQ(handler.takeOutgoing().peer.sin_port, htons(10002));
+    }
 }
 
 TEST(HandlerHttp3, DatagramLifecycleHooks)
@@ -712,12 +750,14 @@ class HookTrackingHttp3Handler : public HandlerHttp3<TrackingHttp3Stream>
 {
 public:
     bool openCalled = false;
-    bool headersCalled = false;
+    bool sharedHeadersCalled = false;
+    bool sharedRequestCalled = false;
     bool dataCalled = false;
     bool endCalled = false;
     bool closeCalled = false;
     uint64_t lastStreamId = 999;
     std::string lastData{};
+    http::Request sharedRequest{};
 
     void onStreamOpen(uint64_t id) noexcept override
     {
@@ -725,9 +765,21 @@ public:
         lastStreamId = id;
     }
 
-    void onStreamHeadersDecoded(uint64_t id, const std::vector<Header> &) noexcept override
+    void onHttpRequestHeaders(uint64_t id, const http::Request &request) noexcept override
     {
-        headersCalled = true;
+        sharedHeadersCalled = true;
+        sharedRequest = request;
+        EXPECT_EQ(id, lastStreamId);
+    }
+
+    void onHttpRequestStream(uint64_t id, http::Request request, http::ResponseSink response) override
+    {
+        sharedRequestCalled = true;
+        sharedRequest = request;
+        http::ResponseHead head;
+        (void)response.begin(std::move(head));
+        (void)response.write(std::move(request.body));
+        (void)response.finish();
         EXPECT_EQ(id, lastStreamId);
     }
 
@@ -750,6 +802,62 @@ public:
         EXPECT_EQ(id, lastStreamId);
     }
 };
+
+class DeferredHttp3Handler : public HandlerHttp3<>
+{
+public:
+    http::ResponseSink deferred{};
+
+    void onHttpRequestStream([[maybe_unused]] uint64_t streamId, [[maybe_unused]] http::Request request,
+                             http::ResponseSink response) override
+    {
+        deferred = std::move(response);
+    }
+};
+
+TEST(HandlerHttp3, DeferredResponseKeepsStreamSlotUntilFinish)
+{
+    DeferredHttp3Handler handler;
+    sockaddr_in peer{};
+    peer.sin_family = AF_INET;
+    peer.sin_port = htons(54323);
+    inet_pton(AF_INET, "127.0.0.1", &peer.sin_addr);
+
+    std::string headerPayload;
+    encodeHeaders(headerPayload, {{":method", "GET"}, {":path", "/deferred"}});
+    std::string request;
+    appendFrame(request, std::to_underlying(FRAME_TYPE::HEADERS), headerPayload);
+    handler.onDatagram(peer, request.data(), request.size());
+
+    EXPECT_EQ(handler.openStreams(), 1u);
+    EXPECT_FALSE(handler.hasOutgoing());
+    http::ResponseHead head;
+    EXPECT_TRUE(handler.deferred.begin(std::move(head)));
+    EXPECT_TRUE(handler.deferred.write("first"));
+    EXPECT_TRUE(handler.deferred.write("-second"));
+    EXPECT_TRUE(handler.deferred.finish());
+    EXPECT_EQ(handler.openStreams(), 0u);
+
+    std::string responseFrames;
+    while (handler.hasOutgoing())
+    {
+        responseFrames.append(handler.takeOutgoing().bytes);
+    }
+    RequestBuffer responseBuffer;
+    [[maybe_unused]] auto appendResult = responseBuffer.append(responseFrames);
+    FrameDecoder decoder;
+    auto headers = decoder.next(responseBuffer);
+    ASSERT_TRUE(headers.has_value() && headers->has_value());
+    EXPECT_EQ((*headers)->type, std::to_underlying(FRAME_TYPE::HEADERS));
+    auto body = decoder.next(responseBuffer);
+    ASSERT_TRUE(body.has_value() && body->has_value());
+    EXPECT_EQ((*body)->type, std::to_underlying(FRAME_TYPE::DATA));
+    EXPECT_EQ((*body)->payload, "first");
+    auto nextBody = decoder.next(responseBuffer);
+    ASSERT_TRUE(nextBody.has_value() && nextBody->has_value());
+    EXPECT_EQ((*nextBody)->type, std::to_underlying(FRAME_TYPE::DATA));
+    EXPECT_EQ((*nextBody)->payload, "-second");
+}
 
 TEST(HandlerHttp3, CustomStreamHandlerAndLifecycleHooksDispatched)
 {
@@ -774,12 +882,17 @@ TEST(HandlerHttp3, CustomStreamHandlerAndLifecycleHooksDispatched)
     handler.onDatagram(peer, frames.data(), frames.size());
 
     EXPECT_TRUE(handler.openCalled);
-    EXPECT_TRUE(handler.headersCalled);
+    EXPECT_TRUE(handler.sharedHeadersCalled);
+    EXPECT_TRUE(handler.sharedRequestCalled);
     EXPECT_TRUE(handler.dataCalled);
     EXPECT_TRUE(handler.endCalled);
     EXPECT_TRUE(handler.closeCalled);
     EXPECT_EQ(handler.lastStreamId, 0u);
     EXPECT_EQ(handler.lastData, "stream-data-bytes");
+    EXPECT_EQ(handler.sharedRequest.majorVersion, 3u);
+    EXPECT_EQ(handler.sharedRequest.method, "POST");
+    EXPECT_EQ(handler.sharedRequest.target, "/hook-test");
+    EXPECT_EQ(handler.sharedRequest.body, "stream-data-bytes");
 
     // 流处理完成后流从表中清除，StreamHandler 归还对象池
     EXPECT_EQ(handler.openStreams(), 0u);
@@ -843,7 +956,7 @@ TEST(QuicPrimitives, FramesAckRttGuardAndHttp3Reuse)
     std::string h3Hdr;
     encodeHeaders(h3Hdr, reqHeaders);
     std::string h3Frames;
-    http::v3::appendFrame(h3Frames, std::to_underlying(FRAME_TYPE::HEADERS), h3Hdr);
+    http3::appendFrame(h3Frames, std::to_underlying(FRAME_TYPE::HEADERS), h3Hdr);
 
     std::string quicPayload;
     appendAckFrame(quicPayload, AckFrame{.largestAcked = 1, .ackDelay = 0, .ackRangeCount = 0, .firstAckRange = 0});

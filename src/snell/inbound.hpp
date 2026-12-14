@@ -1,27 +1,101 @@
 #pragma once
 
-#include "../acceptorManager.hpp"
-#include "snell.hpp"
-#include <memory>
-#include <string>
-#include <utility>
+#include "../handler.hpp"
+#include "protocol.hpp"
 
-namespace mynet
+namespace mynet::handler
 {
 
-    class AcceptorSnell : public Acceptor
+/**
+     * @brief Snell 协议入站状态机处理器
+     */
+    class HandlerInboundSnell : public HandlerInbound
     {
+    private:
+        uint8_t version_{2};
+        std::string psk_{};
+
     public:
-        AcceptorSnell(std::string tag = "snell", std::string host = "0.0.0.0", uint16_t port = 6160,
-                      bool enableSniffing = true)
-            : Acceptor(std::move(tag), "snell", std::move(host), port, enableSniffing)
+        HandlerInboundSnell() noexcept = default;
+        HandlerInboundSnell(uint8_t version, std::string_view psk)
+            : version_(version),
+              psk_(psk)
         {
         }
+        ~HandlerInboundSnell() noexcept override = default;
 
-        [[nodiscard]] std::unique_ptr<Handler> createHandler() override
+        HandlerInboundSnell(const HandlerInboundSnell &) = delete;
+        HandlerInboundSnell &operator=(const HandlerInboundSnell &) = delete;
+        HandlerInboundSnell(HandlerInboundSnell &&) = delete;
+        HandlerInboundSnell &operator=(HandlerInboundSnell &&) = delete;
+
+        void setVersion(uint8_t ver) noexcept { version_ = ver; }
+        void setPsk(std::string_view psk) { psk_ = std::string(psk); }
+
+        void reset() noexcept override { HandlerInbound::reset(); }
+
+        void handle() override
         {
-            return std::make_unique<handler::HandlerInboundSnell>();
+            if (inboundStage() == InboundStage::HANDSHAKE)
+            {
+                if (!processHeader())
+                {
+                    return;
+                }
+            }
+        }
+
+    private:
+        bool processHeader()
+        {
+            // 首部格式：[Version 1B][CMD 1B][Address (SOCKS5)]
+            const size_t avail = requestBytes();
+            if (avail < 2 + 7)
+            {
+                return false;
+            }
+
+            const auto *data = reinterpret_cast<const uint8_t *>(requestBegin());
+            const uint8_t ver = data[0];
+            const uint8_t cmd = data[1];
+
+            if (ver != version_ && version_ != 0)
+            {
+                onParseError("Snell: Version mismatch");
+                setStage(InboundStage::ERROR);
+                setCloseAfterResponse(true);
+                return false;
+            }
+
+            if (cmd == snell::kCmdPing)
+            {
+                static constexpr char kPong[2] = {0x00, 0x00};
+                [[maybe_unused]] auto _ = pushResponse(std::string_view(kPong, 2));
+                requestConsume(2);
+                return true;
+            }
+
+            size_t addrConsumed = 0;
+            std::span<const uint8_t> addrSpan(data + 2, avail - 2);
+            auto target = Address::decodeSocks5(addrSpan, addrConsumed);
+            if (!target.has_value())
+            {
+                return false;
+            }
+
+            const size_t totalHeaderSize = 2 + addrConsumed;
+            command_ = cmd;
+            targetAddress_ = std::move(target);
+            requestConsume(totalHeaderSize);
+
+            setStage(InboundStage::STREAMING);
+            onMessageComplete();
+
+            if (requestCallback_)
+            {
+                requestCallback_(command_, *targetAddress_);
+            }
+            return true;
         }
     };
-
-} // namespace mynet
+} // namespace mynet::handler

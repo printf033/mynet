@@ -1,42 +1,28 @@
 #pragma once
 
-#include "../dialerManager.hpp"
-#include "openvpn.hpp"
-#include <memory>
-#include <string>
-#include <string_view>
-#include <utility>
+#include "../handler.hpp"
+#include "protocol.hpp"
 
-namespace mynet
+namespace mynet::handler
 {
 
-    class DialerOpenVpn : public Dialer
+class HandlerOutboundOpenVpn : public HandlerOutbound
     {
     private:
-        std::string serverHost_{};
-        uint16_t serverPort_{1194};
+        Address target_{};
 
     public:
-        DialerOpenVpn(std::string tag, std::string serverHost, uint16_t serverPort, DialerOptions options = {})
-            : Dialer(std::move(tag), "openvpn", std::move(options)),
-              serverHost_(std::move(serverHost)),
-              serverPort_(serverPort)
+        explicit HandlerOutboundOpenVpn(const Address &target) : target_(target) {}
+
+        void onConnect(int fd) noexcept override
         {
+            HandlerOutbound::onConnect(fd);
+            setStage(OutboundStage::STREAMING);
         }
 
-        [[nodiscard]] std::string_view serverHost() const noexcept override { return serverHost_; }
-        [[nodiscard]] uint16_t serverPort() const noexcept override { return serverPort_; }
-
-        Result<OutboundDialResult> dialForwarder(const Address &target, DialContext ctx = {}) override
+        void handle() override
         {
-            return dialForwarderHelper<handler::HandlerOutboundOpenVpn>(serverHost_, serverPort_, target, ctx);
-        }
-
-        Result<int> dialDatagram(const Address &target) override
-        {
-            (void)target;
-            return std::unexpected(ERR::CONNECT_FAILED);
+            setStage(OutboundStage::STREAMING);
         }
     };
-
-} // namespace mynet
+} // namespace mynet::handler

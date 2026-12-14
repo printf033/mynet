@@ -486,6 +486,7 @@ namespace mynet
         virtual void onEof() noexcept {}
         virtual void onUpgrade() noexcept {}
         virtual void onMessageComplete() noexcept {}
+        virtual void onTimer() noexcept {}
         virtual void onParseError([[maybe_unused]] const char *reason) noexcept
         {
             inboundStage_ = handler::InboundStage::ERROR;

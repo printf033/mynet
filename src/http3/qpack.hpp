@@ -1,12 +1,12 @@
 #pragma once
 
 /**
- * @file handler/http/v3/qpack.hpp
+ * @file http3/qpack.hpp
  * @brief RFC 9204 QPACK 头部压缩静态表与字段编解码器。
  */
 
-#include "../common.hpp"
-#include "../huffman.hpp"
+#include "http/common.hpp"
+#include "http/huffman.hpp"
 #include "frame.hpp"
 #include <array>
 #include <cstddef>
@@ -20,7 +20,7 @@
 
 namespace mynet
 {
-    namespace http::v3
+    namespace http3
     {
         using Header = mynet::http::Header;
 
@@ -464,5 +464,5 @@ namespace mynet
             return result;
         }
 
-    } // namespace http::v3
+    } // namespace http3
 } // namespace mynet

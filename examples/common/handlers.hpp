@@ -10,6 +10,7 @@
  */
 
 #include "connection.hpp"
+#include "http/inbound.hpp"
 #include <cstddef>
 
 namespace mynet::example
@@ -58,6 +59,22 @@ namespace mynet::example
             {
                 sendTo(peer, data, n);
             }
+        }
+    };
+
+    class HttpEchoHandler : public handler::HandlerInboundHttp
+    {
+    public:
+        HttpEchoHandler()
+        {
+            setRequestHandler(
+                [](http::Request request, http::ResponseSink response)
+                {
+                    http::ResponseHead head;
+                    (void)response.begin(std::move(head));
+                    (void)response.write(std::move(request.body));
+                    (void)response.finish();
+                });
         }
     };
 

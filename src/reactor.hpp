@@ -416,7 +416,8 @@ namespace mynet
 
         template <typename... Protocols, typename TupleT, typename HandlerArrayT>
         inline void drainProtocolUdp(Listener &listener, size_t listenerIdx, Handler *externalUdpHandler,
-                                     HandlerArrayT &udpHandlers, TupleT &acceptors)
+                                     HandlerArrayT &udpHandlers, TupleT &acceptors,
+                                     const std::function<void(Handler &)> &configureHandler)
         {
             const int udpFd = listener.fd();
             if (udpFd < 0)
@@ -462,6 +463,7 @@ namespace mynet
                                             if (udpHandlers[idx] != nullptr)
                                             {
                                                 udpHandlers[idx]->onConnect(udpFd);
+                                                configureHandler(*udpHandlers[idx]);
                                             }
                                         }
                                         if (udpHandlers[idx] != nullptr)
@@ -1238,6 +1240,10 @@ namespace mynet
                     reset();
                     return err;
                 }
+                if (externalUdpHandler_ != nullptr)
+                {
+                    externalUdpHandler_->onConnect(udpFd());
+                }
                 Result<> rc = serve(server, reactor);
                 reset();
                 return rc;
@@ -1263,8 +1269,37 @@ namespace mynet
             {
                 Handler *&slot;
                 explicit UdpHandlerGuard(Handler *&s, Handler *h) noexcept : slot(s) { slot = h; }
-                ~UdpHandlerGuard() noexcept { slot = nullptr; }
+                ~UdpHandlerGuard() noexcept
+                {
+                    if (slot != nullptr)
+                    {
+                        slot->notifyExternalClosed();
+                    }
+                    slot = nullptr;
+                }
             } guard(externalUdpHandler_, &handler);
+            if (!handler.hasLoopScheduler())
+            {
+                handler.setLoopScheduler([this](std::function<void()> task) { loop_.queueInLoop(std::move(task)); },
+                                         [this, &handler]() { flushUdpHandler(handler); });
+            }
+            if (udpTimerId_ == 0)
+            {
+                udpTimerId_ = loop_.runEvery(std::chrono::milliseconds(10), [this]
+                {
+                    if (externalUdpHandler_ != nullptr)
+                    {
+                        externalUdpHandler_->onTimer();
+                    }
+                    for (auto &udpHandler : udpHandlers_)
+                    {
+                        if (udpHandler != nullptr)
+                        {
+                            udpHandler->onTimer();
+                        }
+                    }
+                });
+            }
             return runUdp(ip, port, getServerConfig(), reactor);
         }
 
@@ -1368,6 +1403,11 @@ namespace mynet
             {
                 [[maybe_unused]] auto _ = loop_.cancelTimer(idleTimerId_);
                 idleTimerId_ = 0;
+            }
+            if (udpTimerId_ != 0)
+            {
+                [[maybe_unused]] auto _ = loop_.cancelTimer(udpTimerId_);
+                udpTimerId_ = 0;
             }
 
             for (auto &l : listeners_)
@@ -1534,7 +1574,49 @@ namespace mynet
 
         inline void drainUdp(Listener &listener, size_t listenerIdx)
         {
-            detail::drainProtocolUdp<Protocols...>(listener, listenerIdx, externalUdpHandler_, udpHandlers_, acceptors_);
+            detail::drainProtocolUdp<Protocols...>(
+                listener, listenerIdx, externalUdpHandler_, udpHandlers_, acceptors_,
+                [this](Handler &handler)
+                {
+                    if (udpTimerId_ == 0)
+                    {
+                        udpTimerId_ = loop_.runEvery(std::chrono::milliseconds(10), [this]
+                        {
+                            if (externalUdpHandler_ != nullptr)
+                            {
+                                externalUdpHandler_->onTimer();
+                            }
+                            for (auto &udpHandler : udpHandlers_)
+                            {
+                                if (udpHandler != nullptr)
+                                {
+                                    udpHandler->onTimer();
+                                }
+                            }
+                        });
+                    }
+                    if (!handler.hasLoopScheduler())
+                    {
+                        handler.setLoopScheduler(
+                            [this](std::function<void()> task) { loop_.queueInLoop(std::move(task)); },
+                            [this, &handler] { flushUdpHandler(handler); });
+                    }
+                });
+        }
+
+        inline void flushUdpHandler(Handler &handler)
+        {
+            const int fd = handler.fd();
+            if (fd < 0 || !handler.hasOutgoing())
+            {
+                return;
+            }
+            Datagram datagram(fd, /*ownsFd=*/false);
+            while (handler.hasOutgoing())
+            {
+                auto batch = handler.takeAllOutgoing();
+                datagram.sendPackets(batch, sockaddr_in{});
+            }
         }
 
         inline void onConnection(Connection *conn, uint32_t events)
@@ -1627,6 +1709,7 @@ namespace mynet
         EventLoop loop_{};
         std::chrono::seconds idleTimeout_{0};
         uint64_t idleTimerId_{0};
+        uint64_t udpTimerId_{0};
     };
 
 } // namespace mynet

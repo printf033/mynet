@@ -2,11 +2,13 @@
 
 /**
  * @file agentModel.hpp
- * @brief Agent 模型抽象接口、可脚本化 MockModel 与基于 DialerOpenAi 的 OpenAI 兼容模型适配器。
+ * @brief Agent 模型抽象接口与基于 DialerOpenAi 的 OpenAI 兼容模型适配器。
  */
 
 #include "agentTypes.hpp"
-#include "openai/openai.hpp"
+#include "openai/protocol.hpp"
+#include "openai/inbound.hpp"
+#include "openai/dialer.hpp"
 #include "openai/outbound.hpp"
 
 #include <algorithm>
@@ -76,100 +78,6 @@ namespace mynet::agent
         }
     };
 
-    /**
-     * @brief 支持预置多轮响应与分块流式回放的单元测试 Mock 模型
-     */
-    class MockModel final : public Model
-    {
-    public:
-        MockModel() = default;
-        explicit MockModel(std::vector<ChatOutcome> script, std::string modelName = "mock-model")
-            : script_(std::move(script)), modelName_(std::move(modelName))
-        {
-        }
-
-        inline void enqueue(ChatOutcome out) { script_.push_back(std::move(out)); }
-        inline void setDeltaChunkSize(size_t bytes) noexcept { deltaChunkSize_ = std::max<size_t>(1, bytes); }
-
-        [[nodiscard]] std::string_view name() const noexcept override { return modelName_; }
-        [[nodiscard]] size_t calls() const noexcept { return cursor_; }
-        [[nodiscard]] const std::vector<std::vector<Message>> &recorded() const noexcept { return recorded_; }
-        [[nodiscard]] const std::vector<ChatOptions> &recordedOptions() const noexcept { return recordedOpts_; }
-
-        [[nodiscard]] ChatOutcome chat(const std::vector<Message> &messages,
-                                       const std::string &toolsSchemaJson) override
-        {
-            (void)toolsSchemaJson;
-            recorded_.push_back(messages);
-            if (cursor_ >= script_.size())
-            {
-                ChatOutcome err;
-                err.error = "MockModel script exhausted";
-                return err;
-            }
-            return script_[cursor_++];
-        }
-
-        [[nodiscard]] ChatOutcome chatStream(const std::vector<Message> &messages,
-                                             const std::string &toolsSchemaJson,
-                                             const ChatOptions &opts,
-                                             const DeltaFn &onDelta,
-                                             std::stop_token stopToken = {}) override
-        {
-            recordedOpts_.push_back(opts);
-            if (stopToken.stop_requested())
-            {
-                ChatOutcome out;
-                out.error = "request cancelled";
-                return out;
-            }
-            ChatOutcome out = chat(messages, toolsSchemaJson);
-            if (onDelta && out.ok() && opts.stream)
-            {
-                if (!out.reasoning.empty())
-                {
-                    openai::StreamDelta d;
-                    d.reasoning = out.reasoning;
-                    onDelta(d);
-                }
-                for (size_t pos = 0; pos < out.text.size(); pos += deltaChunkSize_)
-                {
-                    if (stopToken.stop_requested())
-                    {
-                        ChatOutcome cancelOut;
-                        cancelOut.error = "request cancelled";
-                        return cancelOut;
-                    }
-                    openai::StreamDelta d;
-                    d.text = out.text.substr(pos, deltaChunkSize_);
-                    onDelta(d);
-                }
-                openai::StreamDelta fin;
-                fin.finishReason = out.finishReason;
-                fin.usage = out.usage;
-                onDelta(fin);
-            }
-            else if (onDelta && out.ok())
-            {
-                openai::StreamDelta d;
-                d.reasoning = out.reasoning;
-                d.text = out.text;
-                d.finishReason = out.finishReason;
-                d.usage = out.usage;
-                onDelta(d);
-            }
-            return out;
-        }
-
-    private:
-        std::vector<ChatOutcome> script_{};
-        std::string modelName_{"mock-model"};
-        size_t cursor_{0};
-        size_t deltaChunkSize_{8};
-        std::vector<std::vector<Message>> recorded_{};
-        std::vector<ChatOptions> recordedOpts_{};
-    };
-
     class OpenAiModel final : public Model
     {
     public:
@@ -220,7 +128,7 @@ namespace mynet::agent
 
         [[nodiscard]] const std::shared_ptr<DialerOpenAi> &dialer() const noexcept { return dialer_; }
 
-        inline void setLoopHooks(http::ClientLoopHooks hooks)
+        inline void setLoopHooks(handler::HandlerOutboundHttp::ClientLoopHooks hooks)
         {
             if (dialer_ != nullptr)
             {

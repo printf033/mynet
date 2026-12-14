@@ -1,31 +1,30 @@
 #pragma once
 
-#include "../acceptorManager.hpp"
-#include "cloudflared.hpp"
-#include <memory>
-#include <string>
-#include <utility>
+#include "../handler.hpp"
+#include "protocol.hpp"
 
-namespace mynet
+namespace mynet::handler
 {
 
-    class AcceptorCloudflared : public Acceptor
+class HandlerInboundCloudflared : public HandlerInbound
     {
     private:
         std::string token_{};
 
     public:
-        AcceptorCloudflared(std::string tag = "cloudflared", std::string host = "127.0.0.1", uint16_t port = 0,
-                            std::string token = "", bool enableSniffing = true)
-            : Acceptor(std::move(tag), "cloudflared", std::move(host), port, enableSniffing),
-              token_(std::move(token))
-        {
-        }
+        explicit HandlerInboundCloudflared(std::string token = "") : token_(std::move(token)) {}
 
-        [[nodiscard]] std::unique_ptr<Handler> createHandler() override
+        void handle() override
         {
-            return std::make_unique<handler::HandlerInboundCloudflared>(token_);
+            if (inboundStage() == InboundStage::STREAMING)
+                return;
+            if (requestBytes() < 4)
+                return;
+            targetAddress_ = Address::fromIPv4(htonl(INADDR_LOOPBACK), 0);
+            setStage(InboundStage::STREAMING);
+            onMessageComplete();
+            if (requestCallback_)
+                requestCallback_(0x01, *targetAddress_);
         }
     };
-
-} // namespace mynet
+} // namespace mynet::handler

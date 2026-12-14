@@ -1,31 +1,36 @@
 #pragma once
 
-#include "../acceptorManager.hpp"
-#include "wireguard.hpp"
-#include <memory>
-#include <string>
-#include <utility>
+#include "../handler.hpp"
+#include "protocol.hpp"
 
-namespace mynet
+namespace mynet::handler
 {
 
-    class AcceptorWireGuard : public Acceptor
+class HandlerInboundWireGuard : public HandlerInbound
     {
     private:
         std::string privateKey_{};
 
     public:
-        AcceptorWireGuard(std::string tag = "wireguard", std::string host = "0.0.0.0", uint16_t port = 51820,
-                          std::string privateKey = "", bool enableSniffing = false)
-            : Acceptor(std::move(tag), "wireguard", std::move(host), port, enableSniffing),
-              privateKey_(std::move(privateKey))
-        {
-        }
+        explicit HandlerInboundWireGuard(std::string privateKey = "") : privateKey_(std::move(privateKey)) {}
 
-        [[nodiscard]] std::unique_ptr<Handler> createHandler() override
+        void handle() override
         {
-            return std::make_unique<handler::HandlerInboundWireGuard>(privateKey_);
+            if (inboundStage() == InboundStage::STREAMING)
+                return;
+            if (requestBytes() < 4)
+                return;
+            const auto *data = reinterpret_cast<const uint8_t *>(requestBegin());
+            if (data[0] < wireguard::kMsgInitiation || data[0] > wireguard::kMsgTransportData)
+            {
+                setStage(InboundStage::ERROR);
+                return;
+            }
+            targetAddress_ = Address::fromIPv4(htonl(INADDR_LOOPBACK), 0);
+            setStage(InboundStage::STREAMING);
+            onMessageComplete();
+            if (requestCallback_)
+                requestCallback_(data[0], *targetAddress_);
         }
     };
-
-} // namespace mynet
+} // namespace mynet::handler

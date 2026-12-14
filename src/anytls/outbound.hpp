@@ -1,46 +1,65 @@
 #pragma once
 
-#include "../dialerManager.hpp"
-#include "anytls.hpp"
-#include <memory>
-#include <string>
-#include <string_view>
-#include <utility>
+#include "../handler.hpp"
+#include "protocol.hpp"
 
-namespace mynet
+namespace mynet::handler
 {
 
-    class DialerAnyTls : public Dialer
+class HandlerOutboundAnyTls : public HandlerOutbound
     {
     private:
-        std::string serverHost_{};
-        uint16_t serverPort_{443};
-        std::string password_{};
+        std::array<uint8_t, 32> passwordHash_{};
+        Address target_{};
+        bool sentHeader_{false};
 
     public:
-        DialerAnyTls(std::string tag, std::string serverHost, uint16_t serverPort, std::string password = "",
-                     DialerOptions options = {})
-            : Dialer(std::move(tag), "anytls", std::move(options)),
-              serverHost_(std::move(serverHost)),
-              serverPort_(serverPort),
-              password_(std::move(password))
+        HandlerOutboundAnyTls(std::string_view password, const Address &target) : target_(target)
         {
+            if (auto h = digest::sha256(std::span<const uint8_t>(
+                    reinterpret_cast<const uint8_t *>(password.data()), password.size()));
+                h.has_value())
+            {
+                passwordHash_ = *h;
+            }
         }
 
-        [[nodiscard]] std::string_view serverHost() const noexcept override { return serverHost_; }
-        [[nodiscard]] uint16_t serverPort() const noexcept override { return serverPort_; }
-
-        Result<OutboundDialResult> dialForwarder(const Address &target, DialContext ctx = {}) override
+        void reset() noexcept override
         {
-            return dialForwarderHelper<handler::HandlerOutboundAnyTls>(serverHost_, serverPort_, target, ctx,
-                                                                       password_);
+            HandlerOutbound::reset();
+            sentHeader_ = false;
         }
 
-        Result<int> dialDatagram(const Address &target) override
+        void onConnect(int fd) noexcept override
         {
-            (void)target;
-            return std::unexpected(ERR::CONNECT_FAILED);
+            HandlerOutbound::onConnect(fd);
+            if (!sentHeader_)
+            {
+                sentHeader_ = true;
+                std::string pkt;
+                pkt.append(reinterpret_cast<const char *>(passwordHash_.data()), 32);
+                pkt.push_back(0x00);
+                pkt.push_back(0x00); // padding len = 0
+                std::vector<uint8_t> addr;
+                target_.encodeSocks5(addr);
+                const uint32_t sid = 1;
+                const uint16_t dlen = static_cast<uint16_t>(addr.size());
+                pkt.push_back(static_cast<char>(anytls::kCmdSyn));
+                pkt.push_back(static_cast<char>((sid >> 24) & 0xff));
+                pkt.push_back(static_cast<char>((sid >> 16) & 0xff));
+                pkt.push_back(static_cast<char>((sid >> 8) & 0xff));
+                pkt.push_back(static_cast<char>(sid & 0xff));
+                pkt.push_back(static_cast<char>((dlen >> 8) & 0xff));
+                pkt.push_back(static_cast<char>(dlen & 0xff));
+                pkt.append(reinterpret_cast<const char *>(addr.data()), addr.size());
+                [[maybe_unused]] auto _ = pushResponse(pkt);
+                setStage(OutboundStage::STREAMING);
+            }
+        }
+
+        void handle() override
+        {
+            setStage(OutboundStage::STREAMING);
         }
     };
-
-} // namespace mynet
+} // namespace mynet::handler

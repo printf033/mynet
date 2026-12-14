@@ -15,7 +15,7 @@
 
 #include "config/log.hpp"
 #include "connection.hpp"
-#include "http/v2/handler.hpp"
+#include "http2/handler.hpp"
 #include <cstdint>
 #include <string_view>
 #include <vector>
@@ -35,32 +35,23 @@ namespace mynet::example
     /**
      * @brief HTTP/2 回显服务：200 + 请求体
      */
-    class Http2EchoHandler : public HandlerHttp2<Http2BufferedHandler>
+    class Http2EchoHandler : public http2::HandlerHttp2<Http2BufferedHandler>
     {
     public:
-        void onStreamHeadersDecoded(uint32_t id, const std::vector<http::v2::Header> &headers) noexcept override
+        Http2EchoHandler()
         {
-            for (const auto &header : headers)
-            {
-                if (header.name == ":path")
-                {
-                    LOG_DEBUG("HandlerHttp2: stream {} requested {}", id, header.value);
-                }
-            }
+            setRequestHandler([](http::Request request, http::ResponseSink response) {
+                http::ResponseHead head;
+                head.headers.push_back({"content-type", "text/plain; charset=utf-8"});
+                (void)response.begin(std::move(head));
+                (void)response.write(std::move(request.body));
+                (void)response.finish();
+            });
         }
 
-        void onStreamEnd(uint32_t id) noexcept override
+        void onHttpRequestHeaders(uint32_t id, const http::Request &request) noexcept override
         {
-            const Stream *stream = streamHandler(id);
-            const std::string_view body = stream == nullptr
-                                              ? std::string_view{}
-                                              : std::string_view(stream->requestBegin(), stream->requestBytes());
-            const http::v2::Header extra[] = {{"content-type", "text/plain; charset=utf-8"}};
-            if (!sendResponse(id, 200, body, extra)) [[unlikely]]
-            {
-                // 响应首部超出对端宣告的上限、或流已不在表中：明确记录而不是静默丢响应
-                LOG_WARN("HandlerHttp2: stream {} response could not be sent", id);
-            }
+            LOG_DEBUG("HandlerHttp2: stream {} requested {}", id, request.target);
         }
     };
 } // namespace mynet::example

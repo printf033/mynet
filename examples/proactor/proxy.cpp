@@ -2,7 +2,9 @@
 #include "config/log.hpp"
 #include "error.hpp"
 #include "proactor.hpp"
-#include "socks/socks5.hpp"
+#include "socks/socks5_protocol.hpp"
+#include "socks/inbound.hpp"
+#include "socks/outbound.hpp"
 #include <string>
 #include <string_view>
 

@@ -2,8 +2,8 @@
 #include "config/tls.hpp"
 #include "connection.hpp"
 #include "dialer.hpp"
-#include "socks/inbound.hpp"
-#include "socks/outbound.hpp"
+#include "socks/acceptor.hpp"
+#include "socks/dialer.hpp"
 #include "tls/transport.hpp"
 #include "websocket/websocket.hpp"
 #include <filesystem>

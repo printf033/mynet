@@ -18,22 +18,16 @@
  */
 
 #include "../config/log.hpp"
-#include "../connection.hpp"
 #include "../core.hpp"
 #include "../http/common.hpp"
-#include "../http/v1/handler.hpp"
-#include <arpa/inet.h>
-#include <atomic>
+#include "../acceptor.hpp"
+#include "../http/inbound.hpp"
+#include <chrono>
 #include <cstdint>
-#include <cstring>
-#include <fcntl.h>
+#include <functional>
 #include <memory>
-#include <netinet/in.h>
 #include <string>
 #include <string_view>
-#include <sys/socket.h>
-#include <thread>
-#include <unistd.h>
 #include <vector>
 
 namespace mynet::clash
@@ -44,299 +38,132 @@ namespace mynet::clash
     {
     private:
         CoreT *core_{nullptr};
-        std::string listenHost_{"127.0.0.1"};
-        uint16_t listenPort_{9090};
         std::string secret_{};
-        Listener socket_{};
-        std::atomic<bool> running_{false};
-        std::unique_ptr<std::thread> workerThread_{nullptr};
+        std::function<bool()> reloadHandler_{nullptr};
 
     public:
-        explicit Controller(CoreT *core, std::string host = "127.0.0.1", uint16_t port = 9090,
-                            std::string secret = "")
-            : core_(core),
-              listenHost_(std::move(host)),
-              listenPort_(port),
-              secret_(std::move(secret))
-        {
-        }
+        explicit Controller(CoreT *core, std::string secret = "") : core_(core), secret_(std::move(secret)) {}
 
         explicit Controller(CoreT *core, const ControllerConfig &cfg)
-            : Controller(core, cfg.host, cfg.port, cfg.secret)
+            : Controller(core, cfg.secret)
         {
         }
-
-        ~Controller() { stop(); }
 
         Controller(const Controller &) = delete;
         Controller &operator=(const Controller &) = delete;
         Controller(Controller &&) = delete;
         Controller &operator=(Controller &&) = delete;
 
-        [[nodiscard]] inline int listenFd() const noexcept { return socket_.fd(); }
-        [[nodiscard]] inline bool isRunning() const noexcept { return running_.load(std::memory_order_acquire); }
-        [[nodiscard]] inline const std::string &host() const noexcept { return listenHost_; }
-        [[nodiscard]] inline uint16_t port() const noexcept { return listenPort_; }
+        void setReloadHandler(std::function<bool()> handler) { reloadHandler_ = std::move(handler); }
 
-        Result<> listen()
+        void handleRequest(http::Request request, http::ResponseSink sink)
         {
-            if (socket_.valid())
-                return {};
-
-            auto res = socket_.listenTcp(listenHost_.c_str(), listenPort_, 128);
-            if (!res)
-            {
-                return std::unexpected(res.error());
-            }
-
-            if (listenPort_ == 0)
-            {
-                listenPort_ = ntohs(socket_.addr().sin_port);
-            }
-
-            running_.store(true, std::memory_order_release);
-            return {};
-        }
-
-        void stop()
-        {
-            if (!running_.exchange(false, std::memory_order_acq_rel))
-            {
-                return;
-            }
-
-            socket_.reset();
-
-            if (workerThread_ != nullptr && workerThread_->joinable())
-            {
-                workerThread_->join();
-                workerThread_.reset();
-            }
-        }
-
-        Result<> startBackground()
-        {
-            if (auto res = listen(); !res)
-            {
-                return res;
-            }
-
-            workerThread_ = std::make_unique<std::thread>(
-                [this]()
-                {
-                    while (running_.load(std::memory_order_relaxed))
-                    {
-                        auto accRes = socket_.accept();
-                        if (!accRes)
-                        {
-                            if (errno == EAGAIN || errno == EWOULDBLOCK)
-                            {
-                                std::this_thread::sleep_for(std::chrono::milliseconds(20));
-                                continue;
-                            }
-                            if (errno == EINTR)
-                                continue;
-                            break;
-                        }
-
-                        handleClient(accRes->first);
-                    }
-                });
-
-            return {};
-        }
-
-        void handleClient(int clientFd)
-        {
-            timeval tv{2, 0};
-            ::setsockopt(clientFd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
-            HttpRequestParser parser;
-            char buf[8192];
-            while (!parser.completed() && !parser.parseError())
-            {
-                const ssize_t n = ::recv(clientFd, buf, sizeof(buf), 0);
-                if (n <= 0)
-                {
-                    break;
-                }
-                if (!parser.appendRequest(buf, n))
-                {
-                    sendHttpResponse(clientFd, parser, 413, "text/plain", "Payload Too Large");
-                    ::close(clientFd);
-                    return;
-                }
-                parser.handle();
-            }
-
-            if (parser.parseError() || !parser.completed())
-            {
-                sendHttpResponse(clientFd, parser, 400, "text/plain", "Bad Request");
-                ::close(clientFd);
-                return;
-            }
-
-            const std::string_view method = parser.methodName() != nullptr ? parser.methodName() : "";
-            const std::string_view fullPath = parser.url();
-
-            // 分离路径与查询参数
+            std::string_view fullPath = request.target;
             std::string_view path = fullPath;
-            std::string_view query = "";
-            if (auto qPos = fullPath.find('?'); qPos != std::string_view::npos)
+            std::string_view query;
+            if (const size_t qPos = fullPath.find('?'); qPos != std::string_view::npos)
             {
                 path = fullPath.substr(0, qPos);
                 query = fullPath.substr(qPos + 1);
             }
 
-            // CORS 预检请求 (OPTIONS)
-            if (method == http::method::kOptions)
+            auto respond = [&sink, &request](int status, std::string_view contentType, std::string body) {
+                http::ResponseHead head;
+                head.statusCode = status;
+                head.keepAlive = request.keepAlive;
+                head.headers = {
+                    {"Content-Type", std::string(contentType)},
+                    {"Access-Control-Allow-Origin", "*"},
+                    {"Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS"},
+                    {"Access-Control-Allow-Headers", "Content-Type, Authorization"},
+                    {"Access-Control-Max-Age", "86400"},
+                };
+                (void)sink.begin(std::move(head));
+                if (!body.empty())
+                {
+                    (void)sink.write(std::move(body));
+                }
+                (void)sink.finish();
+            };
+
+            if (request.method == http::method::kOptions)
             {
-                sendHttpResponse(clientFd, parser, 204, "text/plain", "");
-                ::close(clientFd);
+                respond(204, "text/plain", {});
                 return;
             }
-
-            // Clash API Bearer Secret 鉴权
             if (!secret_.empty())
             {
-                const std::string_view auth = parser.headerValue("Authorization");
+                const std::string_view auth = http::findHeader(request.headers, "authorization").value_or("");
                 constexpr std::string_view kBearerPrefix = "Bearer ";
                 if (!auth.starts_with(kBearerPrefix) || auth.substr(kBearerPrefix.size()) != secret_)
                 {
-                    sendHttpResponse(clientFd, parser, 401, "application/json", R"({"error":"Unauthorized"})");
-                    ::close(clientFd);
+                    respond(401, "application/json", R"({"error":"Unauthorized"})");
                     return;
                 }
             }
-
-            const std::string_view body = parser.body();
-
-            // 路由调度
             if (path == "/version")
-            {
-                sendHttpResponse(clientFd, parser, 200, "application/json", handleVersion());
-            }
+                respond(200, "application/json", handleVersion());
             else if (path == "/configs")
+                respond(200, "application/json", handleConfigs());
+            else if (path == "/reload" && request.method == http::method::kPost)
             {
-                sendHttpResponse(clientFd, parser, 200, "application/json", handleConfigs());
+                if (!reloadHandler_)
+                    respond(501, "application/json", R"({"error":"Reload handler not configured"})");
+                else if (reloadHandler_())
+                    respond(200, "application/json", R"({"status":"reloaded"})");
+                else
+                    respond(500, "application/json", R"({"error":"Configuration reload failed"})");
             }
             else if (path == "/traffic")
-            {
-                sendHttpResponse(clientFd, parser, 200, "application/json", handleTraffic());
-            }
+                respond(200, "application/json", handleTraffic());
             else if (path == "/rules")
-            {
-                sendHttpResponse(clientFd, parser, 200, "application/json", handleRules());
-            }
+                respond(200, "application/json", handleRules());
             else if (path == "/proxies")
-            {
-                sendHttpResponse(clientFd, parser, 200, "application/json", handleProxies());
-            }
+                respond(200, "application/json", handleProxies());
             else if (path.starts_with("/proxies/"))
             {
-                std::string_view sub = path.substr(9); // 去除 "/proxies/"
+                const std::string_view sub = path.substr(9);
                 if (sub.ends_with("/delay"))
                 {
-                    std::string nodeName(sub.substr(0, sub.size() - 6));
-                    sendHttpResponse(clientFd, parser, 200, "application/json", handleProxyDelay(nodeName, query));
+                    const std::string name(sub.substr(0, sub.size() - 6));
+                    respond(200, "application/json", handleProxyDelay(name, query));
                 }
-                else if (method == http::method::kPut)
+                else if (request.method == http::method::kPut)
                 {
-                    std::string nodeName(sub);
-                    if (handleSelectProxy(nodeName, body))
-                    {
-                        sendHttpResponse(clientFd, parser, 204, "application/json", "");
-                    }
+                    if (handleSelectProxy(std::string(sub), request.body))
+                        respond(204, "application/json", {});
                     else
-                    {
-                        sendHttpResponse(clientFd, parser, 400, "application/json",
-                                         R"({"error":"Invalid proxy or candidate"})");
-                    }
+                        respond(400, "application/json", R"({"error":"Invalid proxy or candidate"})");
                 }
                 else
-                {
-                    std::string nodeName(sub);
-                    sendHttpResponse(clientFd, parser, 200, "application/json", handleSingleProxy(nodeName));
-                }
+                    respond(200, "application/json", handleSingleProxy(std::string(sub)));
             }
             else if (path == "/connections")
-            {
-                sendHttpResponse(clientFd, parser, 200, "application/json", handleConnections());
-            }
+                respond(200, "application/json", handleConnections());
             else if (path == "/agents")
-            {
-                sendHttpResponse(clientFd, parser, 200, "application/json", handleAgents());
-            }
+                respond(200, "application/json", handleAgents());
             else if (path == "/agent/sessions")
-            {
-                sendHttpResponse(clientFd, parser, 200, "application/json", handleAgentSessions());
-            }
+                respond(200, "application/json", handleAgentSessions());
             else if (path == "/agent/events")
             {
-                const std::string_view accept = parser.headerValue("Accept");
+                const std::string_view accept = http::findHeader(request.headers, "accept").value_or("");
                 if (accept.find("text/event-stream") != std::string_view::npos ||
                     query.find("stream=true") != std::string_view::npos)
                 {
-                    streamAgentEventsSse(clientFd, query);
+                    streamAgentEventsSse(query, std::move(sink));
                 }
                 else
-                {
-                    sendHttpResponse(clientFd, parser, 200, "application/json", handleAgentEvents(query));
-                }
+                    respond(200, "application/json", handleAgentEvents(query));
             }
+            else if (path == "/v1/models" && request.method == http::method::kGet)
+                respond(200, "application/json", handleV1Models());
+            else if (path == "/v1/chat/completions" && request.method == http::method::kPost)
+                handleV1ChatCompletions(request.body, request.keepAlive, std::move(sink));
             else
-            {
-                sendHttpResponse(clientFd, parser, 404, "application/json", R"({"error":"Not Found"})");
-            }
-
-            ::close(clientFd);
+                respond(404, "application/json", R"({"error":"Not Found"})");
         }
 
     private:
-        class HttpRequestParser final : public http::v1::HandlerHttp<http::v1::HTTP_MODE::REQUEST>
-        {
-        private:
-            bool completed_{false};
-            bool parseError_{false};
-
-        public:
-            [[nodiscard]] bool completed() const noexcept { return completed_; }
-            [[nodiscard]] bool parseError() const noexcept { return parseError_; }
-
-            void onMessageComplete() noexcept override { completed_ = true; }
-            void onParseError([[maybe_unused]] const char *reason) noexcept override { parseError_ = true; }
-        };
-
-        static void sendHttpResponse(int fd, HttpRequestParser &parser, int code, std::string_view contentType,
-                                     std::string_view body)
-        {
-            std::vector<std::pair<std::string, std::string>> headers = {
-                {"Content-Type", std::string(contentType)},
-                {"Access-Control-Allow-Origin", "*"},
-                {"Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS"},
-                {"Access-Control-Allow-Headers", "Content-Type, Authorization"},
-                {"Access-Control-Max-Age", "86400"},
-            };
-            if (!parser.sendResponse(code, "", headers, body))
-            {
-                return;
-            }
-            while (parser.hasResponse())
-            {
-                std::string chunk = parser.takeResponse();
-                size_t sent = 0;
-                while (sent < chunk.size())
-                {
-                    const ssize_t w = ::send(fd, chunk.data() + sent, chunk.size() - sent, MSG_NOSIGNAL);
-                    if (w <= 0)
-                    {
-                        return;
-                    }
-                    sent += static_cast<size_t>(w);
-                }
-            }
-        }
-
         [[nodiscard]] std::string handleVersion() const { return R"({"version":"1.0.0","premium":false})"; }
 
         [[nodiscard]] std::string handleConfigs() const
@@ -612,6 +439,142 @@ namespace mynet::clash
             return core_->agentGroup()->snapshotRunsJson();
         }
 
+        [[nodiscard]] std::string handleV1Models() const
+        {
+            std::vector<std::string> models;
+            if (core_ != nullptr && core_->agentGroup() != nullptr && core_->agentGroup()->enabled())
+            {
+                models = core_->agentGroup()->listModelIds();
+            }
+            std::string body = R"({"object":"list","data":[)";
+            for (size_t i = 0; i < models.size(); ++i)
+            {
+                if (i != 0)
+                    body.push_back(',');
+                body += R"({"id":")" + models[i] + R"(","object":"model","created":0,"owned_by":"mynet")";
+                if (core_ != nullptr && core_->agentGroup() != nullptr)
+                {
+                    const size_t contextWindow =
+                        core_->agentGroup()->modelContextWindow(models[i]);
+                    if (contextWindow > 0)
+                    {
+                        body += R"(,"context_window":)" + std::to_string(contextWindow);
+                    }
+                }
+                body.push_back('}');
+            }
+            body += "]}";
+            return body;
+        }
+
+        void handleV1ChatCompletions(std::string_view body, bool keepAlive, http::ResponseSink responseSink)
+        {
+            auto parsed = mynet::json::parse(body);
+            if (!parsed.has_value() || !parsed->isObject())
+            {
+                sendJsonResponse(responseSink, keepAlive, 400,
+                                 openai::renderErrorJson("invalid JSON request body", "invalid_request_error"));
+                return;
+            }
+
+            auto reqRes = openai::parseChatRequestJson(*parsed);
+            if (!reqRes.has_value())
+            {
+                sendJsonResponse(responseSink, keepAlive, 400,
+                                 openai::renderErrorJson(reqRes.error(), "invalid_request_error"));
+                return;
+            }
+
+            const auto &req = *reqRes;
+            if (core_ == nullptr || core_->agentGroup() == nullptr ||
+                !core_->agentGroup()->canHandleRequest("", req.model))
+            {
+                sendJsonResponse(responseSink, keepAlive, 503,
+                                 openai::renderErrorJson("no active agent or route available", "service_unavailable"));
+                return;
+            }
+
+            auto ctrl = std::make_shared<handler::OpenAiResponseSink::ControlBlock>();
+            ctrl->keepAlive = keepAlive;
+            ctrl->responseSink = std::move(responseSink);
+            core_->agentGroup()->handleOpenAiRequest("", req, handler::OpenAiResponseSink(ctrl));
+        }
+
+        static void sendJsonResponse(const http::ResponseSink &sink, bool keepAlive, int status, std::string body)
+        {
+            http::ResponseHead head;
+            head.statusCode = status;
+            head.keepAlive = keepAlive;
+            head.headers.push_back({"content-type", "application/json"});
+            (void)sink.begin(std::move(head));
+            (void)sink.write(std::move(body));
+            (void)sink.finish();
+        }
+
+        void streamAgentEventsSse(std::string_view query, http::ResponseSink sink)
+        {
+            http::ResponseHead head;
+            head.headers = {{"Content-Type", "text/event-stream"}, {"Cache-Control", "no-cache"},
+                            {"Access-Control-Allow-Origin", "*"}};
+            (void)sink.begin(std::move(head));
+
+            struct PollState
+            {
+                CoreT *core{nullptr};
+                http::ResponseSink sink{};
+                uint64_t cursor{0};
+                size_t iterations{0};
+                bool once{false};
+            };
+            auto state = std::make_shared<PollState>();
+            state->core = core_;
+            state->sink = std::move(sink);
+            state->cursor = parseSinceQuery(query);
+            state->once = query.find("once=true") != std::string_view::npos;
+
+            auto poll = std::make_shared<std::function<void()>>();
+            *poll = [state, poll]() {
+                if (state->core == nullptr || state->core->agentGroup() == nullptr || state->iterations++ >= 50)
+                {
+                    (void)state->sink.finish();
+                    *poll = {};
+                    return;
+                }
+                const std::string snapshot = state->core->agentGroup()->snapshotEventsJson(state->cursor);
+                auto parsed = json::parse(snapshot);
+                if (!parsed.has_value())
+                {
+                    LOG_WARN("Controller: failed to parse agent event snapshot for SSE");
+                }
+                else
+                {
+                    const uint64_t latest =
+                        static_cast<uint64_t>(std::max<int64_t>(0, (*parsed)["latestSeq"].asInt(0)));
+                    if (latest > state->cursor)
+                    {
+                        state->cursor = latest;
+                        if (!state->sink.write("data: " + snapshot + "\n\n"))
+                        {
+                            *poll = {};
+                            return;
+                        }
+                        if (state->once)
+                        {
+                            (void)state->sink.finish();
+                            *poll = {};
+                            return;
+                        }
+                    }
+                }
+                const auto callback = *poll;
+                (void)state->core->engine().loop().runAfter(std::chrono::milliseconds(50),
+                                                             [callback] { callback(); });
+            };
+            const auto initialPoll = *poll;
+            initialPoll();
+        }
+
+
         [[nodiscard]] static inline uint64_t parseSinceQuery(std::string_view query) noexcept
         {
             const size_t pos = query.find("since=");
@@ -636,44 +599,51 @@ namespace mynet::clash
             return core_->agentGroup()->snapshotEventsJson(parseSinceQuery(query));
         }
 
-        void streamAgentEventsSse(int clientFd, std::string_view query) const
+    };
+
+    template <typename CoreT = Core<>>
+    class AcceptorController final : public Acceptor
+    {
+    private:
+        std::shared_ptr<Controller<CoreT>> controller_{};
+
+    public:
+        AcceptorController(std::shared_ptr<Controller<CoreT>> controller, std::string host = "127.0.0.1",
+                           uint16_t port = 9090)
+            : Acceptor("controller", "controller", std::move(host), port, false),
+              controller_(std::move(controller))
         {
-            std::string head = "HTTP/1.1 200 OK\r\n"
-                               "Content-Type: text/event-stream\r\n"
-                               "Cache-Control: no-cache\r\n"
-                               "Access-Control-Allow-Origin: *\r\n"
-                               "Connection: close\r\n\r\n";
-            if (::send(clientFd, head.data(), head.size(), MSG_NOSIGNAL) <= 0)
+        }
+
+        [[nodiscard]] bool match(std::span<const uint8_t> initialBytes) const noexcept override
+        {
+            if (initialBytes.empty())
             {
-                return;
+                return false;
             }
-            if (core_ == nullptr || core_->agentGroup() == nullptr)
-            {
-                return;
-            }
-            uint64_t cursor = parseSinceQuery(query);
-            for (int iter = 0; iter < 50 && running_.load(std::memory_order_acquire); ++iter)
-            {
-                const std::string snap = core_->agentGroup()->snapshotEventsJson(cursor);
-                if (auto parsed = json::parse(snap); parsed.has_value())
-                {
-                    const uint64_t latest = static_cast<uint64_t>(std::max<int64_t>(0, (*parsed)["latestSeq"].asInt(0)));
-                    if (latest > cursor)
+            const std::string_view bytes(reinterpret_cast<const char *>(initialBytes.data()), initialBytes.size());
+            return bytes.starts_with("GET /") || bytes.starts_with("POST /") || bytes.starts_with("PUT /") ||
+                   bytes.starts_with("DELETE /") || bytes.starts_with("OPTIONS /");
+        }
+
+        [[nodiscard]] std::unique_ptr<Handler> createHandler() override
+        {
+            auto controller = controller_;
+            return std::make_unique<handler::HandlerInboundHttp>(
+                [controller = std::move(controller)](http::Request request, http::ResponseSink response) {
+                    if (controller)
                     {
-                        cursor = latest;
-                        std::string frame = "data: " + snap + "\n\n";
-                        if (::send(clientFd, frame.data(), frame.size(), MSG_NOSIGNAL) <= 0)
-                        {
-                            return;
-                        }
-                        if (query.find("once=true") != std::string_view::npos)
-                        {
-                            return;
-                        }
+                        controller->handleRequest(std::move(request), std::move(response));
                     }
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            }
+                    else
+                    {
+                        http::ResponseHead head;
+                        head.statusCode = 503;
+                        head.keepAlive = false;
+                        (void)response.begin(std::move(head));
+                        (void)response.finish();
+                    }
+                });
         }
     };
 

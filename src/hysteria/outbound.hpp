@@ -1,46 +1,66 @@
 #pragma once
 
-#include "../dialerManager.hpp"
-#include "hysteria.hpp"
-#include <memory>
-#include <string>
-#include <string_view>
-#include <utility>
+#include "../handler.hpp"
+#include "protocol.hpp"
 
-namespace mynet
+namespace mynet::handler
 {
 
-    class DialerHysteria : public Dialer
+class HandlerOutboundHysteria : public HandlerOutbound
     {
     private:
-        std::string serverHost_{};
-        uint16_t serverPort_{443};
         std::string authStr_{};
+        Address target_{};
+        bool sent_{false};
 
     public:
-        DialerHysteria(std::string tag, std::string serverHost, uint16_t serverPort, std::string authStr = "",
-                       DialerOptions options = {})
-            : Dialer(std::move(tag), "hysteria", std::move(options)),
-              serverHost_(std::move(serverHost)),
-              serverPort_(serverPort),
-              authStr_(std::move(authStr))
+        HandlerOutboundHysteria(std::string authStr, const Address &target)
+            : authStr_(std::move(authStr)), target_(target)
         {
         }
 
-        [[nodiscard]] std::string_view serverHost() const noexcept override { return serverHost_; }
-        [[nodiscard]] uint16_t serverPort() const noexcept override { return serverPort_; }
-
-        Result<OutboundDialResult> dialForwarder(const Address &target, DialContext ctx = {}) override
+        void reset() noexcept override
         {
-            return dialForwarderHelper<handler::HandlerOutboundHysteria>(serverHost_, serverPort_, target, ctx,
-                                                                         authStr_);
+            HandlerOutbound::reset();
+            sent_ = false;
         }
 
-        Result<int> dialDatagram(const Address &target) override
+        void onConnect(int fd) noexcept override
         {
-            (void)target;
-            return std::unexpected(ERR::CONNECT_FAILED);
+            HandlerOutbound::onConnect(fd);
+            if (!sent_)
+            {
+                sent_ = true;
+                std::string host = target_.toString();
+                if (const size_t colon = host.rfind(':'); colon != std::string::npos)
+                    host.resize(colon);
+                const uint16_t port = target_.port;
+                const uint16_t hlen = static_cast<uint16_t>(host.size());
+                std::string req;
+                req.push_back(0x00); // TCP
+                req.push_back(static_cast<char>((hlen >> 8) & 0xff));
+                req.push_back(static_cast<char>(hlen & 0xff));
+                req.append(host);
+                req.push_back(static_cast<char>((port >> 8) & 0xff));
+                req.push_back(static_cast<char>(port & 0xff));
+                [[maybe_unused]] auto _ = pushResponse(req);
+            }
+        }
+
+        void handle() override
+        {
+            if (outboundStage() == OutboundStage::STREAMING)
+                return;
+            if (requestBytes() < 2)
+                return;
+            const auto *data = reinterpret_cast<const uint8_t *>(requestBegin());
+            if (data[0] != 0x01)
+            {
+                setStage(OutboundStage::ERROR);
+                return;
+            }
+            requestConsume(2);
+            setStage(OutboundStage::STREAMING);
         }
     };
-
-} // namespace mynet
+} // namespace mynet::handler

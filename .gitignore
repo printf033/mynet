@@ -13,3 +13,5 @@ compile_commands.json
 /nekobox-mynetd.apk.idsig
 *.apk
 *.apk.idsig
+/build-android-core/
+local/

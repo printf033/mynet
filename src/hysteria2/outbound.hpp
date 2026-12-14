@@ -1,50 +1,79 @@
 #pragma once
 
-#include "../dialerManager.hpp"
-#include "hysteria2.hpp"
-#include <memory>
-#include <string>
-#include <string_view>
-#include <utility>
+#include "../handler.hpp"
+#include "protocol.hpp"
 
-namespace mynet
+namespace mynet::handler
 {
 
-    /**
-     * @brief Hysteria 2 协议出站拨号器 (DialerHysteria2 / OutboundHysteria2)
+/**
+     * @brief Hysteria 2 协议出站客户端处理器 (Hysteria 2 Outbound)
+     *
+     * 自动向上游发送 [AuthLen 1B][AuthStr][CMD 0x01][Target Address]，并等待 1 字节状态码 0x00。
      */
-    class DialerHysteria2 : public Dialer
+    class HandlerOutboundHysteria2 : public HandlerOutbound
     {
     private:
-        std::string serverHost_{};
-        uint16_t serverPort_{443};
         std::string password_{};
+        bool headerSent_{false};
 
     public:
-        DialerHysteria2(std::string tag, std::string serverHost, uint16_t serverPort, std::string password,
-                        DialerOptions options = {})
-            : Dialer(std::move(tag), "hysteria2", std::move(options)),
-              serverHost_(std::move(serverHost)),
-              serverPort_(serverPort),
-              password_(std::move(password))
+        HandlerOutboundHysteria2() noexcept = default;
+        HandlerOutboundHysteria2(std::string_view password, const Address &target)
+            : HandlerOutbound(target),
+              password_(password)
         {
         }
 
-        [[nodiscard]] std::string_view serverHost() const noexcept override { return serverHost_; }
-        [[nodiscard]] uint16_t serverPort() const noexcept override { return serverPort_; }
+        void setPassword(std::string_view password) { password_ = std::string(password); }
 
-        Result<OutboundDialResult> dialForwarder(const Address &target, DialContext ctx = {}) override
+        void reset() noexcept override
         {
-            return dialForwarderHelper<handler::HandlerOutboundHysteria2>(serverHost_, serverPort_, target, ctx,
-                                                                          password_);
+            HandlerOutbound::reset();
+            headerSent_ = false;
         }
 
-        Result<int> dialDatagram(const Address &target) override
+        void handle() override
         {
-            (void)target;
-            return std::unexpected(ERR::CONNECT_FAILED);
+            if (!headerSent_)
+            {
+                sendHandshakeHeader();
+            }
+
+            if (outboundStage() == OutboundStage::CONNECTING)
+            {
+                if (requestBytes() >= 1)
+                {
+                    const auto *resp = reinterpret_cast<const uint8_t *>(requestBegin());
+                    if (resp[0] != hysteria2::kStatusOk)
+                    {
+                        onParseError("HandlerOutboundHysteria2: Server rejected handshake");
+                        return;
+                    }
+                    requestConsume(1);
+                    setStage(OutboundStage::STREAMING);
+                }
+            }
+        }
+
+    private:
+        void sendHandshakeHeader()
+        {
+            std::vector<uint8_t> header;
+            header.reserve(1 + password_.size() + 1 + 64);
+
+            header.push_back(static_cast<uint8_t>(password_.size() > 255 ? 255 : password_.size()));
+            header.insert(header.end(), password_.begin(),
+                          password_.begin() + (password_.size() > 255 ? 255 : password_.size()));
+
+            header.push_back(hysteria2::kCmdTcp);
+
+            target().encodeSocks5(header);
+
+            [[maybe_unused]] auto _ =
+                pushResponse(std::string_view(reinterpret_cast<const char *>(header.data()), header.size()));
+            headerSent_ = true;
+            setStage(OutboundStage::CONNECTING);
         }
     };
-
-
-} // namespace mynet
+} // namespace mynet::handler

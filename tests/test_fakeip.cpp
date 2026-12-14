@@ -1,6 +1,8 @@
 #include "address.hpp"
 #include "core.hpp"
-#include "direct/direct.hpp"
+#include "direct/protocol.hpp"
+#include "direct/inbound.hpp"
+#include "direct/outbound.hpp"
 #include "fakeip.hpp"
 #include <arpa/inet.h>
 #include <gtest/gtest.h>

@@ -1,7 +1,7 @@
 #include "address.hpp"
 #include "cipher.hpp"
 #include "dialerManager.hpp"
-#include "shadowsocks/outbound.hpp"
+#include "shadowsocks/dialer.hpp"
 #include <gtest/gtest.h>
 #include <netinet/in.h>
 #include <sys/socket.h>

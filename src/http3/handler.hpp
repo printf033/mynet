@@ -1,7 +1,7 @@
 #pragma once
 
 /**
- * @file handler/http/v3/handler.hpp
+ * @file http3/handler.hpp
  * @brief RFC 9114 HTTP/3 统一协议处理器实现（基于 QUIC/UDP 数据报与逻辑流多路复用）。
  *
  * 架构参考 HTTP/2 模块成熟设计，全面基于 mynet 基础库基础设施：
@@ -9,19 +9,19 @@
  * 2. 泛型逻辑流对象池：支持 HandlerHttp3<StreamHandler>，每条独立逻辑流绑定一个独立的流处理器，零动态堆分配复用；
  * 3. 定容平坦流表：复用 mux::StreamTable 开放寻址平坦哈希表算法，消除 std::unordered_map 分配；
  * 4. 零拷贝分帧与解码：基于 RequestBuffer 与 FrameView (std::string_view) 切片分帧，QPACK 零拷贝解压缩；
- * 5. 统一生命周期钩子：提供与 HTTP/2 对齐的 onStreamOpen / onStreamHeadersDecoded / onStreamData / onStreamEnd /
- * onStreamClose 钩子。
+ * 5. 统一请求语义入口，并提供按流生命周期与 body 分片回调。
  */
 
-#include "../../quic/quic.hpp"
-#include "../../quic/varint.hpp"
-#include "../../streamTable.hpp"
-#include "../common.hpp"
+#include "../quic/quic.hpp"
+#include "../quic/varint.hpp"
+#include "../streamTable.hpp"
+#include "http/common.hpp"
 #include "connection.hpp"
 #include "frame.hpp"
 #include "objectPool.hpp"
 #include "qpack.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -34,7 +34,7 @@
 
 namespace mynet
 {
-    namespace http::v3
+    namespace http3
     {
         using namespace mynet::quic;
 
@@ -67,6 +67,18 @@ namespace mynet
         using quic::isClientBidirectionalStream;
         using quic::isUnidirectionalStream;
 
+        struct ResponseContext
+        {
+            std::atomic<Handler *> owner{nullptr};
+            std::atomic<bool> active{true};
+            std::function<void(std::function<void()>)> postTask{};
+            sockaddr_in peer{};
+            ConnectionId dcid{};
+            uint64_t streamId{0};
+            bool direct{false};
+            bool started{false};
+        };
+
         /**
          * @brief HTTP/3 单条逻辑流上下文槽位
          */
@@ -83,11 +95,14 @@ namespace mynet
             bool finReceived = false;
             bool headersComplete = false;
             bool headersReceived = false;
+            bool requestDispatched = false;
             bool localEnded = false;
             std::vector<Header> requestHeaders{};
             std::string requestBody{};
             std::string pendingResponse{};
-            uint32_t pendingOffset = 0;
+            uint64_t pendingOffset = 0;
+            bool pendingFin = false;
+            std::shared_ptr<ResponseContext> responseContext{};
 
             StreamSlot() noexcept = default;
             StreamSlot(const StreamSlot &) = delete;
@@ -97,6 +112,12 @@ namespace mynet
 
             void reset() noexcept
             {
+                if (responseContext)
+                {
+                    responseContext->active.store(false, std::memory_order_release);
+                    responseContext->owner.store(nullptr, std::memory_order_release);
+                    responseContext.reset();
+                }
                 handler = nullptr;
                 streamId = 0;
                 state = STREAM_STATE::IDLE;
@@ -107,11 +128,13 @@ namespace mynet
                 finReceived = false;
                 headersComplete = false;
                 headersReceived = false;
+                requestDispatched = false;
                 localEnded = false;
                 requestHeaders.clear();
                 requestBody.clear();
                 pendingResponse.clear();
                 pendingOffset = 0;
+                pendingFin = false;
             }
         };
 
@@ -217,8 +240,7 @@ namespace mynet
          * HandlerHttp3<StreamHandler>，每条独立逻辑流绑定一个独立的流处理器，零动态堆分配复用；
          * 3. 定容平坦流表：复用 mux::StreamTable 开放寻址平坦哈希表算法，消除 std::unordered_map 分配；
          * 4. 零拷贝分帧与解码：基于 RequestBuffer 与 FrameView (std::string_view) 切片分帧，QPACK 零拷贝解压缩；
-         * 5. 统一生命周期钩子：提供与 HTTP/2 对齐的 onStreamOpen / onStreamHeadersDecoded / onStreamData / onStreamEnd
-         * / onStreamClose 钩子。
+         * 5. 统一请求语义入口，并提供按流生命周期与 body 分片回调。
          *
          * @tparam StreamHandler 每条独立逻辑流所绑定的协议处理器类型，默认复用 HandlerConnection。
          */
@@ -229,14 +251,14 @@ namespace mynet
         public:
             static constexpr TransportType transport = TransportType::UDP;
             using Stream = StreamHandler;
-            using StreamSlotType = http::v3::StreamSlot<StreamHandler>;
-            using StreamTableType = http::v3::StreamTable<StreamSlotType>;
+            using StreamSlotType = http3::StreamSlot<StreamHandler>;
+            using StreamTableType = http3::StreamTable<StreamSlotType>;
 
             struct SessionKey
             {
                 uint32_t addr = 0;
                 uint16_t port = 0;
-                http::v3::ConnectionId dcid{};
+                http3::ConnectionId dcid{};
 
                 bool operator==(const SessionKey &o) const noexcept
                 {
@@ -259,10 +281,10 @@ namespace mynet
 
             struct QuicSession
             {
-                http::v3::ConnectionId dcid{};
+                http3::ConnectionId dcid{};
                 sockaddr_in peer{};
                 StreamTableType streamTable;
-                http::v3::FrameDecoder frameDecoder{};
+                http3::FrameDecoder frameDecoder{};
                 uint32_t nextPacketNumber = 1;
                 quic::AntiAmplificationGuard antiAmplification{};
                 quic::AckTracker ackTracker{};
@@ -301,15 +323,15 @@ namespace mynet
                 ensureStreamPool();
                 nextPacketNumber_ = 1;
                 controlStreamSent_ = false;
-                peerSettings_ = http::v3::Settings{};
+                peerSettings_ = http3::Settings{};
             }
 
             void onMessageComplete() noexcept override { Handler::onMessageComplete(); }
 
             void onParseError(const char *reason) noexcept override { Handler::onParseError(reason); }
 
-            [[nodiscard]] const http::v3::Settings &localSettings() const noexcept { return localSettings_; }
-            [[nodiscard]] const http::v3::Settings &peerSettings() const noexcept { return peerSettings_; }
+            [[nodiscard]] const http3::Settings &localSettings() const noexcept { return localSettings_; }
+            [[nodiscard]] const http3::Settings &peerSettings() const noexcept { return peerSettings_; }
 
             inline void setMaxConcurrentStreams(size_t n)
             {
@@ -359,7 +381,7 @@ namespace mynet
 
             [[nodiscard]] size_t activeSessions() const noexcept { return sessions_.size(); }
 
-            void validateAddress(const sockaddr_in &peer, const http::v3::ConnectionId &dcid = {}) noexcept
+            void validateAddress(const sockaddr_in &peer, const http3::ConnectionId &dcid = {}) noexcept
             {
                 for (auto &[k, sess] : sessions_)
                 {
@@ -371,10 +393,17 @@ namespace mynet
                         }
                     }
                 }
+                for (auto &[_, sess] : sessions_)
+                {
+                    if (sess->addressValidated)
+                    {
+                        flushPendingResponses(*sess);
+                    }
+                }
             }
 
             [[nodiscard]] bool isAddressValidated(const sockaddr_in &peer,
-                                                  const http::v3::ConnectionId &dcid = {}) const noexcept
+                                                  const http3::ConnectionId &dcid = {}) const noexcept
             {
                 for (const auto &[k, sess] : sessions_)
                 {
@@ -397,13 +426,13 @@ namespace mynet
             {
             }
 
-            virtual void onStreamHeadersDecoded([[maybe_unused]] uint64_t id,
-                                                [[maybe_unused]] const std::vector<http::v3::Header> &headers) noexcept
+            virtual void onHttpRequestHeaders([[maybe_unused]] uint64_t id,
+                                              [[maybe_unused]] const http::Request &request) noexcept
             {
             }
 
             virtual void onStreamTrailers([[maybe_unused]] uint64_t id,
-                                          [[maybe_unused]] const std::vector<http::v3::Header> &headers) noexcept
+                                          [[maybe_unused]] const std::vector<http3::Header> &headers) noexcept
             {
             }
 
@@ -413,31 +442,24 @@ namespace mynet
 
             virtual void onStreamClose([[maybe_unused]] uint64_t id) noexcept {}
 
-            virtual void onProtocolError([[maybe_unused]] http::v3::H3_ERROR code,
+            virtual void onProtocolError([[maybe_unused]] http3::H3_ERROR code,
                                          [[maybe_unused]] std::string_view why) noexcept
             {
             }
 
             /**
-             * @brief 业务请求处理钩子（可由派生类定制覆盖，保持 100% 现有用法兼容）
-             *
-             * @param streamId 逻辑流 ID
-             * @param headers 请求首部列表
-             * @param body 请求体数据
-             * @param responseBody 待填充的响应体内容（默认为回显或问候语）
+             * @brief Handle a complete request using the shared asynchronous response contract.
              */
-            virtual void onRequest([[maybe_unused]] uint64_t streamId,
-                                   [[maybe_unused]] const std::vector<http::v3::Header> &headers, std::string_view body,
-                                   std::string &responseBody)
+            virtual void onHttpRequestStream([[maybe_unused]] uint64_t streamId, http::Request request,
+                                             http::ResponseSink response)
             {
-                if (!body.empty())
-                {
-                    responseBody.assign(body);
-                }
-                else
-                {
-                    responseBody.assign("Hello from mynet HTTP/3!");
-                }
+                http::ResponseHead head;
+                head.headers.push_back({"server", "mynet-http3"});
+                head.headers.push_back({"content-type", "text/plain; charset=utf-8"});
+                (void)response.begin(std::move(head));
+                std::string body = request.body.empty() ? "Hello from mynet HTTP/3!" : std::move(request.body);
+                (void)response.write(std::move(body));
+                (void)response.finish();
             }
 
             /**
@@ -454,7 +476,7 @@ namespace mynet
                 std::string_view packet(data, n);
 
                 // 尝试作为 QUIC 短首部报文解析
-                auto shpRes = http::v3::parseShortHeaderPacket(packet, 8);
+                auto shpRes = http3::parseShortHeaderPacket(packet, 8);
                 if (shpRes)
                 {
                     auto &shp = *shpRes;
@@ -470,7 +492,7 @@ namespace mynet
                 }
 
                 // 备选路径：直接承载裸 HTTP/3 分帧的数据报（轻量/测试回环）
-                QuicSession *session = getOrCreateSession(peer, http::v3::ConnectionId{});
+                QuicSession *session = getOrCreateSession(peer, http3::ConnectionId{});
                 if (!session)
                 {
                     return;
@@ -498,19 +520,19 @@ namespace mynet
                         onStreamOpen(0);
                     }
 
-                    if (frame.type == std::to_underlying(http::v3::FRAME_TYPE::HEADERS))
+                    if (frame.type == std::to_underlying(http3::FRAME_TYPE::HEADERS))
                     {
                         onStreamHeaders(0, frame.payload);
-                        auto hRes = http::v3::decodeHeaders(frame.payload);
+                        auto hRes = http3::decodeHeaders(frame.payload);
                         if (hRes)
                         {
                             slot->requestHeaders = std::move(*hRes);
                             slot->headersComplete = true;
                             slot->headersReceived = true;
-                            onStreamHeadersDecoded(0, slot->requestHeaders);
+                            onHttpRequestHeaders(0, http::requestFromHeaderBlock(3, slot->requestHeaders));
                         }
                     }
-                    else if (frame.type == std::to_underlying(http::v3::FRAME_TYPE::DATA))
+                    else if (frame.type == std::to_underlying(http3::FRAME_TYPE::DATA))
                     {
                         onStreamData(0, frame.payload);
                         if (slot->handler != nullptr)
@@ -527,112 +549,18 @@ namespace mynet
                 }
 
                 auto slot = session->streamTable.find(0);
-                if (slot && slot->headersComplete)
+                if (slot && slot->headersComplete && !slot->requestDispatched)
                 {
+                    slot->requestDispatched = true;
                     onStreamEnd(0);
                     std::string body = slot->requestBody;
                     if (body.empty() && slot->handler != nullptr && slot->handler->requestBytes() > 0)
                     {
                         body.assign(slot->handler->requestBegin(), slot->handler->requestBytes());
                     }
-                    std::string responseBody;
-                    onRequest(0, slot->requestHeaders, body, responseBody);
-
-                    std::vector<http::v3::Header> finalHeaders;
-                    finalHeaders.reserve(3);
-                    finalHeaders.push_back({":status", "200"});
-                    finalHeaders.push_back({"server", "mynet-http3"});
-                    finalHeaders.push_back({"content-type", "text/plain; charset=utf-8"});
-
-                    std::string headerPayload;
-                    http::v3::encodeHeaders(headerPayload, finalHeaders);
-
-                    std::string frameBytes;
-                    http::v3::appendFrame(frameBytes, std::to_underlying(http::v3::FRAME_TYPE::HEADERS), headerPayload);
-                    if (!responseBody.empty())
-                    {
-                        http::v3::appendFrame(frameBytes, std::to_underlying(http::v3::FRAME_TYPE::DATA), responseBody);
-                    }
-
-                    // RFC 9000 Section 8.1 抗反射放大防护：复用 quic::AntiAmplificationGuard
-                    if (!session->antiAmplification.canSend(frameBytes.size()))
-                    {
-                        LOG_WARN(
-                            "HandlerHttp3: direct fallback anti-amplification limit exceeded (received {}, sent {})",
-                            session->antiAmplification.bytesReceived,
-                            session->antiAmplification.bytesSent + frameBytes.size());
-                    }
-                    else
-                    {
-                        session->antiAmplification.recordSent(frameBytes.size());
-                        this->sendTo(peer, std::move(frameBytes));
-                    }
-                    if (slot->handler != nullptr)
-                    {
-                        streamPool_.release(slot->handler);
-                        slot->handler = nullptr;
-                    }
-                    onStreamClose(0);
-                    session->streamTable.close(0);
-                }
-            }
-
-            /**
-             * @brief 构造 QUIC 报文并推入 UDP 回复队列发送给指定对端（基于对应会话）
-             */
-            void sendQuicReply(const sockaddr_in &peer, QuicSession &session, uint64_t streamId, int statusCode,
-                               std::span<const http::v3::Header> headers = {}, std::string_view body = {})
-            {
-                std::vector<http::v3::Header> finalHeaders;
-                finalHeaders.reserve(headers.size() + 3);
-                finalHeaders.push_back({":status", std::to_string(statusCode)});
-                finalHeaders.push_back({"server", "mynet-http3"});
-                finalHeaders.push_back({"content-type", "text/plain; charset=utf-8"});
-                for (const auto &h : headers)
-                {
-                    finalHeaders.push_back(h);
-                }
-
-                std::string headerPayload;
-                http::v3::encodeHeaders(headerPayload, finalHeaders);
-
-                std::string h3Frames;
-                http::v3::appendFrame(h3Frames, std::to_underlying(http::v3::FRAME_TYPE::HEADERS), headerPayload);
-                if (!body.empty())
-                {
-                    http::v3::appendFrame(h3Frames, std::to_underlying(http::v3::FRAME_TYPE::DATA), body);
-                }
-
-                // 打包进 QUIC STREAM 帧 (FIN 标记表示响应完成)
-                std::string quicPayload;
-                http::v3::appendStreamFrame(quicPayload, streamId, 0, h3Frames, true);
-
-                // 封装为 QUIC 1-RTT 短首部报文
-                std::string packet;
-                http::v3::appendShortHeaderPacket(packet, session.dcid, session.nextPacketNumber++, quicPayload);
-
-                // RFC 9000 Section 8.1: 复用 quic::AntiAmplificationGuard
-                if (!session.antiAmplification.canSend(packet.size()))
-                {
-                    LOG_WARN(
-                        "HandlerHttp3: anti-amplification limit exceeded for peer {} (received={}, sent={}, packet={})",
-                        datagramPeerText(peer), session.antiAmplification.bytesReceived,
-                        session.antiAmplification.bytesSent, packet.size());
-                    return;
-                }
-
-                session.antiAmplification.recordSent(packet.size());
-                this->sendTo(peer, std::move(packet));
-            }
-
-            void sendQuicReply(const sockaddr_in &peer, const http::v3::ConnectionId &dcid, uint64_t streamId,
-                               int statusCode, std::span<const http::v3::Header> headers = {},
-                               std::string_view body = {})
-            {
-                QuicSession *sess = getOrCreateSession(peer, dcid);
-                if (sess != nullptr)
-                {
-                    sendQuicReply(peer, *sess, streamId, statusCode, headers, body);
+                    auto request = http::requestFromHeaderBlock(3, slot->requestHeaders);
+                    request.body = body;
+                    startRequestResponse(peer, *session, 0, *slot, true, std::move(request));
                 }
             }
 
@@ -646,7 +574,7 @@ namespace mynet
                 this->broadcastTo(targets, data, n);
             }
 
-            QuicSession *getOrCreateSession(const sockaddr_in &peer, const http::v3::ConnectionId &dcid)
+            QuicSession *getOrCreateSession(const sockaddr_in &peer, const http3::ConnectionId &dcid)
             {
                 SessionKey key{peer.sin_addr.s_addr, peer.sin_port, dcid};
                 auto it = sessions_.find(key);
@@ -682,7 +610,340 @@ namespace mynet
             }
 
         private:
-            void handleQuicPacket(const sockaddr_in &peer, const http::v3::ShortHeaderPacket &shp, QuicSession &session)
+            void startRequestResponse(const sockaddr_in &peer, QuicSession &session, uint64_t streamId,
+                                      StreamSlotType &slot, bool direct, http::Request request)
+            {
+                auto context = std::make_shared<ResponseContext>();
+                context->owner.store(this, std::memory_order_release);
+                context->postTask = loopSchedulerPost();
+                context->peer = peer;
+                context->dcid = session.dcid;
+                context->streamId = streamId;
+                context->direct = direct;
+                slot.responseContext = context;
+                const std::weak_ptr<ResponseContext> weakContext = context;
+                http::ResponseSink sink(
+                    [weakContext](http::ResponseHead head) mutable {
+                        return dispatchResponse(
+                            weakContext, [head = std::move(head)](HandlerHttp3 &owner, ResponseContext &active) mutable {
+                                owner.beginResponse(active, std::move(head));
+                            });
+                    },
+                    [weakContext](std::string chunk) mutable {
+                        return dispatchResponse(
+                            weakContext, [chunk = std::move(chunk)](HandlerHttp3 &owner, ResponseContext &active) mutable {
+                                owner.writeResponse(active, std::move(chunk));
+                            });
+                    },
+                    [weakContext] {
+                        return dispatchResponse(
+                            weakContext, [](HandlerHttp3 &owner, ResponseContext &active) {
+                                owner.finishResponse(active);
+                            });
+                    },
+                    [weakContext](std::string reason) mutable {
+                        (void)dispatchResponse(
+                            weakContext, [reason = std::move(reason)](HandlerHttp3 &owner,
+                                                                      ResponseContext &active) mutable {
+                                owner.failResponse(active, std::move(reason));
+                            });
+                    },
+                    [weakContext] {
+                        (void)dispatchResponse(
+                            weakContext, [](HandlerHttp3 &owner, ResponseContext &active) {
+                                owner.cancelResponse(active);
+                            });
+                    });
+                onHttpRequestStream(streamId, std::move(request), std::move(sink));
+            }
+
+            template <typename F>
+            static bool dispatchResponse(const std::weak_ptr<ResponseContext> &weakContext, F &&fn)
+            {
+                auto context = weakContext.lock();
+                if (!context || !context->active.load(std::memory_order_acquire))
+                {
+                    return false;
+                }
+                Handler *base = context->owner.load(std::memory_order_acquire);
+                if (base == nullptr)
+                {
+                    return false;
+                }
+                auto postTask = context->postTask;
+                auto task = [context = std::move(context), fn = std::forward<F>(fn)]() mutable {
+                    if (!context->active.load(std::memory_order_acquire))
+                    {
+                        return;
+                    }
+                    Handler *base = context->owner.load(std::memory_order_acquire);
+                    if (base != nullptr)
+                    {
+                        fn(*static_cast<HandlerHttp3 *>(base), *context);
+                    }
+                };
+                if (postTask)
+                {
+                    postTask(std::move(task));
+                }
+                else
+                {
+                    task();
+                }
+                return true;
+            }
+
+            [[nodiscard]] QuicSession *findSession(const ResponseContext &context) noexcept
+            {
+                const SessionKey key{context.peer.sin_addr.s_addr, context.peer.sin_port, context.dcid};
+                const auto it = sessions_.find(key);
+                return it == sessions_.end() ? nullptr : it->second.get();
+            }
+
+            [[nodiscard]] bool responseContextActive(const ResponseContext &context) noexcept
+            {
+                QuicSession *session = findSession(context);
+                return context.active.load(std::memory_order_acquire) && session != nullptr &&
+                       session->streamTable.find(context.streamId) != nullptr;
+            }
+
+            bool sendResponseBytes(ResponseContext &context, std::string_view bytes, bool fin)
+            {
+                QuicSession *session = findSession(context);
+                StreamSlotType *slot = session == nullptr ? nullptr : session->streamTable.find(context.streamId);
+                if (session == nullptr || slot == nullptr)
+                {
+                    return false;
+                }
+                const size_t maxPending = maxStreamBufferBytes();
+                if (bytes.size() > maxPending - std::min(maxPending, slot->pendingResponse.size()))
+                {
+                    LOG_WARN("HandlerHttp3: pending response exceeds the per-stream buffer limit");
+                    return false;
+                }
+                slot->pendingResponse.append(bytes);
+                slot->pendingFin = slot->pendingFin || fin;
+                return flushPendingResponse(context, *session, *slot);
+            }
+
+            bool flushPendingResponse(ResponseContext &context, QuicSession &session, StreamSlotType &slot)
+            {
+                if (context.direct)
+                {
+                    if (slot.pendingResponse.empty())
+                    {
+                        return true;
+                    }
+                    if (!session.antiAmplification.canSend(slot.pendingResponse.size()))
+                    {
+                        return true;
+                    }
+                    session.antiAmplification.recordSent(slot.pendingResponse.size());
+                    this->sendTo(context.peer, std::move(slot.pendingResponse));
+                    slot.pendingResponse.clear();
+                    this->flushAsyncWrite();
+                    return true;
+                }
+
+                constexpr size_t kStreamChunkBytes = 1000;
+                while (!slot.pendingResponse.empty())
+                {
+                    const size_t count = std::min(kStreamChunkBytes, slot.pendingResponse.size());
+                    const bool finalPacket = slot.pendingFin && count == slot.pendingResponse.size();
+                    std::string quicPayload;
+                    http3::appendStreamFrame(quicPayload, context.streamId, slot.pendingOffset,
+                                             std::string_view(slot.pendingResponse).substr(0, count), finalPacket);
+                    std::string packet;
+                    http3::appendShortHeaderPacket(packet, session.dcid, session.nextPacketNumber++,
+                                                   quicPayload);
+                    if (!session.antiAmplification.canSend(packet.size()))
+                    {
+                        break;
+                    }
+                    session.antiAmplification.recordSent(packet.size());
+                    this->sendTo(context.peer, std::move(packet));
+                    slot.pendingOffset += count;
+                    slot.pendingResponse.erase(0, count);
+                    if (finalPacket)
+                    {
+                        slot.pendingFin = false;
+                    }
+                }
+                if (slot.pendingResponse.empty() && slot.pendingFin)
+                {
+                    std::string quicPayload;
+                    http3::appendStreamFrame(quicPayload, context.streamId, slot.pendingOffset, {}, true);
+                    std::string packet;
+                    http3::appendShortHeaderPacket(packet, session.dcid, session.nextPacketNumber++,
+                                                   quicPayload);
+                    if (session.antiAmplification.canSend(packet.size()))
+                    {
+                        session.antiAmplification.recordSent(packet.size());
+                        this->sendTo(context.peer, std::move(packet));
+                        slot.pendingFin = false;
+                    }
+                }
+                this->flushAsyncWrite();
+                return true;
+            }
+
+            void flushPendingResponses(QuicSession &session)
+            {
+                std::vector<uint64_t> streamIds;
+                streamIds.reserve(session.streamTable.size());
+                for (size_t i = 0; i < session.streamTable.capacity(); ++i)
+                {
+                    if (const StreamSlotType *slot = session.streamTable.slotAt(i);
+                        slot != nullptr && slot->responseContext)
+                    {
+                        streamIds.push_back(slot->streamId);
+                    }
+                }
+                for (const uint64_t streamId : streamIds)
+                {
+                    StreamSlotType *slot = session.streamTable.find(streamId);
+                    if (slot == nullptr || !slot->responseContext)
+                    {
+                        continue;
+                    }
+                    auto context = slot->responseContext;
+                    if (!flushPendingResponse(*context, session, *slot))
+                    {
+                        continue;
+                    }
+                    if (slot->localEnded && slot->pendingResponse.empty() && !slot->pendingFin)
+                    {
+                        closeResponseStream(*context);
+                    }
+                }
+            }
+
+            void beginResponse(ResponseContext &context, http::ResponseHead head)
+            {
+                if (!responseContextActive(context) || head.statusCode < 100 || head.statusCode > 599)
+                {
+                    LOG_WARN("HandlerHttp3: invalid response status on stream {}", context.streamId);
+                    closeResponseStream(context);
+                    return;
+                }
+                if (!http::findHeader(head.headers, "server"))
+                {
+                    head.headers.push_back({"server", "mynet-http3"});
+                }
+                if (!http::findHeader(head.headers, "content-type"))
+                {
+                    head.headers.push_back({"content-type", "text/plain; charset=utf-8"});
+                }
+                std::string headerPayload;
+                http3::encodeHeaders(headerPayload, http::responseToHeaderBlock(head));
+                std::string frameBytes;
+                http3::appendFrame(frameBytes, std::to_underlying(http3::FRAME_TYPE::HEADERS), headerPayload);
+                if (sendResponseBytes(context, frameBytes, false))
+                {
+                    context.started = true;
+                }
+                else
+                {
+                    LOG_WARN("HandlerHttp3: failed to send headers on stream {}", context.streamId);
+                    closeResponseStream(context);
+                }
+            }
+
+            void writeResponse(ResponseContext &context, std::string chunk)
+            {
+                if (!responseContextActive(context) || !context.started || chunk.empty())
+                {
+                    return;
+                }
+                std::string frameBytes;
+                http3::appendFrame(frameBytes, std::to_underlying(http3::FRAME_TYPE::DATA), chunk);
+                if (!sendResponseBytes(context, frameBytes, false))
+                {
+                    failResponse(context, "failed to send response data");
+                }
+            }
+
+            void finishResponse(ResponseContext &context)
+            {
+                if (!responseContextActive(context))
+                {
+                    return;
+                }
+                if (!context.started)
+                {
+                    http::ResponseHead head;
+                    head.statusCode = 500;
+                    beginResponse(context, std::move(head));
+                    if (!responseContextActive(context))
+                    {
+                        return;
+                    }
+                }
+                (void)sendResponseBytes(context, {}, !context.direct);
+                QuicSession *session = findSession(context);
+                StreamSlotType *slot = session == nullptr ? nullptr : session->streamTable.find(context.streamId);
+                if (slot == nullptr)
+                {
+                    return;
+                }
+                slot->localEnded = true;
+                if (slot->pendingResponse.empty() && !slot->pendingFin)
+                {
+                    closeResponseStream(context);
+                }
+            }
+
+            void failResponse(ResponseContext &context, std::string reason)
+            {
+                if (!responseContextActive(context))
+                {
+                    return;
+                }
+                LOG_WARN("HandlerHttp3: stream {} response failed: {}", context.streamId, reason);
+                if (!context.started)
+                {
+                    http::ResponseHead head;
+                    head.statusCode = 500;
+                    beginResponse(context, std::move(head));
+                    if (!responseContextActive(context))
+                    {
+                        return;
+                    }
+                }
+                finishResponse(context);
+            }
+
+            void cancelResponse(ResponseContext &context)
+            {
+                if (responseContextActive(context))
+                {
+                    finishResponse(context);
+                }
+            }
+
+            void closeResponseStream(ResponseContext &context)
+            {
+                QuicSession *session = findSession(context);
+                StreamSlotType *slot = session == nullptr ? nullptr : session->streamTable.find(context.streamId);
+                if (slot == nullptr)
+                {
+                    context.active.store(false, std::memory_order_release);
+                    context.owner.store(nullptr, std::memory_order_release);
+                    return;
+                }
+                context.active.store(false, std::memory_order_release);
+                context.owner.store(nullptr, std::memory_order_release);
+                slot->responseContext.reset();
+                if (slot->handler != nullptr)
+                {
+                    streamPool_.release(slot->handler);
+                    slot->handler = nullptr;
+                }
+                onStreamClose(context.streamId);
+                session->streamTable.close(context.streamId);
+            }
+
+            void handleQuicPacket(const sockaddr_in &peer, const http3::ShortHeaderPacket &shp, QuicSession &session)
             {
                 const auto *ptr = reinterpret_cast<const uint8_t *>(shp.payload.data());
                 size_t rem = shp.payload.size();
@@ -693,7 +954,7 @@ namespace mynet
                     if (frameType >= 0x08 && frameType <= 0x0f)
                     {
                         // QUIC STREAM 帧
-                        auto sfRes = http::v3::parseStreamFrame(ptr, rem);
+                        auto sfRes = http3::parseStreamFrame(ptr, rem);
                         if (!sfRes)
                         {
                             break;
@@ -745,19 +1006,20 @@ namespace mynet
                                 break;
                             }
                             auto &h3Frame = **h3Res;
-                            if (h3Frame.type == std::to_underlying(http::v3::FRAME_TYPE::HEADERS))
+                            if (h3Frame.type == std::to_underlying(http3::FRAME_TYPE::HEADERS))
                             {
                                 onStreamHeaders(sf.streamId, h3Frame.payload);
-                                auto hRes = http::v3::decodeHeaders(h3Frame.payload);
+                                auto hRes = http3::decodeHeaders(h3Frame.payload);
                                 if (hRes)
                                 {
                                     slot->requestHeaders = std::move(*hRes);
                                     slot->headersComplete = true;
                                     slot->headersReceived = true;
-                                    onStreamHeadersDecoded(sf.streamId, slot->requestHeaders);
+                                    onHttpRequestHeaders(sf.streamId,
+                                                         http::requestFromHeaderBlock(3, slot->requestHeaders));
                                 }
                             }
-                            else if (h3Frame.type == std::to_underlying(http::v3::FRAME_TYPE::DATA))
+                            else if (h3Frame.type == std::to_underlying(http3::FRAME_TYPE::DATA))
                             {
                                 onStreamData(sf.streamId, h3Frame.payload);
                                 if (slot->handler != nullptr)
@@ -773,25 +1035,19 @@ namespace mynet
                             }
                         }
 
-                        // 当收到 FIN 时表示请求流结束，构造 QUIC 回复并关闭该流
-                        if (slot->finReceived)
+                        // Keep the stream-table slot alive until the asynchronous response finishes.
+                        if (slot->finReceived && !slot->requestDispatched)
                         {
+                            slot->requestDispatched = true;
                             onStreamEnd(sf.streamId);
                             std::string body = slot->requestBody;
                             if (body.empty() && slot->handler != nullptr && slot->handler->requestBytes() > 0)
                             {
                                 body.assign(slot->handler->requestBegin(), slot->handler->requestBytes());
                             }
-                            std::string responseBody;
-                            onRequest(sf.streamId, slot->requestHeaders, body, responseBody);
-                            sendQuicReply(peer, session, sf.streamId, 200, {}, responseBody);
-                            if (slot->handler != nullptr)
-                            {
-                                streamPool_.release(slot->handler);
-                                slot->handler = nullptr;
-                            }
-                            onStreamClose(sf.streamId);
-                            session.streamTable.close(sf.streamId);
+                            auto request = http::requestFromHeaderBlock(3, slot->requestHeaders);
+                            request.body = body;
+                            startRequestResponse(peer, session, sf.streamId, *slot, false, std::move(request));
                         }
                     }
                     else if (!quic::skipFrame(ptr, rem))
@@ -858,14 +1114,14 @@ namespace mynet
             size_t maxSessions_ = 1024;
             ObjectPool<StreamHandler> streamPool_{};
             StreamTableType streamTable_{128};
-            http::v3::FrameDecoder frameDecoder_{};
+            http3::FrameDecoder frameDecoder_{};
             std::unordered_map<SessionKey, std::unique_ptr<QuicSession>, SessionKeyHash> sessions_{};
-            http::v3::Settings localSettings_{};
-            http::v3::Settings peerSettings_{};
+            http3::Settings localSettings_{};
+            http3::Settings peerSettings_{};
             uint32_t nextPacketNumber_ = 1;
             bool controlStreamSent_ = false;
         };
 
-    } // namespace http::v3
+    } // namespace http3
 
 } // namespace mynet

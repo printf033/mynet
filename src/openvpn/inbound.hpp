@@ -1,27 +1,32 @@
 #pragma once
 
-#include "../acceptorManager.hpp"
-#include "openvpn.hpp"
-#include <memory>
-#include <string>
-#include <utility>
+#include "../handler.hpp"
+#include "protocol.hpp"
 
-namespace mynet
+namespace mynet::handler
 {
 
-    class AcceptorOpenVpn : public Acceptor
+class HandlerInboundOpenVpn : public HandlerInbound
     {
     public:
-        AcceptorOpenVpn(std::string tag = "openvpn", std::string host = "0.0.0.0", uint16_t port = 1194,
-                        bool enableSniffing = false)
-            : Acceptor(std::move(tag), "openvpn", std::move(host), port, enableSniffing)
+        void handle() override
         {
-        }
-
-        [[nodiscard]] std::unique_ptr<Handler> createHandler() override
-        {
-            return std::make_unique<handler::HandlerInboundOpenVpn>();
+            if (inboundStage() == InboundStage::STREAMING)
+                return;
+            if (requestBytes() < 3)
+                return;
+            const auto *data = reinterpret_cast<const uint8_t *>(requestBegin());
+            const uint8_t op = (data[2] >> 3) & 0x1f;
+            if (op == 0)
+            {
+                setStage(InboundStage::ERROR);
+                return;
+            }
+            targetAddress_ = Address::fromIPv4(htonl(INADDR_LOOPBACK), 0);
+            setStage(InboundStage::STREAMING);
+            onMessageComplete();
+            if (requestCallback_)
+                requestCallback_(op, *targetAddress_);
         }
     };
-
-} // namespace mynet
+} // namespace mynet::handler

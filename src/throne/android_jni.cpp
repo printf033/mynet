@@ -2,12 +2,8 @@
 
 #include <jni.h>
 #include <android/log.h>
-#include <memory>
 #include <mutex>
 #include <string>
-
-#include "../core.hpp"
-#include "../config/singbox.hpp"
 
 namespace {
 
@@ -15,10 +11,8 @@ constexpr const char *kLogTag = "mynetd-jni";
 
 struct AndroidRuntimeState {
     std::mutex mu;
-    std::shared_ptr<mynet::Core<>> core;
     std::string workDir;
     std::string cacheDir;
-    bool running{false};
 };
 
 AndroidRuntimeState &getState() {
@@ -62,60 +56,20 @@ Java_io_throneproj_mobile_NativeBridge_nativeSetup(
 
 JNIEXPORT jstring JNICALL
 Java_io_throneproj_mobile_NativeBridge_nativeCheckConfig(
-    JNIEnv *env, jclass, jstring configJson) {
-    std::string json = jstringToString(env, configJson);
-    if (json.empty()) {
-        return env->NewStringUTF("empty config");
-    }
-    auto parsed = mynet::config::singbox::parseSingBoxConfig(json);
-    if (!parsed) {
-        return env->NewStringUTF(parsed.error().c_str());
-    }
-    return env->NewStringUTF("");
+    JNIEnv *env, jclass, jstring) {
+    return env->NewStringUTF("Sing-box JSON config is not supported in kernel; use Lua config");
 }
 
 JNIEXPORT jint JNICALL
 Java_io_throneproj_mobile_NativeBridge_nativeStart(
-    JNIEnv *env, jclass, jstring configJson, jint tunFd) {
-    auto &state = getState();
-    std::lock_guard<std::mutex> lock(state.mu);
-
-    if (state.running && state.core != nullptr) {
-        state.core->stop();
-        state.core.reset();
-        state.running = false;
-    }
-
-    std::string json = jstringToString(env, configJson);
-    auto parsed = mynet::config::singbox::parseSingBoxConfig(json);
-    if (!parsed) {
-        __android_log_print(ANDROID_LOG_ERROR, kLogTag, "Config parse failed: %s", parsed.error().c_str());
-        return -1;
-    }
-
-    auto core = std::make_shared<mynet::Core<>>();
-    core->applyConfig(*parsed);
-
-    if (auto res = core->start(); !res) {
-        __android_log_print(ANDROID_LOG_ERROR, kLogTag, "Core start failed");
-        return -3;
-    }
-
-    state.core = std::move(core);
-    state.running = true;
-    __android_log_print(ANDROID_LOG_INFO, kLogTag, "Core started (tunFd=%d)", tunFd);
-    return 0;
+    JNIEnv *, jclass, jstring, jint) {
+    __android_log_print(ANDROID_LOG_ERROR, kLogTag,
+                        "Sing-box JSON config is not supported in kernel; use Lua config");
+    return -1;
 }
 
 JNIEXPORT void JNICALL
 Java_io_throneproj_mobile_NativeBridge_nativeStop(JNIEnv *, jclass) {
-    auto &state = getState();
-    std::lock_guard<std::mutex> lock(state.mu);
-    if (state.core != nullptr) {
-        state.core->stop();
-        state.core.reset();
-    }
-    state.running = false;
     __android_log_print(ANDROID_LOG_INFO, kLogTag, "Core stopped");
 }
 

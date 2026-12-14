@@ -39,14 +39,29 @@ else
   RPATH_FLAGS=("-Wl,-rpath,\$ORIGIN")
 fi
 
+echo "Building LuaJIT for $TARGET_ARCH..."
+LUAJIT_CC="$TOOLCHAIN/aarch64-linux-android${API_LEVEL}-clang"
+make -C thirdparty/luajit/src clean >/dev/null 2>&1 || true
+make -C thirdparty/luajit/src -j"$(nproc)" \
+  HOST_CC="gcc -m64" \
+  CROSS="$TOOLCHAIN/aarch64-linux-android-" \
+  TARGET_SYS=Linux \
+  BUILDMODE=static \
+  STATIC_CC="$LUAJIT_CC" \
+  DYNAMIC_CC="$LUAJIT_CC -fPIC" \
+  TARGET_LD="$LUAJIT_CC" \
+  TARGET_AR="$TOOLCHAIN/llvm-ar rcus" \
+  TARGET_STRIP="$TOOLCHAIN/llvm-strip" \
+  libluajit.a
+
 "$CLANG" \
   -shared -fPIC \
-  -O3 -std=c++26 -fno-exceptions -static-libstdc++ \
+  -O3 -std=c++26 -fexperimental-library -fno-exceptions -fno-emulated-tls -static-libstdc++ \
   -Wl,-z,max-page-size=16384 "${RPATH_FLAGS[@]}" \
-  -I src -I thirdparty/mylog/src -I "$OPENSSL_INC" -I thirdparty/llhttp/include \
-  -DMYNET_DEBUG=0 -Wno-defaulted-function-deleted -Wno-inconsistent-missing-override \
+  -I src -I thirdparty/mylog/src -I "$OPENSSL_INC" -I thirdparty/llhttp/include -I thirdparty/luajit/src \
+  -DMYNET_DEBUG=0 -DMYNET_HAVE_LUA=1 -Wno-defaulted-function-deleted -Wno-inconsistent-missing-override \
   src/mynetd.cpp src/throne/android_jni.cpp "$LLHTTP_OBJ_DIR"/*.o \
-  "${OPENSSL_LIBS[@]}" -lz -llog \
+  thirdparty/luajit/src/libluajit.a "${OPENSSL_LIBS[@]}" -lz -llog \
   -o "$OUTPUT_DIR/libmynetd.so"
 
 echo "Verifying ELF LOAD segment alignment:"

@@ -6,7 +6,8 @@
  *
  * 设计融合：
  *  - 复用 agentSafety.hpp (工作区沙箱、Command Safety、环境变量清洗、可取消子进程)
- *  - 复用 http/client.hpp (非阻塞 Reactor/Proactor + Forwarder + TransportPipeline HTTP/HTTPS 抓取与 SSRF 校验)
+ *  - WebFetch 专用 HTTP/HTTPS 请求与 SSRF 校验收敛在 agentTools/webFetch.hpp
+ *  - 复用 http/outbound.hpp 的连接运行时与 Reactor/Proactor 注入钩子
  *  - Codewhale spillover head+tail 截断与无异常 glob 匹配
  *  - deepseek-harness 并行只读批执行 / 写操作独占屏障 / 按模型原始顺序提交 / 取消补全配对结果
  *  - termagent Risk 分级与会话级 ApproveFn 门禁
@@ -14,10 +15,10 @@
 
 #include "agentSafety.hpp"
 #include "agentSession.hpp"
+#include "agentTools/webFetch.hpp"
 #include "agentTypes.hpp"
 #include "config/json.hpp"
-#include "http/client.hpp"
-
+#include "http/outbound.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -40,8 +41,6 @@ namespace mynet::agent
 
     namespace detail
     {
-        using mynet::http::ssrfCheckUrl;
-
         [[nodiscard]] inline std::expected<std::filesystem::path, std::string>
         resolveInRoot(const std::string &root, std::string_view userPath)
         {
@@ -219,7 +218,7 @@ namespace mynet::agent
         int bashTimeoutMs{30000};
         size_t toolSpilloverLimit{32768};
         std::stop_token stopToken{};
-        http::ClientLoopHooks loopHooks{};
+        handler::HandlerOutboundHttp::ClientLoopHooks loopHooks{};
     };
 
     struct Tool
@@ -1018,16 +1017,20 @@ namespace mynet::agent
             std::string curUrl(rawUrl);
             for (int hop = 0; hop < 4; ++hop)
             {
-                http::HttpClientOptions opts;
+                if (auto ssrf = detail::ssrfCheckUrl(curUrl); !ssrf)
+                {
+                    return std::unexpected(ssrf.error());
+                }
+
+                detail::WebFetchRequestOptions opts;
                 opts.method = method;
                 opts.url = curUrl;
-                opts.checkSsrf = true;
                 opts.timeout = std::chrono::milliseconds(timeoutMs);
                 opts.maxResponseBytes = 512 * 1024;
                 opts.headers = {{"Accept", "text/plain, text/markdown, application/json;q=0.9, */*;q=0.8"}};
                 opts.loopHooks = ctx.loopHooks;
 
-                auto resp = http::HttpClient::request(opts, nullptr, ctx.stopToken);
+                auto resp = detail::WebFetchClient::request(opts, nullptr, ctx.stopToken);
                 if (!resp.error.empty())
                 {
                     return std::unexpected(resp.error);
@@ -1043,8 +1046,7 @@ namespace mynet::agent
                             break;
                         }
                     }
-                    if (!nextLoc.empty() &&
-                        (nextLoc.starts_with("http://") || nextLoc.starts_with("https://")))
+                    if (!nextLoc.empty() && (nextLoc.starts_with("http://") || nextLoc.starts_with("https://")))
                     {
                         curUrl = std::move(nextLoc);
                         continue;

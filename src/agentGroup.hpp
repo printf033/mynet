@@ -18,7 +18,9 @@
 #include "config/json.hpp"
 #include "dialerManager.hpp"
 #include "forwarder.hpp"
+#include "openai/acceptor.hpp"
 #include "openai/inbound.hpp"
+#include "openai/dialer.hpp"
 #include "openai/outbound.hpp"
 #include "router.hpp"
 
@@ -735,7 +737,7 @@ namespace mynet::agent
         ApproveFn approveFn{nullptr};
         ExtraToolsFn extraToolsFn{nullptr};
 
-        http::ClientLoopHooks loopHooks{};
+        handler::HandlerOutboundHttp::ClientLoopHooks loopHooks{};
         CoreKernelBridge kernelBridge{};
 
         AgentRuntime() = default;
@@ -943,8 +945,7 @@ namespace mynet::agent
                     rt->agentConfig.modelTimeoutMs > 0 ? rt->agentConfig.modelTimeoutMs : 120000);
                 if (rt->dialer != nullptr)
                 {
-                    if ((rt->loopHooks.active() || rt->loopHooks.launchForwardSession) &&
-                        !rt->dialer->loopHooks().launchForwardSession)
+                    if (rt->loopHooks.active() && !rt->dialer->loopHooks().active())
                     {
                         rt->dialer->setLoopHooks(rt->loopHooks);
                     }
@@ -1234,7 +1235,7 @@ namespace mynet::agent
                 rt->id = defaultId_;
             }
             std::lock_guard<std::mutex> lk(mu_);
-            if (lastHooks_.active() || lastHooks_.launchForwardSession)
+            if (lastHooks_.active())
             {
                 rt->loopHooks = lastHooks_;
                 if (rt->dialer != nullptr)
@@ -1314,6 +1315,32 @@ namespace mynet::agent
             return out;
         }
 
+        [[nodiscard]] inline size_t modelContextWindow(std::string_view model) const
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (const auto &id : memberOrder_)
+            {
+                auto it = members_.find(id);
+                if (it == members_.end() || it->second == nullptr || !it->second->enabled)
+                {
+                    continue;
+                }
+                const auto &rt = *it->second;
+                if (rt.modelName == model || rt.id == model)
+                {
+                    return rt.agentConfig.maxContextTokens;
+                }
+                for (const auto &alias : rt.modelAliases)
+                {
+                    if (alias == model)
+                    {
+                        return rt.agentConfig.maxContextTokens;
+                    }
+                }
+            }
+            return 0;
+        }
+
         /**
          * @brief 从当前 Config 装配默认 Agent 与配置声明的协作组成员（保留非 config 注册的扩展成员）
          */
@@ -1385,7 +1412,7 @@ namespace mynet::agent
                     effective.effort = mc.effort;
                 mem->applySettings(effective);
                 mem->loopHooks = lastHooks_;
-                if (mem->dialer != nullptr && (lastHooks_.active() || lastHooks_.launchForwardSession))
+                if (mem->dialer != nullptr && lastHooks_.active())
                 {
                     mem->dialer->setLoopHooks(lastHooks_);
                 }
@@ -1402,7 +1429,8 @@ namespace mynet::agent
         /**
          * @brief 将宿主事件循环钩子与内核桥接广播至组内所有 Agent
          */
-        inline void syncBindings(const http::ClientLoopHooks &hooks, const CoreKernelBridge &bridge,
+        inline void syncBindings(const handler::HandlerOutboundHttp::ClientLoopHooks &hooks,
+                                 const CoreKernelBridge &bridge,
                                  const std::shared_ptr<DialerOpenAi> &fallbackDialer = nullptr)
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -1691,7 +1719,7 @@ namespace mynet::agent
         std::string defaultId_{"default"};
         std::vector<std::string> memberOrder_{};
         std::unordered_map<std::string, std::shared_ptr<AgentRuntime>> members_{};
-        http::ClientLoopHooks lastHooks_{};
+        handler::HandlerOutboundHttp::ClientLoopHooks lastHooks_{};
         CoreKernelBridge lastBridge_{};
 
         AgentTelemetry telemetry_{};
@@ -1835,6 +1863,11 @@ namespace mynet::agent
         {
             acc->setModels({rt->modelName});
             acc->setOnChatRequest(makeAgentChatHandler(rt));
+            acc->setContextWindowProvider(
+                [rt](std::string_view) -> size_t
+                {
+                    return rt->agentConfig.maxContextTokens;
+                });
         }
         return acc;
     }

@@ -1,6 +1,6 @@
 #include "datagram.hpp"
-#include "direct/inbound.hpp"
-#include "direct/outbound.hpp"
+#include "direct/acceptor.hpp"
+#include "direct/dialer.hpp"
 #include <arpa/inet.h>
 #include <chrono>
 #include <gtest/gtest.h>

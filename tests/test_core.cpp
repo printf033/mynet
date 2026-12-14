@@ -1,7 +1,8 @@
 #include "address.hpp"
-#include "config/singbox.hpp"
 #include "core.hpp"
-#include "direct/direct.hpp"
+#include "direct/protocol.hpp"
+#include "direct/inbound.hpp"
+#include "direct/outbound.hpp"
 #if defined(MYNET_ENABLE_URING)
 #include "proactor.hpp"
 #endif
@@ -375,75 +376,6 @@ TEST(CoreTest, ApplyConfigHotReloadClearsStaleRulesAndConfiguresTransport)
     EXPECT_FALSE(core.configureInboundTransport("missing-in", wsCfg).has_value());
     EXPECT_TRUE(core.configureOutboundTransport("direct", wsCfg).has_value());
     EXPECT_FALSE(core.configureOutboundTransport("missing-out", wsCfg).has_value());
-}
-
-TEST(CoreTest, SingBoxDeclarativeTransportAutoWiredInCore)
-{
-    const std::string singboxJson = R"JSON({
-        "inbounds": [
-            {
-                "type": "vless",
-                "tag": "vless-ws-in",
-                "listen": "127.0.0.1",
-                "listen_port": 0,
-                "users": [{"uuid": "de04add9-5c1a-4b08-8e65-244e45cf5483"}],
-                "transport": {
-                    "type": "ws",
-                    "path": "/ws-inbound",
-                    "headers": {"Host": "in.cdn.test"}
-                }
-            }
-        ],
-        "outbounds": [
-            {
-                "type": "vless",
-                "tag": "vless-ws-out",
-                "server": "127.0.0.1",
-                "server_port": 443,
-                "uuid": "de04add9-5c1a-4b08-8e65-244e45cf5483",
-                "tls": {
-                    "enabled": true,
-                    "server_name": "out.sni.test",
-                    "alpn": ["h2", "http/1.1"]
-                },
-                "transport": {
-                    "type": "ws",
-                    "path": "/ws-outbound",
-                    "headers": {"Host": "out.cdn.test"}
-                }
-            }
-        ]
-    })JSON";
-
-    auto parsed = mynet::config::singbox::parseSingBoxConfig(singboxJson);
-    ASSERT_TRUE(parsed.has_value()) << parsed.error();
-    ASSERT_EQ(parsed->inbounds.size(), 1u);
-    EXPECT_EQ(parsed->inbounds[0].transport.type, transport::TransportType::WEBSOCKET);
-    EXPECT_EQ(parsed->inbounds[0].transport.path, "/ws-inbound");
-    EXPECT_EQ(parsed->inbounds[0].transport.host, "in.cdn.test");
-
-    ASSERT_EQ(parsed->outbounds.size(), 1u);
-    EXPECT_EQ(parsed->outbounds[0].transport.type, transport::TransportType::WEBSOCKET);
-    EXPECT_EQ(parsed->outbounds[0].transport.path, "/ws-outbound");
-    EXPECT_EQ(parsed->outbounds[0].transport.host, "out.cdn.test");
-    EXPECT_TRUE(parsed->outbounds[0].transport.enableTls);
-    EXPECT_EQ(parsed->outbounds[0].transport.sni, "out.sni.test");
-    EXPECT_EQ(parsed->outbounds[0].transport.alpnProtocols, "h2,http/1.1");
-
-    Core core(*parsed);
-    auto acc = core.acceptors().get("vless-ws-in");
-    ASSERT_NE(acc, nullptr);
-    EXPECT_EQ(acc->transportConfig().type, transport::TransportType::WEBSOCKET);
-    EXPECT_EQ(acc->transportConfig().path, "/ws-inbound");
-    EXPECT_EQ(acc->transportConfig().host, "in.cdn.test");
-
-    auto dialer = core.dialers().get("vless-ws-out");
-    ASSERT_NE(dialer, nullptr);
-    EXPECT_EQ(dialer->transportConfig().type, transport::TransportType::WEBSOCKET);
-    EXPECT_EQ(dialer->transportConfig().path, "/ws-outbound");
-    EXPECT_EQ(dialer->transportConfig().host, "out.cdn.test");
-    EXPECT_TRUE(dialer->transportConfig().enableTls);
-    EXPECT_EQ(dialer->transportConfig().sni, "out.sni.test");
 }
 
 TEST(CoreTest, AttachEventLoopDrivesOutboundWatchWithoutPolling)

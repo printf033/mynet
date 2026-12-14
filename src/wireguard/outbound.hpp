@@ -1,48 +1,33 @@
 #pragma once
 
-#include "../dialerManager.hpp"
-#include "wireguard.hpp"
-#include <memory>
-#include <string>
-#include <string_view>
-#include <utility>
+#include "../handler.hpp"
+#include "protocol.hpp"
 
-namespace mynet
+namespace mynet::handler
 {
 
-    class DialerWireGuard : public Dialer
+class HandlerOutboundWireGuard : public HandlerOutbound
     {
     private:
-        std::string serverHost_{};
-        uint16_t serverPort_{51820};
         std::string privateKey_{};
         std::string peerPublicKey_{};
+        Address target_{};
 
     public:
-        DialerWireGuard(std::string tag, std::string serverHost, uint16_t serverPort, std::string privateKey = "",
-                        std::string peerPublicKey = "", DialerOptions options = {})
-            : Dialer(std::move(tag), "wireguard", std::move(options)),
-              serverHost_(std::move(serverHost)),
-              serverPort_(serverPort),
-              privateKey_(std::move(privateKey)),
-              peerPublicKey_(std::move(peerPublicKey))
+        HandlerOutboundWireGuard(std::string privateKey, std::string peerPublicKey, const Address &target)
+            : privateKey_(std::move(privateKey)), peerPublicKey_(std::move(peerPublicKey)), target_(target)
         {
         }
 
-        [[nodiscard]] std::string_view serverHost() const noexcept override { return serverHost_; }
-        [[nodiscard]] uint16_t serverPort() const noexcept override { return serverPort_; }
-
-        Result<OutboundDialResult> dialForwarder(const Address &target, DialContext ctx = {}) override
+        void onConnect(int fd) noexcept override
         {
-            return dialForwarderHelper<handler::HandlerOutboundWireGuard>(serverHost_, serverPort_, target, ctx,
-                                                                          privateKey_, peerPublicKey_);
+            HandlerOutbound::onConnect(fd);
+            setStage(OutboundStage::STREAMING);
         }
 
-        Result<int> dialDatagram(const Address &target) override
+        void handle() override
         {
-            (void)target;
-            return std::unexpected(ERR::CONNECT_FAILED);
+            setStage(OutboundStage::STREAMING);
         }
     };
-
-} // namespace mynet
+} // namespace mynet::handler
