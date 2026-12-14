@@ -632,7 +632,13 @@ namespace
         class BenchHttp2Mux : public http2::HandlerHttp2<QuietEchoStream>
         {
         public:
-            void onStreamEnd(uint32_t id) noexcept override { sendResponse(id, 200, "ok"); }
+            void onStreamEnd(uint32_t id) noexcept override
+            {
+                http::ResponseHead head;
+                head.statusCode = 200;
+                (void)sendResponseHead(id, head);
+                (void)sendData(id, "ok", true);
+            }
         };
         BenchHttp2Mux mux;
         [[maybe_unused]] auto _ = mux.appendRequest(BenchHttp2Mux::kClientPreface);

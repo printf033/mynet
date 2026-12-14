@@ -96,19 +96,24 @@ if(PKG_CONFIG_FOUND)
 endif()
 
 find_program(CLANG_BPF_EXE clang)
-if(CLANG_BPF_EXE)
+# eBPF 内核态字节码的编译依赖 <bpf/bpf_helpers.h>（libbpf 头文件）。
+# 缺少该头文件（未安装 libbpf-dev）时跳过 BPF 目标，避免无条件触发 clang -target bpf 编译失败。
+find_path(MYNET_BPF_HELPER_HEADER bpf/bpf_helpers.h)
+if(CLANG_BPF_EXE AND MYNET_BPF_HELPER_HEADER)
     set(MYNET_BPF_SRC "${CMAKE_CURRENT_SOURCE_DIR}/ebpf.bpf.c")
     set(MYNET_BPF_OBJ "${CMAKE_CURRENT_BINARY_DIR}/ebpf.bpf.o")
     set(MYNET_BPF_EMBED "${CMAKE_CURRENT_SOURCE_DIR}/ebpfEmbedded.hpp")
     add_custom_command(
         OUTPUT "${MYNET_BPF_OBJ}" "${MYNET_BPF_EMBED}"
-        COMMAND ${CLANG_BPF_EXE} -O2 -g -target bpf -c "${MYNET_BPF_SRC}" -o "${MYNET_BPF_OBJ}"
+        COMMAND ${CLANG_BPF_EXE} -O2 -g -target bpf -I${MYNET_BPF_HELPER_HEADER}/.. -c "${MYNET_BPF_SRC}" -o "${MYNET_BPF_OBJ}"
         COMMAND ${CMAKE_COMMAND} -E echo "eBPF kernel bytecode compiled: ${MYNET_BPF_OBJ}"
         DEPENDS "${MYNET_BPF_SRC}"
         COMMENT "Compiling eBPF kernel program ${MYNET_BPF_SRC}"
         VERBATIM
     )
     add_custom_target(mynet_bpf ALL DEPENDS "${MYNET_BPF_OBJ}")
+elseif(NOT MYNET_BPF_HELPER_HEADER)
+    message(STATUS "mynet: bpf/bpf_helpers.h not found; skipping eBPF bytecode target")
 endif()
 
 # Sanitizer 辅助目标（用于 tests 和 examples）

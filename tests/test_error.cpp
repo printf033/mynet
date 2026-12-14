@@ -43,10 +43,14 @@ TEST(ERR, TextIsStableForASpotCheckValue)
 
 TEST(ERR, ReflectionNameOf)
 {
+#if !MYLOG_HAS_REFLECTION
+    GTEST_SKIP() << "compiler has no C++26 static reflection; nameOf falls back to UNKNOWN";
+#else
     EXPECT_EQ(nameOf(ERR::BIND_FAILED), "BIND_FAILED");
     EXPECT_EQ(nameOf(ERR::SSL_KEY_MISMATCH), "SSL_KEY_MISMATCH");
     EXPECT_EQ(nameOf(ERR::NOT_INITIALISED), "NOT_INITIALISED");
     EXPECT_EQ(kErrCount, 36);
+#endif
 }
 
 TEST(IO_END, CoversTheFourOrdinaryOutcomesOfATransfer)
@@ -59,10 +63,12 @@ TEST(IO_END, CoversTheFourOrdinaryOutcomesOfATransfer)
     EXPECT_EQ(std::to_underlying(IO_END::FATAL), 3);
     EXPECT_EQ(kIoEndCount, 4);
 
+#if MYLOG_HAS_REFLECTION
     EXPECT_EQ(nameOf(IO_END::WOULDBLOCK), "WOULDBLOCK");
     EXPECT_EQ(nameOf(IO_END::INTERRUPTED), "INTERRUPTED");
     EXPECT_EQ(nameOf(IO_END::EOF_REACHED), "EOF_REACHED");
     EXPECT_EQ(nameOf(IO_END::FATAL), "FATAL");
+#endif
 
     EXPECT_EQ(toString(IO_END::WOULDBLOCK), "socket would block");
     EXPECT_EQ(toString(IO_END::INTERRUPTED), "operation interrupted by signal");

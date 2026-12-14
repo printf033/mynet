@@ -2995,10 +2995,10 @@ namespace mynet::ebpf
                     att.isClassic = false;
                 }
             }
+#endif
             slaveTcAttachments_.clear();
             attachedInterfaces_.clear();
             tcFilterAttached_ = false;
-#endif
         }
 
         bool attachCgroupLocked(const std::string &cgroupPath = "/sys/fs/cgroup")

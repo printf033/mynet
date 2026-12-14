@@ -41,12 +41,22 @@ endif()
 # 全库 no-exception 策略：错误处理统一走 Result<T>/std::expected 与 contract_assert，
 # 源码不使用任何 try/catch/throw；-fno-exceptions 使编译器强制该约定，
 # 遗漏的隐式异常路径（如 STL 扩容 OOM）在此模式下直接 abort，显式可预测。
+include(CheckCXXCompilerFlag)
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    add_compile_options(-fcontracts -freflection -fno-exceptions)
-    add_link_options(-fcontracts)
+    check_cxx_compiler_flag(-fcontracts MYNET_HAVE_F_CONTRACTS)
+    check_cxx_compiler_flag(-freflection MYNET_HAVE_F_REFLECTION)
+    if(MYNET_HAVE_F_CONTRACTS)
+        add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fcontracts>)
+        add_link_options($<$<LINK_LANGUAGE:CXX>:-fcontracts>)
+    endif()
+    if(MYNET_HAVE_F_REFLECTION)
+        add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-freflection>)
+    endif()
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
 elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-    add_compile_options(-fno-exceptions)
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
 endif()
+message(STATUS "mynet: -fcontracts=${MYNET_HAVE_F_CONTRACTS} -freflection=${MYNET_HAVE_F_REFLECTION}")
 
 # -----------------------------------------------------------------------------
 # Options: default to ON for standalone builds, OFF when consumed as a subproject
@@ -72,58 +82,51 @@ set(MYLOG_BUILD_BENCH OFF CACHE BOOL "" FORCE)
 add_subdirectory(thirdparty/mylog)
 
 # -----------------------------------------------------------------------------
-# QUIC / HTTP/3 dependencies
-# Prefer distro-provided libraries, and fetch pinned upstream releases when
-# they are unavailable. ngtcp2's OpenSSL backend requires QUIC-capable OpenSSL.
+# QUIC / HTTP/3 dependencies: vendored in thirdparty/ (tracked in-tree)
+# ngtcp2's OpenSSL crypto backend requires QUIC-capable OpenSSL.
 # -----------------------------------------------------------------------------
-option(MYNET_FETCH_QUIC_DEPS "Fetch ngtcp2 and nghttp3 when system packages are unavailable" ON)
+enable_language(C)
 
-find_package(PkgConfig QUIET)
-if(PKG_CONFIG_FOUND)
-    pkg_check_modules(MYNET_NGTCP2 QUIET IMPORTED_TARGET libngtcp2>=1.26)
-    pkg_check_modules(MYNET_NGTCP2_CRYPTO QUIET IMPORTED_TARGET libngtcp2_crypto_ossl>=1.26)
-    pkg_check_modules(MYNET_NGHTTP3 QUIET IMPORTED_TARGET libnghttp3>=1.19)
-endif()
+# Subproject options (static, library-only, OpenSSL backend)
+set(ENABLE_LIB_ONLY ON)
+set(ENABLE_STATIC_LIB ON)
+set(ENABLE_SHARED_LIB OFF)
+set(ENABLE_OPENSSL ON)
+set(BUILD_TESTING OFF)
 
-if(MYNET_NGTCP2_FOUND AND MYNET_NGTCP2_CRYPTO_FOUND AND MYNET_NGHTTP3_FOUND)
-    set(MYNET_QUIC_LIBRARIES
-        PkgConfig::MYNET_NGTCP2_CRYPTO
-        PkgConfig::MYNET_NGTCP2
-        PkgConfig::MYNET_NGHTTP3
-    )
-elseif(MYNET_FETCH_QUIC_DEPS)
-    enable_language(C)
-    include(FetchContent)
+add_subdirectory(thirdparty/nghttp3)
+add_subdirectory(thirdparty/ngtcp2)
 
-    set(ENABLE_LIB_ONLY ON)
-    set(ENABLE_STATIC_LIB ON)
-    set(ENABLE_SHARED_LIB OFF)
-    set(ENABLE_OPENSSL ON)
-    set(BUILD_TESTING OFF)
-
-    FetchContent_Declare(
-        nghttp3
-        GIT_REPOSITORY https://github.com/ngtcp2/nghttp3.git
-        GIT_TAG v1.19.0
-        GIT_SHALLOW TRUE
-    )
-    FetchContent_Declare(
-        ngtcp2
-        GIT_REPOSITORY https://github.com/ngtcp2/ngtcp2.git
-        GIT_TAG v1.26.0
-        GIT_SHALLOW TRUE
-    )
-    FetchContent_MakeAvailable(nghttp3 ngtcp2)
-
-    if(NOT TARGET ngtcp2_crypto_ossl)
-        message(FATAL_ERROR "ngtcp2 was fetched without its OpenSSL QUIC backend")
-    endif()
-    set(MYNET_QUIC_LIBRARIES ngtcp2_crypto_ossl ngtcp2 nghttp3)
+# Static-only libraries expose *_static target names; accept either spelling.
+if(TARGET ngtcp2_crypto_ossl)
+    set(_mynet_ngtcp2_crypto ngtcp2_crypto_ossl)
+elseif(TARGET ngtcp2_crypto_ossl_static)
+    set(_mynet_ngtcp2_crypto ngtcp2_crypto_ossl_static)
 else()
-    message(FATAL_ERROR
-        "ngtcp2 >= 1.26, ngtcp2_crypto_ossl >= 1.26 and nghttp3 >= 1.19 are required "
-        "(or enable MYNET_FETCH_QUIC_DEPS)")
+    message(FATAL_ERROR "ngtcp2 is missing its OpenSSL QUIC backend")
 endif()
+if(TARGET ngtcp2)
+    set(_mynet_ngtcp2 ngtcp2)
+elseif(TARGET ngtcp2_static)
+    set(_mynet_ngtcp2 ngtcp2_static)
+else()
+    message(FATAL_ERROR "ngtcp2 target is missing")
+endif()
+if(TARGET nghttp3)
+    set(_mynet_nghttp3 nghttp3)
+elseif(TARGET nghttp3_static)
+    set(_mynet_nghttp3 nghttp3_static)
+else()
+    message(FATAL_ERROR "nghttp3 target is missing")
+endif()
+# Upstream nghttp3 only exports $<INSTALL_INTERFACE:include> on its target
+# (it relies on directory-level include_directories for its own sources), so
+# consumers need the in-tree include directories added explicitly.
+target_include_directories(${_mynet_nghttp3} INTERFACE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/nghttp3/lib/includes>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/thirdparty/nghttp3/lib/includes>
+)
+set(MYNET_QUIC_LIBRARIES ${_mynet_ngtcp2_crypto} ${_mynet_ngtcp2} ${_mynet_nghttp3})
 
 # -----------------------------------------------------------------------------
 # Targets

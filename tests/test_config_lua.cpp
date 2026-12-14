@@ -11,7 +11,9 @@
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#if MYLOG_HAS_REFLECTION
 #include <meta>
+#endif
 #include <netinet/tcp.h>
 #include <set>
 #include <sys/socket.h>
@@ -44,6 +46,7 @@ namespace
         ofs.close();
     }
 
+#if MYLOG_HAS_REFLECTION
     /**
      * @brief 用 C++26 静态反射取出某结构体的全部非静态成员名。
      */
@@ -68,6 +71,7 @@ namespace
             out.push_back(prefix + "." + std::string(name));
         }
     }
+#endif
 
 } // namespace
 
@@ -1126,6 +1130,9 @@ TEST(ConfigLua, EveryConfigFieldIsRegisteredWithAReloadMode)
     // MynetConfig 的每一个字段，与 kConfigReloadMap 逐项比对：
     //   - 结构体新增了字段却没登记  -> 测试失败（不允许再来一个"配了不读"）
     //   - 登记表里留了已删除的字段  -> 测试失败（不允许幽灵条目）
+#if !MYLOG_HAS_REFLECTION
+    GTEST_SKIP() << "compiler has no C++26 static reflection; cannot enumerate config fields";
+#else
     std::vector<std::string> actual;
     collectFieldPaths<mynet::ServerConfig>("server", actual);
     collectFieldPaths<mynet::ReactorConfig>("reactor", actual);
@@ -1158,6 +1165,7 @@ TEST(ConfigLua, EveryConfigFieldIsRegisteredWithAReloadMode)
     // 每条登记项都必须能给出明确时机，而不是落到 reloadModeOf 的兜底分支。
     std::set<std::string> unique(registered.begin(), registered.end());
     EXPECT_EQ(unique.size(), registered.size()) << "duplicate entries in kConfigReloadMap";
+#endif
 }
 
 TEST(ConfigLua, LoadsAgentSection)

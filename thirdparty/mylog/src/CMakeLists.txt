@@ -10,10 +10,17 @@ target_compile_features(mylog INTERFACE
     cxx_std_26
 )
 
+include(CheckCXXCompilerFlag)
+check_cxx_compiler_flag(-freflection MYLOG_HAVE_F_REFLECTION)
+
 target_compile_options(mylog INTERFACE
     $<$<OR:$<CXX_COMPILER_ID:GNU>,$<CXX_COMPILER_ID:Clang>>:-Wall -Wextra -fmacro-prefix-map=${mylog_SOURCE_DIR}/=>
-    $<$<CXX_COMPILER_ID:GNU>:-freflection>
 )
+if(MYLOG_HAVE_F_REFLECTION)
+    target_compile_options(mylog INTERFACE
+        $<$<CXX_COMPILER_ID:GNU>:-freflection>
+    )
+endif()
 
 find_package(Threads REQUIRED)
 target_link_libraries(mylog INTERFACE Threads::Threads)

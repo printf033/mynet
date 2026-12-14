@@ -824,7 +824,7 @@ TEST(HandlerHttp3, DeferredResponseKeepsStreamSlotUntilFinish)
     inet_pton(AF_INET, "127.0.0.1", &peer.sin_addr);
 
     std::string headerPayload;
-    encodeHeaders(headerPayload, {{":method", "GET"}, {":path", "/deferred"}});
+    encodeHeaders(headerPayload, std::vector<Header>{{":method", "GET"}, {":path", "/deferred"}});
     std::string request;
     appendFrame(request, std::to_underlying(FRAME_TYPE::HEADERS), headerPayload);
     handler.onDatagram(peer, request.data(), request.size());
