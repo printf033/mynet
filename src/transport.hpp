@@ -75,27 +75,27 @@ namespace mynet::transport
      */
     struct TransportConfig
     {
-        TransportType type{TransportType::TCP};
-        std::string path{"/"};               ///< WebSocket 路径或 gRPC service 名
-        std::string host{""};                ///< HTTP Host / SNI 报头覆盖
-        std::string serviceName{""};         ///< gRPC 专属 service 命名 (如 "TunService")
-        uint32_t maxEarlyData{0};            ///< 0-RTT Early-Data 限制 (WebSocket / TLS 1.3)
-        std::string earlyDataHeaderName{""}; ///< Early Data 携带 HTTP 请求头名 (如 "Sec-WebSocket-Protocol")
-        bool enableTls{false};               ///< 是否在该传输链最外层启用 TLS
-        std::string sni{""};                 ///< 客户端 SNI 主机名（空则回退 host）
-        std::string alpnProtocols{""};       ///< TLS ALPN 协商列表（逗号分隔）
-        std::string certFile{""};            ///< 服务端 TLS 证书路径
-        std::string keyFile{""};             ///< 服务端 TLS 私钥路径
-        std::string caFile{""};              ///< CA 根证书路径（可选）
-        std::string utlsFingerprint{""};     ///< uTLS 客户端指纹 ("chrome", "firefox", "safari", "ios", "random")
-        bool enableReality{false};           ///< 是否启用 REALITY 伪装传输
-        std::string realityPublicKey{""};    ///< REALITY 服务端 X25519 公钥 (Base64url)
-        std::string realityPrivateKey{""};   ///< REALITY 服务端 X25519 私钥 (Base64url)
-        std::string realityShortId{""};      ///< REALITY ShortID (Hex, 0-16 hex chars)
-        std::string realityServerName{""};   ///< REALITY 伪装目标域名
-        bool acmeEnabled{false};             ///< 是否启用 ACME 自动证书
-        std::vector<std::string> acmeDomains{};
-        std::string acmeEmail{""};
+        TransportType type;
+        std::string path;                ///< WebSocket 路径或 gRPC service 名
+        std::string host;                ///< HTTP Host / SNI 报头覆盖
+        std::string serviceName;         ///< gRPC 专属 service 命名 (如 "TunService")
+        uint32_t maxEarlyData;           ///< 0-RTT Early-Data 限制 (WebSocket / TLS 1.3)
+        std::string earlyDataHeaderName; ///< Early Data 携带 HTTP 请求头名 (如 "Sec-WebSocket-Protocol")
+        bool enableTls;                  ///< 是否在该传输链最外层启用 TLS
+        std::string sni;                 ///< 客户端 SNI 主机名（空则回退 host）
+        std::string alpnProtocols;       ///< TLS ALPN 协商列表（逗号分隔）
+        std::string certFile;            ///< 服务端 TLS 证书路径
+        std::string keyFile;             ///< 服务端 TLS 私钥路径
+        std::string caFile;              ///< CA 根证书路径（可选）
+        std::string utlsFingerprint;     ///< uTLS 客户端指纹 ("chrome", "firefox", "safari", "ios", "random")
+        bool enableReality;              ///< 是否启用 REALITY 伪装传输
+        std::string realityPublicKey;    ///< REALITY 服务端 X25519 公钥 (Base64url)
+        std::string realityPrivateKey;   ///< REALITY 服务端 X25519 私钥 (Base64url)
+        std::string realityShortId;      ///< REALITY ShortID (Hex, 0-16 hex chars)
+        std::string realityServerName;   ///< REALITY 伪装目标域名
+        bool acmeEnabled;                ///< 是否启用 ACME 自动证书
+        std::vector<std::string> acmeDomains;
+        std::string acmeEmail;
 
         TransportConfig() = default;
     };
@@ -130,7 +130,8 @@ namespace mynet::transport
         [[nodiscard]] virtual std::optional<std::string> startHandshake() { return std::nullopt; }
 
         /**
-         * @brief 摄入来自下层/网络的原始字节：推进握手，将需回写的握手或控制帧推入 wireOut，将解包出的上层字节追加至 appOut
+         * @brief 摄入来自下层/网络的原始字节：推进握手，将需回写的握手或控制帧推入 wireOut，将解包出的上层字节追加至
+         * appOut
          */
         [[nodiscard]] virtual Result<> onWireInput(std::span<const uint8_t> wireIn, RequestBuffer &appOut,
                                                    ResponseQueue &wireOut)
@@ -476,14 +477,13 @@ namespace mynet::transport
                 scratchA_.swap(scratchB_);
                 scratchB_.reset();
 
-                if (layer->isReady() && (i + 1) < layers_.size() &&
-                    layers_[i + 1] != nullptr && layers_[i + 1]->state() == TransportState::INITIAL)
+                if (layer->isReady() && (i + 1) < layers_.size() && layers_[i + 1] != nullptr &&
+                    layers_[i + 1]->state() == TransportState::INITIAL)
                 {
                     auto nextHs = layers_[i + 1]->startHandshake();
                     if (nextHs.has_value() && !nextHs->empty())
                     {
-                        std::span<const uint8_t> hsp(reinterpret_cast<const uint8_t *>(nextHs->data()),
-                                                     nextHs->size());
+                        std::span<const uint8_t> hsp(reinterpret_cast<const uint8_t *>(nextHs->data()), nextHs->size());
                         if (auto r = pushDownFromLayer(i + 1, hsp, wireOut); !r)
                         {
                             return r;

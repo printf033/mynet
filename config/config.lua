@@ -179,6 +179,13 @@ security = {
     -- 默认留空 = 不协商 ALPN，与引入配置驱动之前的行为一致：没实现 h2 的服务端
     -- 不应该对客户端宣告 h2。确实实现了对应协议时再填入，例如 "h2,http/1.1"。
     alpnProtocols = "",
+    tls13CipherSuites = "",
+
+    minVersion = 0x0303,
+    maxVersion = 0,
+    sessionTimeout = 3600,
+    enableSessionTickets = true,
+    numTickets = 2,
 
     -- TLS 会话缓存标识上下文 [启动]
     sessionIdContext = "mynet"
@@ -268,6 +275,11 @@ forwarder = {
     -- splice(2) 单次管道移动分块上限 (字节，默认 64 KiB) [热]
     spliceChunkSize = 64 * 1024,
 
+    splicePipeSize = 1024 * 1024,
+    spliceBatchSize = 4 * 1024 * 1024,
+    spliceMaxRounds = 16,
+    pumpReadMaxRounds = 64,
+
     -- 用户态回退双向缓冲泵送分块大小 (字节，默认 16 KiB) [热]
     bufferChunkSize = 16 * 1024,
 
@@ -328,6 +340,7 @@ ebpf = {
 
     -- 内网回环网卡 (LAN) [启动]
     lanInterface = "lo",
+    bpfObjectPath = "",
 
     -- 本地 TProxy 代理监听端口 [启动]
     tproxyPort = 12345,
@@ -342,7 +355,21 @@ ebpf = {
     enableLpmGeoIp = true,
 
     -- 是否拦截 QUIC (UDP 443) 迫使其降级至 TCP [热]
-    dropQuic = false
+    dropQuic = false,
+
+    cgroupPath = "/sys/fs/cgroup",
+    enableDoubleEpoch = true,
+    enableMapPinning = false,
+    bpffsDir = "/sys/fs/bpf/mynet",
+    asymmetricGateway = false,
+    gatewayMac = "",
+    wanMac = "",
+    enableConnStateJanitor = true,
+    enableSkAssign = false,
+    enableUnconnectedUdpAttribution = true,
+    virtualInterface = "",
+    rateLimitWindowMs = 1000,
+    tproxyPortProtect = false
 }
 
 -- -----------------------------------------------------------------------------
@@ -427,16 +454,7 @@ agent = {
     apiKey = "",
 
     -- 对外暴露的模型名 [热]
-    model = "mynet-agent",
-
-    -- 上游大模型 Base URL [热]
-    upstreamUrl = "https://free.hiyo.top/v1",
-
-    -- 上游大模型 API Key [热]
-    upstreamApiKey = "",
-
-    -- 上游大模型名称 [热]
-    upstreamModel = "gpt-6-luna",
+    model = "mynet",
 
     -- 系统提示词（留空则使用内核默认提示词）[热]
     systemPrompt = "",
@@ -490,7 +508,9 @@ agent = {
     maxContinuations = 2,
 
     -- 最大空响应重试次数 [热]
-    maxEmptyRetries = 2
+    maxEmptyRetries = 2,
+
+    members = {}
 }
 
 --------------------------------------------------------------------------------

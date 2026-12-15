@@ -13,6 +13,42 @@ using namespace mynet;
 
 namespace
 {
+    inline SecurityConfig testSecurityConfig()
+    {
+        SecurityConfig config{};
+        config.minVersion = TLS1_2_VERSION;
+        config.sessionTimeout = 3600;
+        config.enableSessionTickets = true;
+        config.numTickets = 2;
+        config.sessionIdContext = "mynet";
+        return config;
+    }
+
+    class ScopedTestRuntimeConfig
+    {
+        MynetConfig saved_{mynet::getMynetConfig()};
+
+    public:
+        ScopedTestRuntimeConfig()
+        {
+            MynetConfig config{};
+            config.connection.responseCapacity = 64;
+            config.connection.readChunkSize = 4096;
+            config.connection.maxRequestBytes = 4 * 1024 * 1024;
+            config.connection.writeHighWaterMark = 4 * 1024 * 1024;
+            config.connection.writeHardCapFactor = 2;
+            config.connection.spliceChunkSize = 64 * 1024;
+            config.connection.maxWriteIov = 16;
+            config.connection.readHighWaterMark = 64 * 1024;
+            config.connection.maxDrainRounds = 64;
+            config.proxy.autoReplyConnectSuccess = true;
+            config.security = testSecurityConfig();
+            mynet::publishMynetConfig(std::move(config));
+        }
+
+        ~ScopedTestRuntimeConfig() { mynet::publishMynetConfig(std::move(saved_)); }
+    };
+
     inline std::pair<std::string, std::string> findTestCerts()
     {
         const std::filesystem::path candidates[] = {"../../certs/ser.crt", "../certs/ser.crt", "certs/ser.crt"};
@@ -33,7 +69,7 @@ namespace
 
 TEST(TlsOptions, AppliesProtocolRangeAndCipherPolicies)
 {
-    SecurityConfig options;
+    SecurityConfig options = testSecurityConfig();
     options.minVersion = TLS1_2_VERSION;
     options.maxVersion = TLS1_3_VERSION;
     options.ciphers = "HIGH:!aNULL:!MD5";
@@ -54,21 +90,21 @@ TEST(TlsOptions, RejectsInvalidVersionRangesAndAlpnEntries)
     SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
     ASSERT_NE(ctx, nullptr);
 
-    SecurityConfig invalidRange;
+    SecurityConfig invalidRange = testSecurityConfig();
     invalidRange.minVersion = TLS1_3_VERSION;
     invalidRange.maxVersion = TLS1_2_VERSION;
     EXPECT_EQ(detail::configureTlsContext(ctx, invalidRange, true).error(), ERR::SSL_CONFIG_FAILED);
 
-    SecurityConfig oversizedAlpn;
+    SecurityConfig oversizedAlpn = testSecurityConfig();
     oversizedAlpn.alpnProtocols = std::string(256, 'x');
     EXPECT_EQ(detail::configureTlsContext(ctx, oversizedAlpn, true).error(), ERR::SSL_CONFIG_FAILED);
 
     SSL_CTX_free(ctx);
 }
 
-TEST(TlsOptions, PreservesTheTls12MinimumByDefault)
+TEST(TlsOptions, AppliesTheExplicitTls12Minimum)
 {
-    SecurityConfig options;
+    SecurityConfig options = testSecurityConfig();
     SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
     ASSERT_NE(ctx, nullptr);
     EXPECT_TRUE(detail::configureTlsContext(ctx, options, true));
@@ -79,7 +115,7 @@ TEST(TlsOptions, PreservesTheTls12MinimumByDefault)
 
 TEST(TlsOptions, ServerAlpnUsesConfiguredServerPreference)
 {
-    SecurityConfig options;
+    SecurityConfig options = testSecurityConfig();
     options.alpnProtocols = "http/1.1,h2";
     auto alpnList = detail::splitAlpnList(options.alpnProtocols);
     const unsigned char clientProtocols[] = {2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
@@ -96,7 +132,7 @@ TEST(TlsOptions, ServerAlpnUsesConfiguredServerPreference)
 
 TEST(TlsOptions, RejectsMalformedClientAlpnList)
 {
-    SecurityConfig options;
+    SecurityConfig options = testSecurityConfig();
     options.alpnProtocols = "h2";
     auto alpnList = detail::splitAlpnList(options.alpnProtocols);
     const unsigned char malformedProtocols[] = {4, 'h', '2'};
@@ -110,7 +146,7 @@ TEST(TlsOptions, RejectsMalformedClientAlpnList)
 
 TEST(TlsFactory, CreateServerContextRejectsInvalidPaths)
 {
-    SecurityConfig options;
+    SecurityConfig options = testSecurityConfig();
     auto res = detail::createServerContext("nonexistent_cert.crt", "nonexistent_key.key", options);
     EXPECT_FALSE(res.has_value());
     EXPECT_EQ(res.error(), ERR::SSL_CERT_FAILED);
@@ -122,7 +158,7 @@ TEST(TlsFactory, CreateServerContextRejectsInvalidPaths)
 
 TEST(TlsOptions, ConfiguresSessionResumptionAndTickets)
 {
-    SecurityConfig options;
+    SecurityConfig options = testSecurityConfig();
     options.sessionTimeout = 7200;
     options.enableSessionTickets = true;
     options.numTickets = 3;
@@ -133,7 +169,7 @@ TEST(TlsOptions, ConfiguresSessionResumptionAndTickets)
     EXPECT_EQ(SSL_CTX_get_timeout(ctx), 7200);
 
     // 验证禁用 Ticket
-    SecurityConfig noTicketOpt;
+    SecurityConfig noTicketOpt = testSecurityConfig();
     noTicketOpt.enableSessionTickets = false;
     EXPECT_TRUE(detail::configureTlsContext(ctx, noTicketOpt, true));
     EXPECT_TRUE(SSL_CTX_get_options(ctx) & SSL_OP_NO_TICKET);
@@ -148,7 +184,7 @@ TEST(TlsFactory, CreateQuicServerContext)
     {
         GTEST_SKIP() << "certs/ser.crt not reachable";
     }
-    SecurityConfig options;
+    SecurityConfig options = testSecurityConfig();
     auto res = detail::createServerContext(cert.c_str(), key.c_str(), options, TlsProtocolType::DatagramQuic);
     ASSERT_TRUE(res.has_value());
     SSL_CTX *ctx = *res;
@@ -165,7 +201,7 @@ TEST(SniCertificateManager, DispatchesExactAndWildcardDomains)
         GTEST_SKIP() << "certs/ser.crt not reachable";
     }
     SniCertificateManager manager;
-    SecurityConfig opt;
+    SecurityConfig opt = testSecurityConfig();
 
     auto defRes = detail::createServerContext(cert.c_str(), key.c_str(), opt);
     ASSERT_TRUE(defRes.has_value());
@@ -198,7 +234,7 @@ TEST(SniCertificateManager, HotReloadReplacesExistingContext)
         GTEST_SKIP() << "certs/ser.crt not reachable";
     }
     SniCertificateManager manager;
-    SecurityConfig opt;
+    SecurityConfig opt = testSecurityConfig();
 
     auto defRes = detail::createServerContext(cert.c_str(), key.c_str(), opt);
     ASSERT_TRUE(defRes.has_value());
@@ -236,9 +272,9 @@ TEST(ConnectionTls, TlsTransportHandshakeDisablesSpliceAndRelaysEncryptedData)
         GTEST_SKIP() << "certs/ser.crt not reachable";
     }
 
-    auto srvTls = mynet::tls::TlsTransport::createServer(cert.c_str(), key.c_str());
+    auto srvTls = mynet::tls::TlsTransport::createServer(cert.c_str(), key.c_str(), testSecurityConfig());
     ASSERT_TRUE(srvTls.has_value());
-    auto cliTls = mynet::tls::TlsTransport::createClient("localhost");
+    auto cliTls = mynet::tls::TlsTransport::createClient("localhost", testSecurityConfig());
     ASSERT_TRUE(cliTls.has_value());
 
     auto serverHandlerPtr = std::make_unique<Handler>();
@@ -296,13 +332,15 @@ TEST(ConnectionTls, TlsTransportHandshakeDisablesSpliceAndRelaysEncryptedData)
 
 TEST(ConnectionTls, StackedTlsWebSocketSocks5EndToEndAndAcceptorContextReuse)
 {
+    ScopedTestRuntimeConfig runtimeConfig;
+
     auto [cert, key] = findTestCerts();
     if (cert.empty())
     {
         GTEST_SKIP() << "certs/ser.crt not reachable";
     }
 
-    mynet::transport::TransportConfig srvCfg;
+    mynet::transport::TransportConfig srvCfg{};
     srvCfg.type = mynet::transport::TransportType::WEBSOCKET;
     srvCfg.enableTls = true;
     srvCfg.certFile = cert;
@@ -320,11 +358,10 @@ TEST(ConnectionTls, StackedTlsWebSocketSocks5EndToEndAndAcceptorContextReuse)
     ASSERT_NE(serverHandlerB, nullptr);
 
     Handler clientHandler;
-    auto cliTls = mynet::tls::TlsTransport::createClient("localhost");
+    auto cliTls = mynet::tls::TlsTransport::createClient("localhost", mynet::getSecurityConfig());
     ASSERT_TRUE(cliTls.has_value());
     clientHandler.addTransportLayer(std::move(*cliTls));
-    clientHandler.addTransportLayer(
-        std::make_unique<mynet::websocket::WebSocketSession>(false, "/socks", "localhost"));
+    clientHandler.addTransportLayer(std::make_unique<mynet::websocket::WebSocketSession>(false, "/socks", "localhost"));
     ASSERT_TRUE(clientHandler.startTransportHandshake().has_value());
 
     // 预先推送 SOCKS5 方法协商：在 TLS+WS 就绪前应缓存在 pendingAppTx_ 中并在握手就绪后自动封包发出
@@ -346,7 +383,9 @@ TEST(ConnectionTls, StackedTlsWebSocketSocks5EndToEndAndAcceptorContextReuse)
             while (serverHandlerA->hasResponse())
             {
                 std::string w = serverHandlerA->takeResponse();
-                ASSERT_TRUE(clientHandler.appendRequest(w.data(), static_cast<ssize_t>(w.size())).has_value());
+                const auto appended = clientHandler.appendRequest(w.data(), static_cast<ssize_t>(w.size()));
+                ASSERT_TRUE(appended.has_value())
+                    << "client failed to append server response, error=" << static_cast<int>(appended.error());
                 moved = true;
             }
             clientHandler.drive();
@@ -379,7 +418,7 @@ TEST(ConnectionTls, StackedTlsWebSocketSocks5EndToEndAndAcceptorContextReuse)
     clientHandler.requestClear();
 
     // 验证 Dialer 配置 TLS 后 dialForwarderHelper 自动触发 ClientHello
-    mynet::transport::TransportConfig cliCfg;
+    mynet::transport::TransportConfig cliCfg{};
     cliCfg.enableTls = true;
     cliCfg.sni = "localhost";
     DialerSocks5 dialer("s5-out", "127.0.0.1", 1080);

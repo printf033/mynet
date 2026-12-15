@@ -8,6 +8,7 @@
 #include "http2/frame.hpp"
 #include "http2/handler.hpp"
 #include "http2/outbound.hpp"
+#include "test_config_support.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <gtest/gtest.h>
@@ -387,10 +388,8 @@ TEST(HandlerOutboundHttp2, RespectsRequestFlowControlAndResumesOnWindowUpdate)
     std::string updates;
     std::string increment;
     frame::appendBigEndian32(increment, 5000);
-    appendFrame(updates, FrameView{.streamId = 0, .type = FRAME_TYPE::WINDOW_UPDATE, .flags = 0,
-                                   .payload = increment});
-    appendFrame(updates, FrameView{.streamId = 1, .type = FRAME_TYPE::WINDOW_UPDATE, .flags = 0,
-                                   .payload = increment});
+    appendFrame(updates, FrameView{.streamId = 0, .type = FRAME_TYPE::WINDOW_UPDATE, .flags = 0, .payload = increment});
+    appendFrame(updates, FrameView{.streamId = 1, .type = FRAME_TYPE::WINDOW_UPDATE, .flags = 0, .payload = increment});
     ASSERT_TRUE(client.appendRequest(updates));
     client.handle();
 
@@ -468,19 +467,18 @@ TEST(HandlerHttp2, FirstProcessAnnouncesSettings)
 TEST(AcceptorHttp2Server, DispatchesRequestsToTheSharedStreamingHandler)
 {
     bool requestHandled = false;
-    AcceptorHttp2Server acceptor(
-        "http2-test", "127.0.0.1", 0,
-        [&requestHandled](http::Request request, http::ResponseSink response)
-        {
-            requestHandled = true;
-            EXPECT_EQ(request.method, "GET");
-            EXPECT_EQ(request.target, "/");
-            http::ResponseHead head;
-            head.statusCode = 200;
-            ASSERT_TRUE(response.begin(std::move(head)));
-            ASSERT_TRUE(response.write("ok"));
-            ASSERT_TRUE(response.finish());
-        });
+    AcceptorHttp2Server acceptor("http2-test", "127.0.0.1", 0,
+                                 [&requestHandled](http::Request request, http::ResponseSink response)
+                                 {
+                                     requestHandled = true;
+                                     EXPECT_EQ(request.method, "GET");
+                                     EXPECT_EQ(request.target, "/");
+                                     http::ResponseHead head;
+                                     head.statusCode = 200;
+                                     ASSERT_TRUE(response.begin(std::move(head)));
+                                     ASSERT_TRUE(response.write("ok"));
+                                     ASSERT_TRUE(response.finish());
+                                 });
 
     const std::string_view preface = HandlerHttp2<>::kClientPreface;
     const auto initialBytes = std::span(reinterpret_cast<const uint8_t *>(preface.data()), preface.size());
@@ -1740,12 +1738,9 @@ TEST(HandlerHttp2, DeferredResponseUsesExistingStreamUntilFinish)
 {
     ProbeMux mux;
     http::ResponseSink deferred;
-    mux.setRequestHandler([&deferred](http::Request, http::ResponseSink response) {
-        deferred = std::move(response);
-    });
+    mux.setRequestHandler([&deferred](http::Request, http::ResponseSink response) { deferred = std::move(response); });
     mux.warmUp();
-    mux.push(makeFrame(FRAME_TYPE::HEADERS, 1, FrameFlags::kEndHeaders | FrameFlags::kEndStream,
-                       kGetHeadersBlock));
+    mux.push(makeFrame(FRAME_TYPE::HEADERS, 1, FrameFlags::kEndHeaders | FrameFlags::kEndStream, kGetHeadersBlock));
     EXPECT_EQ(mux.openStreams(), 1u);
     EXPECT_TRUE(mux.takeFrames().empty());
 
@@ -1935,12 +1930,14 @@ namespace
 
         EchoMux()
         {
-            setRequestHandler([](http::Request request, http::ResponseSink response) {
-                http::ResponseHead head;
-                (void)response.begin(std::move(head));
-                (void)response.write(std::move(request.body));
-                (void)response.finish();
-            });
+            setRequestHandler(
+                [](http::Request request, http::ResponseSink response)
+                {
+                    http::ResponseHead head;
+                    (void)response.begin(std::move(head));
+                    (void)response.write(std::move(request.body));
+                    (void)response.finish();
+                });
         }
 
         void onProtocolError(STREAM_ERROR code, std::string_view reason) noexcept override
@@ -2382,9 +2379,9 @@ TEST(HandlerHttp2, ManySmallContinuationFragmentsAreAccepted)
     // 不能因为"片数多"就判成洪水——洪水判据必须留给零长帧。
     const std::string value(40u * 1024u, 'v');
     std::string block;
-    block.push_back('\x82');                           // :method GET
-    block.push_back('\x86');                           // :scheme http
-    block.push_back('\x84');                           // :path /
+    block.push_back('\x82');                        // :method GET
+    block.push_back('\x86');                        // :scheme http
+    block.push_back('\x84');                        // :path /
     http2::hpack::encodeInteger(block, 4, 0x00, 0); // 不索引字面量 + 新名称
     http2::hpack::encodeInteger(block, 7, 0x00, 7);
     block += "x-large";

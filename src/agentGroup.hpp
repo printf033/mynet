@@ -19,11 +19,10 @@
 #include "dialerManager.hpp"
 #include "forwarder.hpp"
 #include "openai/acceptor.hpp"
-#include "openai/inbound.hpp"
 #include "openai/dialer.hpp"
+#include "openai/inbound.hpp"
 #include "openai/outbound.hpp"
 #include "router.hpp"
-
 #include <algorithm>
 #include <atomic>
 #include <ctime>
@@ -70,12 +69,16 @@ namespace mynet::agent
     class KernelRouterTool final : public Tool
     {
     public:
-        explicit KernelRouterTool(CoreKernelBridge bridge) noexcept : bridge_(std::move(bridge)) {}
+        explicit KernelRouterTool(CoreKernelBridge bridge) noexcept
+            : bridge_(std::move(bridge))
+        {
+        }
 
         [[nodiscard]] std::string_view name() const noexcept override { return "kernel_router"; }
         [[nodiscard]] std::string_view description() const noexcept override
         {
-            return "Inspect or update mynet Core policy routing rules (list, add_rule, remove_rule, set_default, clear).";
+            return "Inspect or update mynet Core policy routing rules (list, add_rule, remove_rule, set_default, "
+                   "clear).";
         }
         [[nodiscard]] std::string_view parametersSchema() const noexcept override
         {
@@ -103,10 +106,7 @@ namespace mynet::agent
             }
             const std::string_view action = args["action"].asString("list");
             auto validOutbound = [&](std::string_view ob) -> bool
-            {
-                return ob == "direct" || ob == "block" ||
-                       (bridge_.dialers != nullptr && bridge_.dialers->has(ob));
-            };
+            { return ob == "direct" || ob == "block" || (bridge_.dialers != nullptr && bridge_.dialers->has(ob)); };
 
             if (action == "list")
             {
@@ -116,8 +116,8 @@ namespace mynet::agent
                 for (size_t i = 0; i < rules.size(); ++i)
                 {
                     const auto &r = rules[i];
-                    out += "  [" + std::to_string(i) + "] -> " + r.outboundTag + " (hits=" +
-                           std::to_string(r.hitCount()) + ")";
+                    out += "  [" + std::to_string(i) + "] -> " + r.outboundTag +
+                           " (hits=" + std::to_string(r.hitCount()) + ")";
                     if (!r.inboundTags.empty())
                     {
                         out += " inbound=" + r.inboundTags.front();
@@ -191,8 +191,8 @@ namespace mynet::agent
                 }
                 bridge_.router->addRule(std::move(rule));
                 bridge_.notifyRouterChanged();
-                return "added route rule -> `" + std::string(ob) + "` (total=" +
-                       std::to_string(bridge_.router->ruleCount()) + ")";
+                return "added route rule -> `" + std::string(ob) +
+                       "` (total=" + std::to_string(bridge_.router->ruleCount()) + ")";
             }
             if (action == "remove_rule")
             {
@@ -202,8 +202,8 @@ namespace mynet::agent
                     return std::unexpected("route rule index out of range");
                 }
                 bridge_.notifyRouterChanged();
-                return "removed route rule [" + std::to_string(idx) + "] (remaining=" +
-                       std::to_string(bridge_.router->ruleCount()) + ")";
+                return "removed route rule [" + std::to_string(idx) +
+                       "] (remaining=" + std::to_string(bridge_.router->ruleCount()) + ")";
             }
             if (action == "clear")
             {
@@ -225,7 +225,10 @@ namespace mynet::agent
     class KernelNetworkTool final : public Tool
     {
     public:
-        explicit KernelNetworkTool(CoreKernelBridge bridge) noexcept : bridge_(std::move(bridge)) {}
+        explicit KernelNetworkTool(CoreKernelBridge bridge) noexcept
+            : bridge_(std::move(bridge))
+        {
+        }
 
         [[nodiscard]] std::string_view name() const noexcept override { return "kernel_network"; }
         [[nodiscard]] std::string_view description() const noexcept override
@@ -376,15 +379,13 @@ namespace mynet::agent
 
     [[nodiscard]] inline std::string renderCompletion(std::string_view id, std::string_view model,
                                                       std::string_view created, std::string_view content,
-                                                      const Usage &usage,
-                                                      std::string_view finishReason = "stop")
+                                                      const Usage &usage, std::string_view finishReason = "stop")
     {
         return openai::renderCompletionJson(id, model, created, content, usage, finishReason);
     }
 
-    [[nodiscard]] inline std::string renderChunk(std::string_view id, std::string_view model,
-                                                 std::string_view created, std::string_view deltaJson,
-                                                 std::string_view finishReason,
+    [[nodiscard]] inline std::string renderChunk(std::string_view id, std::string_view model, std::string_view created,
+                                                 std::string_view deltaJson, std::string_view finishReason,
                                                  const std::optional<Usage> &usage = std::nullopt)
     {
         return openai::renderChunkJson(id, model, created, deltaJson, finishReason, usage);
@@ -653,10 +654,12 @@ namespace mynet::agent
                 return;
             }
             auto slot = std::make_shared<detail::WorkerSlot>();
-            slot->thread = std::jthread([slot, func = std::forward<Fn>(fn)](std::stop_token st) mutable {
-                func(st);
-                slot->done.store(true, std::memory_order_release);
-            });
+            slot->thread = std::jthread(
+                [slot, func = std::forward<Fn>(fn)](std::stop_token st) mutable
+                {
+                    func(st);
+                    slot->done.store(true, std::memory_order_release);
+                });
             workers_.push_back(std::move(slot));
         }
 
@@ -690,9 +693,8 @@ namespace mynet::agent
     private:
         inline void pruneFinishedLocked()
         {
-            auto it = std::remove_if(workers_.begin(), workers_.end(), [](const std::shared_ptr<detail::WorkerSlot> &w) {
-                return w == nullptr || w->done.load(std::memory_order_acquire);
-            });
+            auto it = std::remove_if(workers_.begin(), workers_.end(), [](const std::shared_ptr<detail::WorkerSlot> &w)
+                                     { return w == nullptr || w->done.load(std::memory_order_acquire); });
             for (auto k = it; k != workers_.end(); ++k)
             {
                 if (*k != nullptr && (*k)->thread.joinable())
@@ -716,17 +718,17 @@ namespace mynet::agent
     public:
         using ExtraToolsFn = std::function<void(std::vector<std::unique_ptr<Tool>> &)>;
 
-        std::string id{"default"};
-        std::string role{"general"};
-        bool enabled{true};
+        std::string id;
+        std::string role;
+        bool enabled;
         bool fromConfig{false};
 
-        std::string workspace{"."};
-        std::string apiKey{};
-        std::string modelName{"mynet-agent"};
-        std::string upstreamUrl{};
-        std::string upstreamApiKey{};
-        std::string upstreamModel{};
+        std::string workspace;
+        std::string apiKey;
+        std::string modelName;
+        std::string upstreamUrl;
+        std::string upstreamApiKey;
+        std::string upstreamModel;
         AgentConfig agentConfig{};
 
         std::vector<std::string> inboundTags{};
@@ -748,9 +750,9 @@ namespace mynet::agent
         inline void applySettings(const mynet::AgentConfig &c)
         {
             enabled = c.enabled;
-            workspace = c.workspace.empty() ? "." : c.workspace;
+            workspace = c.workspace;
             apiKey = c.apiKey;
-            modelName = c.model.empty() ? "mynet-agent" : c.model;
+            modelName = c.model;
 
             const bool upstreamChanged = (upstreamUrl != c.upstreamUrl || upstreamApiKey != c.upstreamApiKey ||
                                           upstreamModel != c.upstreamModel);
@@ -777,6 +779,8 @@ namespace mynet::agent
         [[nodiscard]] static inline std::shared_ptr<AgentRuntime> fromEnv()
         {
             auto rt = std::make_shared<AgentRuntime>();
+            rt->id = "default";
+            rt->role = "general";
             rt->applySettings(getAgentConfig());
             const char *ws = std::getenv("MYNET_AGENT_WORKSPACE");
             const char *srvKey = std::getenv("OPENAI_SERVER_API_KEY");
@@ -889,14 +893,18 @@ namespace mynet::agent
         static constexpr size_t kMaxCoopDepth = 4;
 
         AgentTeamTool(AgentGroup *group, std::string selfId, std::string currentRunId, size_t depth) noexcept
-            : group_(group), selfId_(std::move(selfId)), currentRunId_(std::move(currentRunId)), depth_(depth)
+            : group_(group),
+              selfId_(std::move(selfId)),
+              currentRunId_(std::move(currentRunId)),
+              depth_(depth)
         {
         }
 
         [[nodiscard]] std::string_view name() const noexcept override { return "agent_team"; }
         [[nodiscard]] std::string_view description() const noexcept override
         {
-            return "Collaborate with sibling agents inside the mynet Core AgentGroup (list_agents, delegate, send_message, read_messages).";
+            return "Collaborate with sibling agents inside the mynet Core AgentGroup (list_agents, delegate, "
+                   "send_message, read_messages).";
         }
         [[nodiscard]] std::string_view parametersSchema() const noexcept override
         {
@@ -922,11 +930,10 @@ namespace mynet::agent
     namespace detail
     {
         [[nodiscard]] inline std::expected<std::string, std::string>
-        runSingleAgentTurn(const std::shared_ptr<AgentRuntime> &rt, AgentGroup *group,
-                           std::vector<Message> history, std::string_view modelOverride, uint32_t maxTokensOverride,
-                           std::string_view effortOverride, const Agent::EventFn &externalEventFn,
-                           std::string_view parentRunId, size_t depth, std::stop_token stopToken,
-                           std::string &outRunId, Usage &outUsage)
+        runSingleAgentTurn(const std::shared_ptr<AgentRuntime> &rt, AgentGroup *group, std::vector<Message> history,
+                           std::string_view modelOverride, uint32_t maxTokensOverride, std::string_view effortOverride,
+                           const Agent::EventFn &externalEventFn, std::string_view parentRunId, size_t depth,
+                           std::stop_token stopToken, std::string &outRunId, Usage &outUsage)
         {
             if (rt == nullptr)
             {
@@ -941,8 +948,7 @@ namespace mynet::agent
             }
             else
             {
-                const auto mTimeout = std::chrono::milliseconds(
-                    rt->agentConfig.modelTimeoutMs > 0 ? rt->agentConfig.modelTimeoutMs : 120000);
+                const auto mTimeout = std::chrono::milliseconds(rt->agentConfig.modelTimeoutMs);
                 if (rt->dialer != nullptr)
                 {
                     if (rt->loopHooks.active() && !rt->dialer->loopHooks().active())
@@ -953,9 +959,10 @@ namespace mynet::agent
                 }
                 else if (!rt->upstreamUrl.empty())
                 {
-                    const std::string chosenModel = !rt->upstreamModel.empty()
-                                                        ? rt->upstreamModel
-                                                        : (!modelOverride.empty() ? std::string(modelOverride) : rt->modelName);
+                    const std::string chosenModel =
+                        !rt->upstreamModel.empty()
+                            ? rt->upstreamModel
+                            : (!modelOverride.empty() ? std::string(modelOverride) : rt->modelName);
                     ownedOpenAi = std::make_unique<OpenAiModel>(rt->upstreamUrl, rt->upstreamApiKey, chosenModel,
                                                                 DialerOptions{}, mTimeout);
                     ownedOpenAi->setLoopHooks(rt->loopHooks);
@@ -1029,10 +1036,8 @@ namespace mynet::agent
         }
 
         inline void executeOpenAiChatRequest(const std::shared_ptr<AgentRuntime> &rt,
-                                             const openai::ChatCompletionRequest &req,
-                                             handler::OpenAiResponseSink sink,
-                                             AgentTelemetry *groupTelemetry = nullptr,
-                                             AgentGroup *group = nullptr,
+                                             const openai::ChatCompletionRequest &req, handler::OpenAiResponseSink sink,
+                                             AgentTelemetry *groupTelemetry = nullptr, AgentGroup *group = nullptr,
                                              std::stop_token serverStop = {})
         {
             if (rt == nullptr || !sink.isAlive())
@@ -1063,8 +1068,8 @@ namespace mynet::agent
             if (req.stream)
             {
                 sink.beginSseStream();
-                sink.sendSseData(openai::renderChunkJson(id, respModel, created, R"({"role":"assistant","content":""})",
-                                                         ""));
+                sink.sendSseData(
+                    openai::renderChunkJson(id, respModel, created, R"({"role":"assistant","content":""})", ""));
             }
 
             std::string runIdUnused;
@@ -1096,8 +1101,8 @@ namespace mynet::agent
                                 reqStopSrc->request_stop();
                                 return;
                             }
-                            sink.sendSseData(openai::renderChunkJson(
-                                id, respModel, created, "{\"content\":" + json::quote(piece) + "}", ""));
+                            sink.sendSseData(openai::renderChunkJson(id, respModel, created,
+                                                                     "{\"content\":" + json::quote(piece) + "}", ""));
                         }
                     }
                     else if (e.kind == EventKind::Reasoning && !e.output.empty())
@@ -1130,8 +1135,8 @@ namespace mynet::agent
                 }
                 else
                 {
-                    sink.sendSseData(openai::renderErrorJson(errorMsg.empty() ? "agent failed" : errorMsg,
-                                                             "agent_error"));
+                    sink.sendSseData(
+                        openai::renderErrorJson(errorMsg.empty() ? "agent failed" : errorMsg, "agent_error"));
                 }
                 sink.endSseStream();
             }
@@ -1460,8 +1465,8 @@ namespace mynet::agent
         /**
          * @brief 按模型名 / Agent ID 与入站标签匹配最佳负责成员；无启用成员时返回 nullptr
          */
-        [[nodiscard]] inline std::shared_ptr<AgentRuntime>
-        selectAgent(std::string_view inboundTag, std::string_view requestedModel) const
+        [[nodiscard]] inline std::shared_ptr<AgentRuntime> selectAgent(std::string_view inboundTag,
+                                                                       std::string_view requestedModel) const
         {
             if (!enabled_.load(std::memory_order_acquire))
             {
@@ -1493,9 +1498,8 @@ namespace mynet::agent
                 }
             }
             // 3. 兜底回到默认 Agent
-            if (auto it = members_.find(defaultId_);
-                it != members_.end() && it->second != nullptr && it->second->enabled &&
-                it->second->acceptsInbound(inboundTag))
+            if (auto it = members_.find(defaultId_); it != members_.end() && it->second != nullptr &&
+                                                     it->second->enabled && it->second->acceptsInbound(inboundTag))
             {
                 return it->second;
             }
@@ -1512,8 +1516,7 @@ namespace mynet::agent
             return nullptr;
         }
 
-        [[nodiscard]] inline bool canHandleRequest(std::string_view inboundTag,
-                                                   std::string_view requestedModel) const
+        [[nodiscard]] inline bool canHandleRequest(std::string_view inboundTag, std::string_view requestedModel) const
         {
             return selectAgent(inboundTag, requestedModel) != nullptr;
         }
@@ -1551,8 +1554,9 @@ namespace mynet::agent
             if (sink.hasLoopScheduler())
             {
                 pool_.restart();
-                pool_.spawn([this, rt = std::move(rt), req, sink = std::move(sink)](std::stop_token serverStop) mutable
-                            { detail::executeOpenAiChatRequest(rt, req, std::move(sink), &telemetry_, this, serverStop); });
+                pool_.spawn(
+                    [this, rt = std::move(rt), req, sink = std::move(sink)](std::stop_token serverStop) mutable
+                    { detail::executeOpenAiChatRequest(rt, req, std::move(sink), &telemetry_, this, serverStop); });
             }
             else
             {
@@ -1820,9 +1824,9 @@ namespace mynet::agent
             }
             if (sink.hasLoopScheduler())
             {
-                rt->spawnWorker([rt, req, sink = std::move(sink)](std::stop_token serverStop) mutable {
-                    detail::executeOpenAiChatRequest(rt, req, std::move(sink), nullptr, nullptr, serverStop);
-                });
+                rt->spawnWorker(
+                    [rt, req, sink = std::move(sink)](std::stop_token serverStop) mutable
+                    { detail::executeOpenAiChatRequest(rt, req, std::move(sink), nullptr, nullptr, serverStop); });
             }
             else
             {
@@ -1838,7 +1842,7 @@ namespace mynet::agent
     makeAgentChatHandler(std::shared_ptr<AgentGroup> group, std::string inboundTag = "")
     {
         return [group = std::move(group), inboundTag = std::move(inboundTag)](const openai::ChatCompletionRequest &req,
-                                                                               handler::OpenAiResponseSink sink)
+                                                                              handler::OpenAiResponseSink sink)
         {
             if (group == nullptr)
             {
@@ -1863,11 +1867,8 @@ namespace mynet::agent
         {
             acc->setModels({rt->modelName});
             acc->setOnChatRequest(makeAgentChatHandler(rt));
-            acc->setContextWindowProvider(
-                [rt](std::string_view) -> size_t
-                {
-                    return rt->agentConfig.maxContextTokens;
-                });
+            acc->setContextWindowProvider([rt](std::string_view) -> size_t
+                                          { return rt->agentConfig.maxContextTokens; });
         }
         return acc;
     }

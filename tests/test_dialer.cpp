@@ -434,7 +434,7 @@ TEST(DialerTest, StrategyRoutingOptionsFwmarkAndTransparent)
 
 TEST(DialerTest, DialContextDeferConnectAndPrepareTcpSocket)
 {
-    DialerOptions opts;
+    DialerOptions opts{};
     opts.dscp = 4;
     DialerDirect dialer("defer-direct", opts);
 

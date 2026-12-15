@@ -2,6 +2,7 @@
 #include "http3/handler.hpp"
 #include "quic/quic.hpp"
 #include "quic/varint.hpp"
+#include "test_config_support.hpp"
 #include <gtest/gtest.h>
 
 using namespace mynet;

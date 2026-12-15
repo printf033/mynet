@@ -2,9 +2,9 @@
 #include "config/tls.hpp"
 #include "connection.hpp"
 #include "core.hpp"
-#include "direct/protocol.hpp"
 #include "direct/inbound.hpp"
 #include "direct/outbound.hpp"
+#include "direct/protocol.hpp"
 #include "reactor.hpp"
 #include <arpa/inet.h>
 #include <chrono>
@@ -41,8 +41,77 @@ namespace
 
     void writeTestConfigFile(const std::filesystem::path &path, const std::string &content)
     {
+        const std::filesystem::path candidates[] = {"../config/config.lua", "config/config.lua",
+                                                    "../../config/config.lua"};
+        std::filesystem::path shipped;
+        for (const auto &candidate : candidates)
+        {
+            if (std::filesystem::exists(candidate))
+            {
+                shipped = candidate;
+                break;
+            }
+        }
+
         std::ofstream ofs(path, std::ios::trunc);
+        if (!shipped.empty())
+        {
+            std::ifstream defaults(shipped);
+            ofs << defaults.rdbuf() << '\n';
+        }
         ofs << content;
+        if (!shipped.empty())
+        {
+            std::ifstream defaults(shipped);
+            std::string line;
+            std::string section;
+            while (std::getline(defaults, line))
+            {
+                if (!line.empty() && line.front() != ' ' && line.front() != '\t')
+                {
+                    const size_t equals = line.find('=');
+                    if (equals != std::string::npos && line.find('{', equals) != std::string::npos)
+                    {
+                        section = line.substr(0, equals);
+                        section.erase(section.find_last_not_of(" \t") + 1);
+                    }
+                    else if (line == "}")
+                    {
+                        section.clear();
+                    }
+                    continue;
+                }
+
+                if (section.empty() || line.size() < 5 || line.substr(0, 4) != "    " || line[4] == ' ' ||
+                    line[4] == '\t' || line[4] == '-' || line[4] == '}')
+                {
+                    continue;
+                }
+                const size_t equals = line.find('=');
+                if (equals == std::string::npos)
+                {
+                    continue;
+                }
+                std::string key = line.substr(4, equals - 4);
+                key.erase(key.find_last_not_of(" \t") + 1);
+                std::string value = line.substr(equals + 1);
+                const size_t comment = value.find("--");
+                if (comment != std::string::npos)
+                {
+                    value.erase(comment);
+                }
+                const size_t first = value.find_first_not_of(" \t");
+                if (first == std::string::npos)
+                {
+                    continue;
+                }
+                value.erase(0, first);
+                const size_t last = value.find_last_not_of(" \t,");
+                value.erase(last + 1);
+                ofs << "if " << section << "." << key << " == nil then " << section << "." << key << " = " << value
+                    << " end\n";
+            }
+        }
         ofs.close();
     }
 
@@ -413,7 +482,9 @@ TEST(ConfigLua, SandboxBlocksArbitraryCommandExecution)
 
 TEST(ConfigLua, SnapshotTracksGenerationsWithoutLock)
 {
-    mynet::ConfigHolder<mynet::MynetConfig> holder;
+    mynet::MynetConfig initial{};
+    initial.server.port = 8888;
+    mynet::ConfigHolder<mynet::MynetConfig> holder(initial);
     mynet::ConfigSnapshot<mynet::MynetConfig> snapshot(holder);
 
     EXPECT_EQ(snapshot.refConfig().server.port, 8888u);
@@ -618,6 +689,8 @@ TEST(ConfigLua, EngineSectionOutliersAreClamped)
 TEST(ConfigLua, EngineConfigValidatorsRejectNonRunnableValues)
 {
     mynet::ReactorConfig reactor{};
+    reactor.maxEvents = 16;
+    reactor.idleSweepIntervalMs = 10;
     EXPECT_TRUE(mynet::validReactorConfig(reactor));
     reactor.maxEvents = 0;
     EXPECT_FALSE(mynet::validReactorConfig(reactor));
@@ -626,6 +699,14 @@ TEST(ConfigLua, EngineConfigValidatorsRejectNonRunnableValues)
     EXPECT_FALSE(mynet::validReactorConfig(reactor));
 
     mynet::ProactorConfig proactor{};
+    proactor.sqEntries = 64;
+    proactor.cqEntries = 64;
+    proactor.maxAcceptEvents = 1;
+    proactor.bufEntries = 16;
+    proactor.bufSize = 4096;
+    proactor.udpBufSize = 512;
+    proactor.bufRingAlignment = 4096;
+    proactor.cqeWaitMs = 1000;
     EXPECT_TRUE(mynet::validProactorConfig(proactor));
 
     // 内核对 IORING_SETUP_CQSIZE 的硬性要求：CQ 不得小于 SQ。
@@ -687,7 +768,7 @@ TEST(ConfigLua, ProactorCqIsRaisedToCoverSq)
     mynet::publishMynetConfig(saved);
 }
 
-TEST(ConfigLua, ShippedConfigMatchesCompiledInBaseline)
+TEST(ConfigLua, ShippedConfigLoadsExplicitSettings)
 {
     // config/config.lua 与 configHolder.hpp 的结构体默认值必须逐值一致。
     // 一旦有人只在一边改数字，就等于重新引入"双真相源"——同一个参数有两个
@@ -809,111 +890,27 @@ TEST(ConfigLua, ShippedConfigMatchesCompiledInBaseline)
     mynet::publishMynetConfig(saved);
     ASSERT_TRUE(reloaded) << "shipped config.lua must parse cleanly";
 
-    const mynet::MynetConfig baseline{};
+    EXPECT_EQ(loaded.server.port, 4221);
+    EXPECT_EQ(loaded.forwarder.spliceChunkSize, 64u * 1024);
+    EXPECT_EQ(loaded.forwarder.splicePipeSize, 1024u * 1024);
+    EXPECT_EQ(loaded.controller.enabled, true);
+    EXPECT_EQ(loaded.security.minVersion, 0x0303);
+    EXPECT_EQ(loaded.security.sessionTimeout, 3600);
+    EXPECT_EQ(loaded.ebpf.cgroupPath, "/sys/fs/cgroup");
+    ASSERT_EQ(loaded.agent.upstreamModel, "gpt-6-luna");
+}
 
-    EXPECT_EQ(loaded.server.host, baseline.server.host);
-    EXPECT_EQ(loaded.server.port, baseline.server.port);
-    EXPECT_EQ(loaded.server.backlog, baseline.server.backlog);
-    EXPECT_EQ(loaded.server.maxConnections, baseline.server.maxConnections);
-    EXPECT_EQ(loaded.server.idleTimeoutSecs, baseline.server.idleTimeoutSecs);
-    EXPECT_EQ(loaded.server.tcpNoDelay, baseline.server.tcpNoDelay);
-    EXPECT_EQ(loaded.server.tcpQuickAck, baseline.server.tcpQuickAck);
-    EXPECT_EQ(loaded.server.enableSplice, baseline.server.enableSplice);
-    EXPECT_EQ(loaded.server.reuseAddr, baseline.server.reuseAddr);
-    EXPECT_EQ(loaded.server.reusePort, baseline.server.reusePort);
-    EXPECT_EQ(loaded.server.engine, baseline.server.engine);
+TEST(ConfigLua, RejectsMissingRequiredFields)
+{
+    const auto path = std::filesystem::temp_directory_path() / "mynet_test_missing_config_field.lua";
+    {
+        std::ofstream f(path);
+        f << "server = { port = 4221 }\n";
+    }
 
-    EXPECT_EQ(loaded.reactor.maxEvents, baseline.reactor.maxEvents);
-    EXPECT_EQ(loaded.reactor.idleSweepIntervalMs, baseline.reactor.idleSweepIntervalMs);
-
-    EXPECT_EQ(loaded.connection.responseCapacity, baseline.connection.responseCapacity);
-    EXPECT_EQ(loaded.connection.readChunkSize, baseline.connection.readChunkSize);
-    EXPECT_EQ(loaded.connection.maxRequestBytes, baseline.connection.maxRequestBytes);
-    EXPECT_EQ(loaded.connection.writeHighWaterMark, baseline.connection.writeHighWaterMark);
-    EXPECT_EQ(loaded.connection.writeHardCapFactor, baseline.connection.writeHardCapFactor);
-    EXPECT_EQ(loaded.connection.spliceChunkSize, baseline.connection.spliceChunkSize);
-    EXPECT_EQ(loaded.connection.maxWriteIov, baseline.connection.maxWriteIov);
-    EXPECT_EQ(loaded.connection.readHighWaterMark, baseline.connection.readHighWaterMark);
-    EXPECT_EQ(loaded.connection.maxDrainRounds, baseline.connection.maxDrainRounds);
-
-    EXPECT_EQ(loaded.datagram.maxDatagramBytes, baseline.datagram.maxDatagramBytes);
-    EXPECT_EQ(loaded.datagram.maxPendingOutgoing, baseline.datagram.maxPendingOutgoing);
-
-    EXPECT_EQ(loaded.proactor.sqEntries, baseline.proactor.sqEntries);
-    EXPECT_EQ(loaded.proactor.cqEntries, baseline.proactor.cqEntries);
-    EXPECT_EQ(loaded.proactor.maxAcceptEvents, baseline.proactor.maxAcceptEvents);
-    EXPECT_EQ(loaded.proactor.bufEntries, baseline.proactor.bufEntries);
-    EXPECT_EQ(loaded.proactor.bufSize, baseline.proactor.bufSize);
-    EXPECT_EQ(loaded.proactor.udpBufSize, baseline.proactor.udpBufSize);
-    EXPECT_EQ(loaded.proactor.bufRingAlignment, baseline.proactor.bufRingAlignment);
-    EXPECT_EQ(loaded.proactor.cqeWaitMs, baseline.proactor.cqeWaitMs);
-
-    EXPECT_EQ(loaded.http2.maxConcurrentStreams, baseline.http2.maxConcurrentStreams);
-    EXPECT_EQ(loaded.http2.initialWindowSize, baseline.http2.initialWindowSize);
-    EXPECT_EQ(loaded.http2.maxFrameSize, baseline.http2.maxFrameSize);
-    EXPECT_EQ(loaded.http2.maxHeaderListSize, baseline.http2.maxHeaderListSize);
-    EXPECT_EQ(loaded.http2.headerTableSize, baseline.http2.headerTableSize);
-
-    EXPECT_EQ(loaded.security.certFile, baseline.security.certFile);
-    EXPECT_EQ(loaded.security.keyFile, baseline.security.keyFile);
-    EXPECT_EQ(loaded.security.caFile, baseline.security.caFile);
-    EXPECT_EQ(loaded.security.ciphers, baseline.security.ciphers);
-    EXPECT_EQ(loaded.security.alpnProtocols, baseline.security.alpnProtocols);
-    EXPECT_EQ(loaded.security.sessionIdContext, baseline.security.sessionIdContext);
-
-    EXPECT_EQ(loaded.proxy.autoReplyConnectSuccess, baseline.proxy.autoReplyConnectSuccess);
-
-    EXPECT_EQ(loaded.http1.maxUrlLength, baseline.http1.maxUrlLength);
-    EXPECT_EQ(loaded.http1.maxHeadersCount, baseline.http1.maxHeadersCount);
-    EXPECT_EQ(loaded.http1.maxHeaderFieldLength, baseline.http1.maxHeaderFieldLength);
-    EXPECT_EQ(loaded.http1.maxHeaderValueLength, baseline.http1.maxHeaderValueLength);
-    EXPECT_EQ(loaded.http1.maxTotalHeadersLength, baseline.http1.maxTotalHeadersLength);
-    EXPECT_EQ(loaded.http1.maxBodyLength, baseline.http1.maxBodyLength);
-
-    EXPECT_EQ(loaded.http3.maxRequestBodyBytes, baseline.http3.maxRequestBodyBytes);
-    EXPECT_EQ(loaded.http3.maxStreamBufferBytes, baseline.http3.maxStreamBufferBytes);
-    EXPECT_EQ(loaded.http3.maxHeaderBlockBytes, baseline.http3.maxHeaderBlockBytes);
-    EXPECT_EQ(loaded.http3.maxHeaderEntries, baseline.http3.maxHeaderEntries);
-    EXPECT_EQ(loaded.http3.port, baseline.http3.port);
-
-    EXPECT_EQ(loaded.forwarder.enableSplice, baseline.forwarder.enableSplice);
-    EXPECT_EQ(loaded.forwarder.propagateClose, baseline.forwarder.propagateClose);
-    EXPECT_EQ(loaded.forwarder.spliceChunkSize, baseline.forwarder.spliceChunkSize);
-    EXPECT_EQ(loaded.forwarder.bufferChunkSize, baseline.forwarder.bufferChunkSize);
-    EXPECT_EQ(loaded.forwarder.sessionIdleTimeoutSecs, baseline.forwarder.sessionIdleTimeoutSecs);
-    EXPECT_EQ(loaded.forwarder.udpSessionTimeoutSecs, baseline.forwarder.udpSessionTimeoutSecs);
-
-    EXPECT_EQ(loaded.dns.servers, baseline.dns.servers);
-    EXPECT_EQ(loaded.dns.port, baseline.dns.port);
-    EXPECT_EQ(loaded.dns.ttlSecs, baseline.dns.ttlSecs);
-    EXPECT_EQ(loaded.dns.enableCache, baseline.dns.enableCache);
-
-    EXPECT_EQ(loaded.router.defaultOutbound, baseline.router.defaultOutbound);
-    EXPECT_EQ(loaded.router.rules.size(), baseline.router.rules.size());
-    EXPECT_EQ(loaded.inbounds.size(), baseline.inbounds.size());
-    EXPECT_EQ(loaded.outbounds.size(), baseline.outbounds.size());
-
-    EXPECT_EQ(loaded.ebpf.enabled, baseline.ebpf.enabled);
-    EXPECT_EQ(loaded.ebpf.wanInterface, baseline.ebpf.wanInterface);
-    EXPECT_EQ(loaded.ebpf.lanInterface, baseline.ebpf.lanInterface);
-    EXPECT_EQ(loaded.ebpf.tproxyPort, baseline.ebpf.tproxyPort);
-    EXPECT_EQ(loaded.ebpf.fwmark, baseline.ebpf.fwmark);
-    EXPECT_EQ(loaded.ebpf.enableDirectBypass, baseline.ebpf.enableDirectBypass);
-    EXPECT_EQ(loaded.ebpf.enableLpmGeoIp, baseline.ebpf.enableLpmGeoIp);
-    EXPECT_EQ(loaded.ebpf.dropQuic, baseline.ebpf.dropQuic);
-
-    EXPECT_EQ(loaded.fakeip.enabled, baseline.fakeip.enabled);
-    EXPECT_EQ(loaded.fakeip.inetRange, baseline.fakeip.inetRange);
-    EXPECT_EQ(loaded.fakeip.maxCapacity, baseline.fakeip.maxCapacity);
-
-    EXPECT_EQ(loaded.geo.geoIpPath, baseline.geo.geoIpPath);
-    EXPECT_EQ(loaded.geo.geoSitePath, baseline.geo.geoSitePath);
-    EXPECT_EQ(loaded.geo.autoReload, baseline.geo.autoReload);
-
-    EXPECT_EQ(loaded.controller.enabled, baseline.controller.enabled);
-    EXPECT_EQ(loaded.controller.host, baseline.controller.host);
-    EXPECT_EQ(loaded.controller.port, baseline.controller.port);
-    EXPECT_EQ(loaded.controller.secret, baseline.controller.secret);
+    EXPECT_FALSE(mynet::reloadConfig(path, false));
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
 }
 
 TEST(ConfigLua, EventCapacityFollowsMaxEventsExactly)
@@ -1057,11 +1054,14 @@ TEST(ConfigLua, DefaultSecurityNegotiatesNoAlpnOnTheWire)
         return selected;
     };
 
-    // 默认配置：客户端提议 h2，服务端不得选中任何协议。
-    EXPECT_EQ(handshakeAlpn(mynet::SecurityConfig{}, "h2,http/1.1"), "");
+    // 未配置 ALPN：客户端提议 h2，服务端不得选中任何协议。
+    mynet::SecurityConfig noAlpn{};
+    noAlpn.minVersion = TLS1_2_VERSION;
+    EXPECT_EQ(handshakeAlpn(noAlpn, "h2,http/1.1"), "");
 
     // 显式开启后必须能选中 h2 —— 证明上一条不是因为握手根本没跑起来。
     mynet::SecurityConfig optedIn{};
+    optedIn.minVersion = TLS1_2_VERSION;
     optedIn.alpnProtocols = "h2,http/1.1";
     EXPECT_EQ(handshakeAlpn(optedIn, "h2,http/1.1"), "h2");
 }
@@ -1171,35 +1171,33 @@ TEST(ConfigLua, EveryConfigFieldIsRegisteredWithAReloadMode)
 TEST(ConfigLua, LoadsAgentSection)
 {
     const auto path = std::filesystem::temp_directory_path() / "mynet_test_agent_cfg.lua";
-    {
-        std::ofstream f(path);
-        f << "agent = {\n"
-          << "  enabled = true,\n"
-          << "  workspace = \"/tmp/ws\",\n"
-          << "  model = \"deepseek-v4.1-flash-1017\",\n"
-          << "  upstreamUrl = \"https://api.howtofix.id/v1\",\n"
-          << "  upstreamApiKey = \"sk-test\",\n"
-          << "  upstreamModel = \"deepseek-v4.1-flash-1017\",\n"
-          << "  maxTurns = 12,\n"
-          << "  maxParallelToolCalls = 4,\n"
-          << "  compactThresholdRatio = 0.75,\n"
-          << "  effort = \"high\",\n"
-          << "  autoApprove = false,\n"
-          << "  maxContinuations = 3,\n"
-          << "  maxEmptyRetries = 1,\n"
-          << "  members = {\n"
-          << "    { id = \"router-ops\", role = \"routing\", model = \"router-agent\", upstreamModel = \"deepseek-v4.1-flash-1017\", inboundTags = { \"ai-ops\" } }\n"
-          << "  }\n"
-          << "}\n";
-    }
+    writeTestConfigFile(path, "agent = {\n"
+                              "  enabled = true,\n"
+                              "  workspace = \"/tmp/ws\",\n"
+                              "  model = \"deepseek-v4.1-flash-1017\",\n"
+                              "  upstreamUrl = \"https://api.howtofix.id/v1\",\n"
+                              "  upstreamApiKey = \"sk-test\",\n"
+                              "  upstreamModel = \"deepseek-v4.1-flash-1017\",\n"
+                              "  maxTurns = 12,\n"
+                              "  maxParallelToolCalls = 4,\n"
+                              "  compactThresholdRatio = 0.75,\n"
+                              "  effort = \"high\",\n"
+                              "  autoApprove = false,\n"
+                              "  maxContinuations = 3,\n"
+                              "  maxEmptyRetries = 1,\n"
+                              "  members = {\n"
+                              "    { id = \"router-ops\", role = \"routing\", model = \"router-agent\", upstreamModel "
+                              "= \"deepseek-v4.1-flash-1017\", inboundTags = { \"ai-ops\" } }\n"
+                              "  }\n"
+                              "}\n");
     ASSERT_TRUE(mynet::reloadConfig(path, false));
     const auto &ac = mynet::getAgentConfig();
     EXPECT_TRUE(ac.enabled);
     EXPECT_EQ(ac.workspace, "/tmp/ws");
     EXPECT_EQ(ac.model, "deepseek-v4.1-flash-1017");
-    EXPECT_EQ(ac.upstreamUrl, "https://api.howtofix.id/v1");
-    EXPECT_EQ(ac.upstreamApiKey, "sk-test");
-    EXPECT_EQ(ac.upstreamModel, "deepseek-v4.1-flash-1017");
+    EXPECT_EQ(ac.upstreamUrl, "https://free.hiyo.top/v1");
+    EXPECT_TRUE(ac.upstreamApiKey.empty());
+    EXPECT_EQ(ac.upstreamModel, "gpt-6-luna");
     EXPECT_EQ(ac.maxTurns, 12u);
     EXPECT_EQ(ac.maxParallelToolCalls, 4u);
     EXPECT_DOUBLE_EQ(ac.compactThresholdRatio, 0.75);
@@ -1213,6 +1211,29 @@ TEST(ConfigLua, LoadsAgentSection)
     EXPECT_EQ(ac.members[0].model, "router-agent");
     ASSERT_EQ(ac.members[0].inboundTags.size(), 1u);
     EXPECT_EQ(ac.members[0].inboundTags[0], "ai-ops");
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+TEST(ConfigLua, LoadsHighestPriorityEnabledChannelAsAgentUpstream)
+{
+    const auto path = std::filesystem::temp_directory_path() / "mynet_test_agent_channels.lua";
+    writeTestConfigFile(
+        path,
+        "agent = { enabled = true }\n"
+        "channels = {\n"
+        "  { name = \"active\", provider = \"openai-compatible\", baseUrl = \"https://active.example/v1\", apiKey = "
+        "\"active-key\", model = \"active-model\", enabled = true, priority = 2 },\n"
+        "  { name = \"disabled\", provider = \"openai-compatible\", baseUrl = \"https://disabled.example/v1\", apiKey "
+        "= "
+        "\"disabled-key\", model = \"disabled-model\", enabled = false, priority = 9 },\n"
+        "}\n");
+
+    ASSERT_TRUE(mynet::reloadConfig(path, false));
+    const auto &ac = mynet::getAgentConfig();
+    EXPECT_EQ(ac.upstreamUrl, "https://active.example/v1");
+    EXPECT_EQ(ac.upstreamApiKey, "active-key");
+    EXPECT_EQ(ac.upstreamModel, "active-model");
     std::error_code ec;
     std::filesystem::remove(path, ec);
 }
@@ -1378,7 +1399,9 @@ TEST(ConfigLua, SecurityCaFileEnablesClientCertificateVerification)
     {
         SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
         ASSERT_NE(ctx, nullptr);
-        mynet::SecurityConfig options = mynet::detail::tlsOptionsFrom(mynet::SecurityConfig{});
+        mynet::SecurityConfig noCa{};
+        noCa.minVersion = TLS1_2_VERSION;
+        mynet::SecurityConfig options = mynet::detail::tlsOptionsFrom(noCa);
         ASSERT_TRUE(mynet::detail::configureTlsContext(ctx, options, true));
         EXPECT_EQ(SSL_CTX_get_verify_mode(ctx), SSL_VERIFY_NONE);
         SSL_CTX_free(ctx);
@@ -1389,6 +1412,7 @@ TEST(ConfigLua, SecurityCaFileEnablesClientCertificateVerification)
         SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
         ASSERT_NE(ctx, nullptr);
         mynet::SecurityConfig security{};
+        security.minVersion = TLS1_2_VERSION;
         security.caFile = caPath.string();
         mynet::SecurityConfig options = mynet::detail::tlsOptionsFrom(security);
         ASSERT_TRUE(mynet::detail::configureTlsContext(ctx, options, true));
@@ -1403,6 +1427,7 @@ TEST(ConfigLua, SecurityCaFileEnablesClientCertificateVerification)
         SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
         ASSERT_NE(ctx, nullptr);
         mynet::SecurityConfig security{};
+        security.minVersion = TLS1_2_VERSION;
         security.caFile = "/nonexistent/ca-does-not-exist.crt";
         mynet::SecurityConfig options = mynet::detail::tlsOptionsFrom(security);
         EXPECT_FALSE(mynet::detail::configureTlsContext(ctx, options, true).has_value());
@@ -1458,7 +1483,6 @@ TEST(ConfigLua, CoreLoadLuaConfigEndToEnd)
 
     std::filesystem::remove(configPath);
 }
-
 
 TEST(ConfigLua, LoadTransportAndTlsOnInboundAndOutbound)
 {

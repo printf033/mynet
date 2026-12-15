@@ -1,14 +1,15 @@
 #include "address.hpp"
-#include "direct/protocol.hpp"
 #include "direct/inbound.hpp"
 #include "direct/outbound.hpp"
+#include "direct/protocol.hpp"
 #include "forwarder.hpp"
-#include "shadowsocks/protocol.hpp"
 #include "shadowsocks/inbound.hpp"
 #include "shadowsocks/outbound.hpp"
-#include "socks/socks5_protocol.hpp"
+#include "shadowsocks/protocol.hpp"
 #include "socks/inbound.hpp"
 #include "socks/outbound.hpp"
+#include "socks/socks5_protocol.hpp"
+#include "test_config_support.hpp"
 #include <chrono>
 #include <gtest/gtest.h>
 #include <string>
@@ -114,7 +115,7 @@ TEST(ForwarderTest, ClosePropagation)
     HandlerInboundDirect inbound;
     HandlerOutboundDirect outbound;
 
-    ForwarderConfig opts;
+    ForwarderConfig opts{};
     opts.propagateClose = true;
     auto session = forwarder.bridge(inbound, outbound, opts);
 
@@ -507,9 +508,9 @@ TEST(ForwarderTest, DeferredConnectPromotesAfterConnectAndDrain)
     targetAddr.sin_family = AF_INET;
     targetAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     targetAddr.sin_port = htons(18080);
-    auto session = forwarder.bridgeDispatched(
-        in, std::make_unique<handler::HandlerOutboundDirect>(), spIn[1], spOut[0], false, true, true, targetAddr,
-        Address::fromIPv4(htonl(INADDR_LOOPBACK), 18080), "direct");
+    auto session =
+        forwarder.bridgeDispatched(in, std::make_unique<handler::HandlerOutboundDirect>(), spIn[1], spOut[0], false,
+                                   true, true, targetAddr, Address::fromIPv4(htonl(INADDR_LOOPBACK), 18080), "direct");
     ASSERT_NE(session, nullptr);
     // 尚在延迟建连阶段，不得提前激活 KERNEL_SOCKMAP/ZERO_COPY_SPLICE
     EXPECT_EQ(session->activeMode(), ForwardMode::BUFFER_PUMP);
@@ -549,7 +550,8 @@ TEST(ForwarderTest, SpliceUnsupportedTargetTriggersLosslessBufferFallback)
     constexpr std::string_view kMsg = "payload-survives-splice-fallback";
     ASSERT_EQ(::send(spIn[0], kMsg.data(), kMsg.size(), 0), static_cast<ssize_t>(kMsg.size()));
 
-    // pump() 从 spIn[1] splice 到 pipeUp_，再 splice 到 O_APPEND 目标端返回 EINVAL，无损排空管道并降级至 BUFFER_PUMP 送达
+    // pump() 从 spIn[1] splice 到 pipeUp_，再 splice 到 O_APPEND 目标端返回 EINVAL，无损排空管道并降级至 BUFFER_PUMP
+    // 送达
     (void)session->pump();
     EXPECT_EQ(session->activeMode(), ForwardMode::BUFFER_PUMP);
 

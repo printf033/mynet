@@ -406,7 +406,7 @@ namespace mynet::agent::detail
                                                         });
             handler->setTarget(Address::fromHostPort(parsed->host, parsed->port));
 
-            transport::TransportConfig transportConfig;
+            transport::TransportConfig transportConfig{};
             if (parsed->https)
             {
                 transportConfig.enableTls = true;

@@ -213,8 +213,8 @@ TEST(InboundManagerTest, ReactorDrivesAcceptor)
     std::thread serverThread(
         [&reactor]()
         {
-            ServerConfig scfg;
-            ReactorConfig rcfg;
+            ServerConfig scfg{};
+            ReactorConfig rcfg{};
             [[maybe_unused]] auto _ = reactor.serve(scfg, rcfg);
         });
 
@@ -276,9 +276,9 @@ TEST(InboundManagerTest, ProactorServeTcpAcceptAndStop)
     std::thread serverThread(
         [&]()
         {
-            ServerConfig srv;
+            ServerConfig srv{};
             srv.idleTimeoutSecs = 5;
-            ProactorConfig pc;
+            ProactorConfig pc{};
             pc.sqEntries = 64;
             pc.cqEntries = 128;
             serveRes = proactor.serve(srv, pc);

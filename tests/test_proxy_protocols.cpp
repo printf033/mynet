@@ -35,6 +35,7 @@
 #include "socks/socks4_protocol.hpp"
 #include "socks/socks5_protocol.hpp"
 #include "socks/socks_protocol.hpp"
+#include "test_config_support.hpp"
 #include "transparent/acceptor.hpp"
 #include "transparent/inbound.hpp"
 #include "transparent/protocol.hpp"
@@ -70,8 +71,7 @@ static_assert(HandlerConstraint<HandlerInboundHttpProxy>, "HandlerInboundHttpPro
 static_assert(MandatoryMethodConnection<HandlerInboundHttpProxy>,
               "HandlerInboundHttpProxy must satisfy MandatoryMethodConnection");
 
-static_assert(HandlerConstraint<HandlerOutboundHttpProxy>,
-              "HandlerOutboundHttpProxy must satisfy HandlerConstraint");
+static_assert(HandlerConstraint<HandlerOutboundHttpProxy>, "HandlerOutboundHttpProxy must satisfy HandlerConstraint");
 static_assert(MandatoryMethodConnection<HandlerOutboundHttpProxy>,
               "HandlerOutboundHttpProxy must satisfy MandatoryMethodConnection");
 

@@ -113,10 +113,10 @@ TEST(AdvancedProxyTest, AdvancedInboundAndOutboundProtocols)
 
 TEST(AdvancedProxyTest, CoreApplyConfigWithAdvancedProtocolsAndGeoRules)
 {
-    MynetConfig cfg;
+    MynetConfig cfg{};
 
     // 入站配置装配
-    InboundConfig inVless;
+    InboundConfig inVless{};
     inVless.tag = "vless-in";
     inVless.protocol = "vless";
     inVless.host = "127.0.0.1";
@@ -124,14 +124,14 @@ TEST(AdvancedProxyTest, CoreApplyConfigWithAdvancedProtocolsAndGeoRules)
     inVless.uuid = "12345678-1234-1234-1234-1234567890ab";
     cfg.inbounds.push_back(inVless);
 
-    InboundConfig inTun;
+    InboundConfig inTun{};
     inTun.tag = "tun-in";
     inTun.protocol = "tun";
     inTun.ifName = "tun99";
     cfg.inbounds.push_back(inTun);
 
     // 出站配置装配
-    OutboundConfig outVless;
+    OutboundConfig outVless{};
     outVless.tag = "vless-out";
     outVless.type = "vless";
     outVless.host = "127.0.0.1";
@@ -139,7 +139,7 @@ TEST(AdvancedProxyTest, CoreApplyConfigWithAdvancedProtocolsAndGeoRules)
     outVless.uuid = "12345678-1234-1234-1234-1234567890ab";
     cfg.outbounds.push_back(outVless);
 
-    OutboundConfig outUrlTest;
+    OutboundConfig outUrlTest{};
     outUrlTest.tag = "auto-fast";
     outUrlTest.type = "urltest";
     outUrlTest.outbounds = {"direct", "vless-out"};
@@ -148,13 +148,13 @@ TEST(AdvancedProxyTest, CoreApplyConfigWithAdvancedProtocolsAndGeoRules)
     // 路由分流规则 (含 GeoIP 与 GeoSite)
     cfg.router.defaultOutbound = "auto-fast";
 
-    RouteRuleConfig ruleGeo;
+    RouteRuleConfig ruleGeo{};
     ruleGeo.outbound = "direct";
     ruleGeo.geoIps = {"cn", "private"};
     ruleGeo.geoSites = {"cn"};
     cfg.router.rules.push_back(ruleGeo);
 
-    RouteRuleConfig ruleAd;
+    RouteRuleConfig ruleAd{};
     ruleAd.outbound = "block";
     ruleAd.geoSites = {"category-ads-all"};
     cfg.router.rules.push_back(ruleAd);

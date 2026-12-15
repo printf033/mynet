@@ -150,7 +150,7 @@ TEST(OutboundManagerTest, ProtocolOutboundRegistration)
     EXPECT_EQ(trojan->serverPort(), 443);
     mgr.registerDialer(trojan);
 
-    DialerOptions ssOpt;
+    DialerOptions ssOpt{};
     ssOpt.fwmark = 0x100;
     ssOpt.tcpFastOpen = true;
     auto ss = std::make_shared<DialerShadowsocks>("my_ss", "ss.node.com", 8388, "aes-128-gcm", "secret_key", ssOpt);

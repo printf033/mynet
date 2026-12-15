@@ -21,10 +21,10 @@
 #include "connection.hpp"
 #include "datagram.hpp"
 #include "datagramChannel.hpp"
-#include "streamChannel.hpp"
 #include "dialer.hpp"
 #include "ebpf.hpp"
 #include "error.hpp"
+#include "streamChannel.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -370,7 +370,7 @@ namespace mynet
         CloseCallback onClose_{nullptr};
 
     public:
-        explicit ForwarderStreamSession(uint64_t sessionId, ForwarderConfig cfg = {}) noexcept
+        explicit ForwarderStreamSession(uint64_t sessionId, ForwarderConfig cfg) noexcept
             : id_(sessionId),
               configuredMode_(cfg.enableSplice ? ForwardMode::AUTO : ForwardMode::BUFFER_PUMP),
               config_(cfg)
@@ -440,7 +440,10 @@ namespace mynet
             inboundChannel_ = std::move(ch);
             inboundChannelDriven_ = (inboundChannel_ != nullptr);
         }
-        inline void setOutboundChannel(std::shared_ptr<IStreamChannel> ch) noexcept { outboundChannel_ = std::move(ch); }
+        inline void setOutboundChannel(std::shared_ptr<IStreamChannel> ch) noexcept
+        {
+            outboundChannel_ = std::move(ch);
+        }
 
         inline void setInboundConnection(const Connection &conn)
         {
@@ -491,62 +494,63 @@ namespace mynet
 #ifdef EPOLLRDHUP
             evMask |= EPOLLRDHUP;
 #endif
-            outboundWatched_ =
-                loopHooks_.addWatch(outFd, evMask,
-                                    [weak](uint32_t events)
-                                    {
-                                        auto self = weak.lock();
-                                        if (self == nullptr || self->isClosed())
-                                        {
-                                            return;
-                                        }
-                                        const int fd = self->outboundFd();
-                                        if (self->outboundConnecting_ && (events & EPOLLOUT) && fd >= 0)
-                                        {
-                                            int err = 0;
-                                            socklen_t len = sizeof(err);
-                                            if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) < 0)
-                                            {
-                                                err = (errno != 0) ? errno : ECONNREFUSED;
-                                            }
-                                            self->outboundConnecting_ = false;
-                                            if (err != 0)
-                                            {
-                                                self->markOutboundClosed();
-                                                self->close();
-                                                return;
-                                            }
-                                            if (self->outbound_ != nullptr)
-                                            {
-                                                self->outbound_->handle();
-                                            }
-                                        }
-                                        if ((events & (EPOLLERR | EPOLLHUP)) && !(events & EPOLLIN))
-                                        {
-                                            self->markOutboundClosed();
-                                        }
-                                        else
-                                        {
-                                            (void)self->pump();
-                                        }
-                                        if (self->inboundClosed_ && self->outboundClosed_)
-                                        {
-                                            self->close();
-                                        }
-                                    });
-            if (outboundWatched_ && outboundChannel_ != nullptr && loopHooks_.runEvery &&
-                loopHooks_.cancelTimer && outboundTimerId_ == 0)
+            outboundWatched_ = loopHooks_.addWatch(outFd, evMask,
+                                                   [weak](uint32_t events)
+                                                   {
+                                                       auto self = weak.lock();
+                                                       if (self == nullptr || self->isClosed())
+                                                       {
+                                                           return;
+                                                       }
+                                                       const int fd = self->outboundFd();
+                                                       if (self->outboundConnecting_ && (events & EPOLLOUT) && fd >= 0)
+                                                       {
+                                                           int err = 0;
+                                                           socklen_t len = sizeof(err);
+                                                           if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) < 0)
+                                                           {
+                                                               err = (errno != 0) ? errno : ECONNREFUSED;
+                                                           }
+                                                           self->outboundConnecting_ = false;
+                                                           if (err != 0)
+                                                           {
+                                                               self->markOutboundClosed();
+                                                               self->close();
+                                                               return;
+                                                           }
+                                                           if (self->outbound_ != nullptr)
+                                                           {
+                                                               self->outbound_->handle();
+                                                           }
+                                                       }
+                                                       if ((events & (EPOLLERR | EPOLLHUP)) && !(events & EPOLLIN))
+                                                       {
+                                                           self->markOutboundClosed();
+                                                       }
+                                                       else
+                                                       {
+                                                           (void)self->pump();
+                                                       }
+                                                       if (self->inboundClosed_ && self->outboundClosed_)
+                                                       {
+                                                           self->close();
+                                                       }
+                                                   });
+            if (outboundWatched_ && outboundChannel_ != nullptr && loopHooks_.runEvery && loopHooks_.cancelTimer &&
+                outboundTimerId_ == 0)
             {
                 std::weak_ptr<ForwarderStreamSession> weak = weak_from_this();
-                outboundTimerId_ = loopHooks_.runEvery(std::chrono::milliseconds(10), [weak]
-                {
-                    if (auto self = weak.lock(); self != nullptr && !self->isClosed() &&
-                                                       self->outboundChannel_ != nullptr)
-                    {
-                        self->outboundChannel_->onTimer();
-                        (void)self->pump();
-                    }
-                });
+                outboundTimerId_ =
+                    loopHooks_.runEvery(std::chrono::milliseconds(10),
+                                        [weak]
+                                        {
+                                            if (auto self = weak.lock(); self != nullptr && !self->isClosed() &&
+                                                                         self->outboundChannel_ != nullptr)
+                                            {
+                                                self->outboundChannel_->onTimer();
+                                                (void)self->pump();
+                                            }
+                                        });
             }
 #endif
             return outboundWatched_;
@@ -633,24 +637,26 @@ namespace mynet
             if (inboundChannel_ != nullptr)
             {
                 std::weak_ptr<ForwarderStreamSession> weak = weak_from_this();
-                inboundChannel_->setReadReadyCallback([weak]
-                {
-                    if (auto self = weak.lock(); self != nullptr && !self->isClosed())
+                inboundChannel_->setReadReadyCallback(
+                    [weak]
                     {
-                        (void)self->pump();
-                    }
-                });
+                        if (auto self = weak.lock(); self != nullptr && !self->isClosed())
+                        {
+                            (void)self->pump();
+                        }
+                    });
             }
             if (outboundChannel_ != nullptr)
             {
                 std::weak_ptr<ForwarderStreamSession> weak = weak_from_this();
-                outboundChannel_->setReadReadyCallback([weak]
-                {
-                    if (auto self = weak.lock(); self != nullptr && !self->isClosed())
+                outboundChannel_->setReadReadyCallback(
+                    [weak]
                     {
-                        (void)self->pump();
-                    }
-                });
+                        if (auto self = weak.lock(); self != nullptr && !self->isClosed())
+                        {
+                            (void)self->pump();
+                        }
+                    });
             }
 
             if (in.targetAddress().has_value())
@@ -1848,8 +1854,8 @@ namespace mynet
                 checkAndApplySockmapBackpressure();
             }
 
-            if (activeMode_ == ForwardMode::KERNEL_SOCKMAP && inboundFd() >= 0 && outboundFd() >= 0 && !inboundClosed_ &&
-                !outboundClosed_)
+            if (activeMode_ == ForwardMode::KERNEL_SOCKMAP && inboundFd() >= 0 && outboundFd() >= 0 &&
+                !inboundClosed_ && !outboundClosed_)
             {
                 auto peekReadableOrEof = [&](int fd, bool isOutbound) noexcept -> bool
                 {
@@ -2362,7 +2368,7 @@ namespace mynet
     {
     private:
         std::atomic<uint64_t> nextSessionId_{1};
-        ForwarderConfig defaultConfig_{};
+        ForwarderConfig defaultConfig_;
 
         mutable std::mutex streamMutex_{};
         std::unordered_map<uint64_t, std::shared_ptr<ForwarderStreamSession>> streamSessions_{};
@@ -2403,7 +2409,10 @@ namespace mynet
         }
 
     public:
-        Forwarder() = default;
+        Forwarder()
+            : defaultConfig_(getForwarderConfig())
+        {
+        }
         explicit Forwarder(ForwarderConfig config) noexcept
             : defaultConfig_(config)
         {

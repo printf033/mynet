@@ -19,7 +19,6 @@
 #include "agentSession.hpp"
 #include "agentTools.hpp"
 #include "agentTypes.hpp"
-
 #include <algorithm>
 #include <functional>
 #include <memory>
@@ -79,8 +78,8 @@ namespace mynet::agent
     public:
         using EventFn = std::function<void(const AgentEvent &)>;
 
-        Agent(std::string root, Model &model, std::vector<std::unique_ptr<Tool>> tools,
-              AgentConfig cfg = {}, ApproveFn approveFn = nullptr)
+        Agent(std::string root, Model &model, std::vector<std::unique_ptr<Tool>> tools, AgentConfig cfg,
+              ApproveFn approveFn = nullptr)
             : root_(std::move(root)),
               model_(model),
               tools_(std::move(tools)),
@@ -91,11 +90,6 @@ namespace mynet::agent
             ctx_.root = root_;
             ctx_.bashTimeoutMs = cfg_.bashTimeoutMs;
             ctx_.toolSpilloverLimit = cfg_.toolSpilloverLimit;
-        }
-
-        Agent(std::string root, Model &model, std::vector<std::unique_ptr<Tool>> tools, size_t maxTurns)
-            : Agent(std::move(root), model, std::move(tools), makeCfgWithMaxTurns(maxTurns), nullptr)
-        {
         }
 
         [[nodiscard]] inline const std::string &finalText() const noexcept { return finalText_; }
@@ -134,9 +128,8 @@ namespace mynet::agent
 
         [[nodiscard]] static inline std::string defaultSystemPrompt(std::string_view root)
         {
-            std::string s =
-                "You are Mynet Agent, a concise and rigorous software engineering assistant "
-                "operating inside workspace root: ";
+            std::string s = "You are Mynet Agent, a concise and rigorous software engineering assistant "
+                            "operating inside workspace root: ";
             s.append(root);
             s += ". Inspect files before editing, use read-only tools in parallel when gathering "
                  "context, avoid repeating identical failing tool calls, and keep final answers grounded "
@@ -145,13 +138,6 @@ namespace mynet::agent
         }
 
     private:
-        [[nodiscard]] static inline AgentConfig makeCfgWithMaxTurns(size_t maxTurns)
-        {
-            AgentConfig c;
-            c.maxTurns = std::max<size_t>(1, maxTurns);
-            return c;
-        }
-
         [[nodiscard]] inline std::string_view lastUserPrompt() const noexcept
         {
             for (auto it = session_.messages.rbegin(); it != session_.messages.rend(); ++it)
@@ -205,8 +191,7 @@ namespace mynet::agent
             ctx_.toolSpilloverLimit = cfg_.toolSpilloverLimit;
             ctx_.stopToken = stopToken;
 
-            const std::string sysText =
-                !cfg_.systemPrompt.empty() ? cfg_.systemPrompt : defaultSystemPrompt(root_);
+            const std::string sysText = !cfg_.systemPrompt.empty() ? cfg_.systemPrompt : defaultSystemPrompt(root_);
 
             if (session_.messages.empty() || session_.messages.front().role != Role::System)
             {
@@ -248,9 +233,9 @@ namespace mynet::agent
                 // 1. 工具配对平衡压缩检查
                 if (cfg_.enableCompaction)
                 {
-                    auto comp = Compactor::compactIfNeeded(session_.messages, cfg_.maxContextTokens,
-                                                           cfg_.compactThresholdRatio, cfg_.keepRecentMessages,
-                                                           pinnedSystem, schemaJson);
+                    auto comp =
+                        Compactor::compactIfNeeded(session_.messages, cfg_.maxContextTokens, cfg_.compactThresholdRatio,
+                                                   cfg_.keepRecentMessages, pinnedSystem, schemaJson);
                     if (comp.compacted && emit)
                     {
                         AgentEvent cev;
@@ -316,25 +301,23 @@ namespace mynet::agent
                         }
                     };
 
-                    outcome = model_.chatStream(reqMsgs, schemaJson, chatOpts, emit ? deltaCb : Model::DeltaFn{},
-                                                stopToken);
+                    outcome =
+                        model_.chatStream(reqMsgs, schemaJson, chatOpts, emit ? deltaCb : Model::DeltaFn{}, stopToken);
 
-                    if (!outcome.ok() && cfg_.enableCompaction && !overflowRecovered &&
-                        outcome.isContextOverflow())
+                    if (!outcome.ok() && cfg_.enableCompaction && !overflowRecovered && outcome.isContextOverflow())
                     {
                         overflowRecovered = true;
                         const size_t tightKeep = std::max<size_t>(2, cfg_.keepRecentMessages / 2);
-                        auto comp = Compactor::compactIfNeeded(session_.messages, 1, 0.5, tightKeep,
-                                                               pinnedSystem, schemaJson);
+                        auto comp =
+                            Compactor::compactIfNeeded(session_.messages, 1, 0.5, tightKeep, pinnedSystem, schemaJson);
                         if (comp.compacted)
                         {
                             if (emit)
                             {
                                 AgentEvent cev;
                                 cev.kind = EventKind::Compaction;
-                                cev.output = "emergency overflow compaction: " +
-                                             std::to_string(comp.messagesBefore) + " -> " +
-                                             std::to_string(comp.messagesAfter);
+                                cev.output = "emergency overflow compaction: " + std::to_string(comp.messagesBefore) +
+                                             " -> " + std::to_string(comp.messagesAfter);
                                 emit(cev);
                             }
                             continue;
@@ -375,8 +358,8 @@ namespace mynet::agent
                     session_.messages.push_back(
                         Message::assistant(outcome.text, outcome.tool_calls, outcome.reasoning));
 
-                    auto batch = executeToolBatch(tools_, ctx_, outcome.tool_calls, session_, cfg_, approveFn_, emit,
-                                                  stopToken);
+                    auto batch =
+                        executeToolBatch(tools_, ctx_, outcome.tool_calls, session_, cfg_, approveFn_, emit, stopToken);
                     for (auto &tm : batch.toolMessages)
                     {
                         session_.messages.push_back(std::move(tm));
@@ -417,9 +400,9 @@ namespace mynet::agent
                 {
                     carriedText += outcome.text;
                     session_.messages.push_back(Message::assistant(outcome.text, {}, outcome.reasoning));
-                    session_.messages.push_back(Message::user(
-                        "Continue directly from where you stopped without repeating prior text.",
-                        MessageSource::RuntimeContext));
+                    session_.messages.push_back(
+                        Message::user("Continue directly from where you stopped without repeating prior text.",
+                                      MessageSource::RuntimeContext));
                     ++continuations;
                     continue;
                 }
@@ -427,9 +410,9 @@ namespace mynet::agent
                 if (outcome.text.empty() && carriedText.empty() && emptyRetries < cfg_.maxEmptyRetries)
                 {
                     ++emptyRetries;
-                    session_.messages.push_back(Message::user(
-                        "Your last response was empty. Please provide a clear answer or invoke a tool.",
-                        MessageSource::RuntimeContext));
+                    session_.messages.push_back(
+                        Message::user("Your last response was empty. Please provide a clear answer or invoke a tool.",
+                                      MessageSource::RuntimeContext));
                     continue;
                 }
 

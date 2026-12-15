@@ -1,8 +1,9 @@
 #include "address.hpp"
 #include "core.hpp"
-#include "direct/protocol.hpp"
 #include "direct/inbound.hpp"
 #include "direct/outbound.hpp"
+#include "direct/protocol.hpp"
+#include "test_config_support.hpp"
 #if defined(MYNET_ENABLE_URING)
 #include "proactor.hpp"
 #endif
@@ -18,13 +19,24 @@ using namespace mynet;
 using namespace mynet::handler;
 using namespace mynet::handler::sniffing;
 
+namespace
+{
+    MynetConfig testCoreConfig()
+    {
+        MynetConfig cfg = mynet::test::makeRuntimeTestConfig();
+        cfg.agent.enabled = false;
+        publishMynetConfig(cfg);
+        return cfg;
+    }
+} // namespace
+
 // =============================================================================
 // 1. Core 内核初始化与基础配置测试
 // =============================================================================
 
 TEST(CoreTest, InitializationAndLifecycle)
 {
-    Core core;
+    Core core(testCoreConfig());
     EXPECT_FALSE(core.isRunning());
     EXPECT_EQ(core.activeSessions(), 0u);
     EXPECT_EQ(core.totalBytes(), 0u);
@@ -42,7 +54,7 @@ TEST(CoreTest, InitializationAndLifecycle)
     EXPECT_EQ(core.acceptors().size(), 1u);
 
     // 入站配置声明管理
-    InboundConfig inCfg;
+    InboundConfig inCfg{};
     inCfg.tag = "cfg-socks-in";
     inCfg.protocol = "socks5";
     inCfg.port = 1080;
@@ -54,7 +66,7 @@ TEST(CoreTest, InitializationAndLifecycle)
     EXPECT_EQ(inboundConfigs[0].port, 1080);
 
     // 出站配置声明管理
-    OutboundConfig outCfg;
+    OutboundConfig outCfg{};
     outCfg.tag = "cfg-socks-out";
     outCfg.type = "socks5";
     outCfg.host = "127.0.0.1";
@@ -76,7 +88,7 @@ TEST(CoreTest, InitializationAndLifecycle)
 
 TEST(CoreTest, DispatchBlockRule)
 {
-    Core core;
+    Core core(testCoreConfig());
     ASSERT_TRUE(core.start().has_value());
 
     // 添加拦截广告分流规则
@@ -97,7 +109,7 @@ TEST(CoreTest, DispatchBlockRule)
 
 TEST(CoreTest, DispatchSniffingAssistedRoute)
 {
-    Core core;
+    Core core(testCoreConfig());
     ASSERT_TRUE(core.start().has_value());
 
     // 规则：针对 netflix.com 流量分流至 block (便于无真实节点下的闭环断言)
@@ -207,7 +219,7 @@ TEST(CoreTest, EndToEndDirectDispatchAndPump)
     ASSERT_EQ(::getsockname(listenFd, reinterpret_cast<sockaddr *>(&listenAddr), &slen), 0);
     uint16_t port = ntohs(listenAddr.sin_port);
 
-    Core core;
+    Core core(testCoreConfig());
     ASSERT_TRUE(core.start().has_value());
 
     auto target = Address::fromIPv4(htonl(INADDR_LOOPBACK), port);
@@ -248,7 +260,7 @@ TEST(CoreTest, EndToEndDirectDispatchAndPump)
 
 TEST(CoreTest, StartFailsOnDanglingRouteRuleOutbound)
 {
-    Core core;
+    Core core(testCoreConfig());
     // 添加一条指向不存在节点的悬空规则
     core.router().addRule(RouteRule::to("phantom-proxy").domainSuffix("bad.com"));
 
@@ -260,7 +272,7 @@ TEST(CoreTest, StartFailsOnDanglingRouteRuleOutbound)
 
 TEST(CoreTest, StartAndStopManagesBothInboundsAndOutbounds)
 {
-    Core core;
+    Core core(testCoreConfig());
     auto in = std::make_shared<AcceptorSocks5>("test-in", "127.0.0.1", 0);
     auto out = std::make_shared<DialerDirect>("custom-direct");
     core.acceptors().registerAcceptor(in);
@@ -288,7 +300,7 @@ TEST(CoreTest, StartAndStopManagesBothInboundsAndOutbounds)
 
 TEST(CoreTest, DirectBridgeAndSessionManagement)
 {
-    Core core;
+    Core core(testCoreConfig());
     ASSERT_TRUE(core.start().has_value());
 
     HandlerInboundDirect inbound;
@@ -315,15 +327,15 @@ TEST(CoreTest, DirectBridgeAndSessionManagement)
 
 TEST(CoreTest, ApplyConfigHotReloadClearsStaleRulesAndConfiguresTransport)
 {
-    MynetConfig cfg1;
-    InboundConfig in1;
+    MynetConfig cfg1 = testCoreConfig();
+    InboundConfig in1{};
     in1.tag = "in1";
     in1.protocol = "socks5";
     in1.host = "127.0.0.1";
     in1.port = 0;
     cfg1.inbounds.push_back(in1);
 
-    OutboundConfig out1;
+    OutboundConfig out1{};
     out1.tag = "ss1";
     out1.type = "shadowsocks";
     out1.host = "127.0.0.1";
@@ -332,7 +344,7 @@ TEST(CoreTest, ApplyConfigHotReloadClearsStaleRulesAndConfiguresTransport)
     out1.password = "pw1";
     cfg1.outbounds.push_back(out1);
 
-    RouteRuleConfig rule1;
+    RouteRuleConfig rule1{};
     rule1.domains = {"old.example.com"};
     rule1.outbound = "ss1";
     cfg1.router.rules.push_back(rule1);
@@ -344,15 +356,15 @@ TEST(CoreTest, ApplyConfigHotReloadClearsStaleRulesAndConfiguresTransport)
     oldCtx.target = Address::fromDomain("old.example.com", 443);
     EXPECT_EQ(core.router().match(oldCtx), "ss1");
 
-    MynetConfig cfg2;
-    InboundConfig in2;
+    MynetConfig cfg2 = testCoreConfig();
+    InboundConfig in2{};
     in2.tag = "in2";
     in2.protocol = "mixed";
     in2.host = "127.0.0.1";
     in2.port = 0;
     cfg2.inbounds.push_back(in2);
 
-    RouteRuleConfig rule2;
+    RouteRuleConfig rule2{};
     rule2.domains = {"new.example.org"};
     rule2.outbound = "direct";
     cfg2.router.rules.push_back(rule2);
@@ -369,7 +381,7 @@ TEST(CoreTest, ApplyConfigHotReloadClearsStaleRulesAndConfiguresTransport)
     newCtx.target = Address::fromDomain("new.example.org", 443);
     EXPECT_EQ(core.router().match(newCtx), "direct");
 
-    transport::TransportConfig wsCfg;
+    transport::TransportConfig wsCfg{};
     wsCfg.type = transport::TransportType::WEBSOCKET;
     wsCfg.path = "/ws";
     EXPECT_TRUE(core.configureInboundTransport("in2", wsCfg).has_value());
@@ -396,7 +408,7 @@ TEST(CoreTest, AttachEventLoopDrivesOutboundWatchWithoutPolling)
     ASSERT_EQ(::getsockname(listenFd, reinterpret_cast<sockaddr *>(&listenAddr), &slen), 0);
     const uint16_t port = ntohs(listenAddr.sin_port);
 
-    Core core;
+    Core core(testCoreConfig());
     ASSERT_TRUE(core.start().has_value());
     Reactor<AcceptorBase<Handler>> reactor;
     core.attachEventLoop(reactor.loop());
@@ -475,7 +487,7 @@ TEST(CoreTest, ProactorLoopHooksAndDeferredConnectParity)
     ASSERT_EQ(::getsockname(listenFd, reinterpret_cast<sockaddr *>(&listenAddr), &slen), 0);
     const uint16_t port = ntohs(listenAddr.sin_port);
 
-    Core core;
+    Core core(testCoreConfig());
     ASSERT_TRUE(core.start().has_value());
     Proactor<AcceptorBase<Handler>> proactor;
     core.attachEventLoop(proactor.loop());
@@ -530,7 +542,7 @@ TEST(CoreTest, ProactorEndToEndOutboundAsyncConnectRecvSend)
     ASSERT_EQ(::getsockname(listenFd, reinterpret_cast<sockaddr *>(&listenAddr), &slen), 0);
     const uint16_t port = ntohs(listenAddr.sin_port);
 
-    Core core;
+    Core core(testCoreConfig());
     ASSERT_TRUE(core.start().has_value());
     Proactor<AcceptorBase<Handler>> proactor;
     ASSERT_TRUE(proactor.listenTcp("127.0.0.1", 0).has_value());
@@ -557,8 +569,8 @@ TEST(CoreTest, ProactorEndToEndOutboundAsyncConnectRecvSend)
             {
                 sockaddr_in peer{};
                 socklen_t plen = sizeof(peer);
-                acceptedFd = ::accept4(listenFd, reinterpret_cast<sockaddr *>(&peer), &plen,
-                                       SOCK_NONBLOCK | SOCK_CLOEXEC);
+                acceptedFd =
+                    ::accept4(listenFd, reinterpret_cast<sockaddr *>(&peer), &plen, SOCK_NONBLOCK | SOCK_CLOEXEC);
             }
             if (acceptedFd >= 0)
             {
@@ -587,9 +599,9 @@ TEST(CoreTest, ProactorEndToEndOutboundAsyncConnectRecvSend)
         });
     (void)proactor.loop().runAfter(std::chrono::milliseconds(1500), [&]() { proactor.stop(); });
 
-    ServerConfig srv;
+    ServerConfig srv{};
     srv.idleTimeoutSecs = 5;
-    ProactorConfig pc;
+    ProactorConfig pc{};
     pc.sqEntries = 64;
     pc.cqEntries = 128;
     pc.cqeWaitMs = 20;
@@ -618,20 +630,20 @@ TEST(CoreTest, ProactorEndToEndOutboundAsyncConnectRecvSend)
 
 TEST(CoreTest, ConfigDatagramInboundOutboundAndDispatchEventDriven)
 {
-    MynetConfig cfg;
-    InboundConfig inCfg;
+    MynetConfig cfg = testCoreConfig();
+    InboundConfig inCfg{};
     inCfg.tag = "udp-in";
     inCfg.protocol = "datagram";
     inCfg.host = "127.0.0.1";
     inCfg.port = 0;
     cfg.inbounds.push_back(inCfg);
 
-    OutboundConfig outCfg;
+    OutboundConfig outCfg{};
     outCfg.tag = "udp-out";
     outCfg.type = "datagram";
     cfg.outbounds.push_back(outCfg);
 
-    RouteRuleConfig rule;
+    RouteRuleConfig rule{};
     rule.network = "udp";
     rule.inboundTags = {"udp-in"};
     rule.outbound = "udp-out";
@@ -656,7 +668,7 @@ TEST(CoreTest, ConfigDatagramInboundOutboundAndDispatchEventDriven)
     clientPeer.sin_port = htons(54321);
 
     auto txRes = core.dispatchDatagram(inbound, clientPeer, Address::fromIPv4(htonl(INADDR_LOOPBACK), echoPort),
-                                     "hello-core-udp", "udp-in");
+                                       "hello-core-udp", "udp-in");
     ASSERT_TRUE(txRes.has_value());
     EXPECT_EQ(*txRes, 14u);
     EXPECT_EQ(core.forwarder()->activeDatagramSessions(), 1u);
@@ -668,9 +680,7 @@ TEST(CoreTest, ConfigDatagramInboundOutboundAndDispatchEventDriven)
                             {
                                 (void)remoteEcho->drain(
                                     [&](const DatagramView &v)
-                                    {
-                                        [[maybe_unused]] auto _ = remoteEcho->sendTo(v.peer, "reply-core-udp");
-                                    });
+                                    { [[maybe_unused]] auto _ = remoteEcho->sendTo(v.peer, "reply-core-udp"); });
                                 if (inbound.hasOutgoing())
                                 {
                                     reply = inbound.takeOutgoing().bytes;
@@ -691,15 +701,15 @@ TEST(CoreTest, ConfigDatagramInboundOutboundAndDispatchEventDriven)
 
 TEST(CoreIntegration, EbpfFwmarkPropagatedToNonBlockOutboundsAndNonVerdictSockmap)
 {
-    MynetConfig cfg;
-    InboundConfig inCfg;
+    MynetConfig cfg = testCoreConfig();
+    InboundConfig inCfg{};
     inCfg.tag = "udp-tproxy";
     inCfg.protocol = "datagram";
     inCfg.host = "127.0.0.1";
     inCfg.port = 0;
     cfg.inbounds.push_back(inCfg);
 
-    OutboundConfig outCustom;
+    OutboundConfig outCustom{};
     outCustom.tag = "custom-direct";
     outCustom.type = "direct";
     cfg.outbounds.push_back(outCustom);
@@ -739,7 +749,7 @@ TEST(CoreIntegration, ReactorAdoptConnectionBridgesThreeTierForwarderEndToEnd)
     ASSERT_TRUE(listenEcho.listen(16, true, false).has_value());
     const uint16_t echoPort = listenEcho.port();
 
-    MynetConfig cfg;
+    MynetConfig cfg = testCoreConfig();
     Core core(cfg);
     ASSERT_TRUE(core.start().has_value());
 
@@ -750,7 +760,10 @@ TEST(CoreIntegration, ReactorAdoptConnectionBridgesThreeTierForwarderEndToEnd)
     class LoopbackTProxyHandler final : public handler::HandlerInboundTProxy
     {
     public:
-        explicit LoopbackTProxyHandler(uint16_t targetPort) : targetPort_(targetPort) {}
+        explicit LoopbackTProxyHandler(uint16_t targetPort)
+            : targetPort_(targetPort)
+        {
+        }
 
     protected:
         std::optional<Address> fetchOriginalDst() override
@@ -855,12 +868,12 @@ TEST(CoreIntegration, ReactorAdoptConnectionBridgesThreeTierForwarderEndToEnd)
 
 TEST(CoreIntegration, ProcessRoutingFallbackWithoutEbpf)
 {
-    MynetConfig cfg;
+    MynetConfig cfg = testCoreConfig();
     cfg.ebpf.enabled = false;
     const std::string selfProcName = ProcessResolver::getProcessNameByPid(::getpid());
     ASSERT_FALSE(selfProcName.empty());
 
-    RouteRuleConfig procRule;
+    RouteRuleConfig procRule{};
     procRule.processName = selfProcName;
     procRule.outbound = "block";
     cfg.router.rules.push_back(procRule);
@@ -906,8 +919,8 @@ TEST(CoreIntegration, ProcessRoutingFallbackWithoutEbpf)
 
 TEST(CoreIntegration, DnsReverseCacheFallbackForOpaqueTraffic)
 {
-    MynetConfig cfg;
-    RouteRuleConfig domainRule;
+    MynetConfig cfg = testCoreConfig();
+    RouteRuleConfig domainRule{};
     domainRule.domainSuffixes.push_back("ech-secret.org");
     domainRule.outbound = "block";
     cfg.router.rules.push_back(domainRule);
@@ -947,9 +960,9 @@ TEST(CoreIntegration, CoreOwnsReactorAndRunsAcceptorsEndToEnd)
     const uint16_t targetPort = ntohs(targetAddr.sin_port);
 
     // 2. 配置 Core：使用内置 Reactor，注册一个 port=0 的 mixed 入站
-    MynetConfig cfg;
+    MynetConfig cfg = testCoreConfig();
     cfg.server.engine = "reactor";
-    InboundConfig inCfg;
+    InboundConfig inCfg{};
     inCfg.tag = "mixed-in";
     inCfg.protocol = "mixed";
     inCfg.host = "127.0.0.1";
@@ -1022,7 +1035,14 @@ TEST(CoreIntegration, CoreOwnsReactorAndRunsAcceptorsEndToEnd)
                 if (::recv(cfd, methodResp, sizeof(methodResp), 0) == 2 && methodResp[1] == 0x00)
                 {
                     // SOCKS5 CONNECT 127.0.0.1:targetPort
-                    uint8_t req[10] = {0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1,
+                    uint8_t req[10] = {0x05,
+                                       0x01,
+                                       0x00,
+                                       0x01,
+                                       127,
+                                       0,
+                                       0,
+                                       1,
                                        static_cast<uint8_t>((targetPort >> 8) & 0xff),
                                        static_cast<uint8_t>(targetPort & 0xff)};
                     (void)::send(cfd, req, sizeof(req), 0);

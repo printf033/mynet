@@ -166,6 +166,66 @@ namespace mynet
             return true;
         }
 
+        inline bool requireField(lua_State *L, int tableIdx, const char *key)
+        {
+            lua_getfield(L, tableIdx, key);
+            const bool present = lua_type(L, -1) != LUA_TNIL;
+            lua_pop(L, 1);
+            return present;
+        }
+
+        inline bool validateRequiredConfigFields(lua_State *L)
+        {
+            bool valid = true;
+            std::vector<std::string> missingSections;
+            for (const ConfigFieldReload &entry : kConfigReloadMap)
+            {
+                if (entry.path == "agent.upstreamUrl" || entry.path == "agent.upstreamApiKey" ||
+                    entry.path == "agent.upstreamModel")
+                {
+                    continue;
+                }
+
+                const size_t dot = entry.path.find('.');
+                if (dot == std::string_view::npos)
+                {
+                    continue;
+                }
+                const std::string section(entry.path.substr(0, dot));
+                const std::string key(entry.path.substr(dot + 1));
+                lua_getglobal(L, section.c_str());
+                if (!lua_istable(L, -1))
+                {
+                    if (std::ranges::find(missingSections, section) == missingSections.end())
+                    {
+                        printError("required config section '{}' is missing", section);
+                        missingSections.push_back(section);
+                    }
+                    valid = false;
+                    lua_pop(L, 1);
+                    continue;
+                }
+                if (!requireField(L, -1, key.c_str()))
+                {
+                    printError("required config field '{}.{}' is missing", section, key);
+                    valid = false;
+                }
+                lua_pop(L, 1);
+            }
+
+            for (const char *name : {"channels", "inbounds", "outbounds"})
+            {
+                lua_getglobal(L, name);
+                if (!lua_istable(L, -1))
+                {
+                    printError("required config table '{}' is missing", name);
+                    valid = false;
+                }
+                lua_pop(L, 1);
+            }
+            return valid;
+        }
+
         inline bool readStringList(lua_State *L, int tableIdx, const char *key, std::vector<std::string> &out,
                                    bool &valid)
         {
@@ -911,8 +971,7 @@ namespace mynet
                 {
                     cfg.caFile = std::move(s);
                 }
-                if (readStringField(L, tlsIdx, "sni", s, valid) ||
-                    readStringField(L, tlsIdx, "serverName", s, valid))
+                if (readStringField(L, tlsIdx, "sni", s, valid) || readStringField(L, tlsIdx, "serverName", s, valid))
                 {
                     cfg.sni = std::move(s);
                 }
@@ -972,8 +1031,7 @@ namespace mynet
                 {
                     cfg.keyFile = std::move(s);
                 }
-                if (readStringField(L, trIdx, "alpn", s, valid) ||
-                    readStringField(L, trIdx, "alpnProtocols", s, valid))
+                if (readStringField(L, trIdx, "alpn", s, valid) || readStringField(L, trIdx, "alpnProtocols", s, valid))
                 {
                     cfg.alpnProtocols = std::move(s);
                 }
@@ -1200,7 +1258,8 @@ namespace mynet
                         if (readNumberField(L, tblIdx, "timeoutMs", dNum, valid) ||
                             readNumberField(L, tblIdx, "timeout_ms", dNum, valid))
                         {
-                            outCfg.dialer.timeout = std::chrono::milliseconds(clampValue<lua_Integer>(dNum, 100, 60000));
+                            outCfg.dialer.timeout =
+                                std::chrono::milliseconds(clampValue<lua_Integer>(dNum, 100, 60000));
                         }
                     };
                     readDialerFields(itemIdx);
@@ -1339,7 +1398,7 @@ namespace mynet
                     if (lua_istable(L, -1))
                     {
                         const int mIdx = lua_gettop(L);
-                        AgentMemberConfig m;
+                        AgentMemberConfig m{};
                         readStringField(L, mIdx, "id", m.id, valid);
                         readStringField(L, mIdx, "role", m.role, valid);
                         readBoolField(L, mIdx, "enabled", m.enabled, valid);
@@ -1375,6 +1434,79 @@ namespace mynet
                 valid = false;
             }
             lua_pop(L, 1);
+            return valid;
+        }
+
+        inline bool loadChannelsSection(lua_State *L, int idx, AgentConfig &cfg)
+        {
+            if (!lua_istable(L, idx))
+            {
+                printError("global 'channels' must be a table");
+                return false;
+            }
+
+            struct Channel
+            {
+                std::string baseUrl;
+                std::string apiKey;
+                std::string model;
+                bool enabled;
+                int priority;
+            };
+
+            bool valid = true;
+            std::vector<Channel> channels;
+            const size_t len = tableLength(L, idx);
+            channels.reserve(len);
+            for (size_t i = 1; i <= len; ++i)
+            {
+                lua_rawgeti(L, idx, static_cast<int>(i));
+                if (!lua_istable(L, -1))
+                {
+                    printError("channels[{}] must be a table", i);
+                    valid = false;
+                    lua_pop(L, 1);
+                    continue;
+                }
+
+                const int itemIdx = lua_gettop(L);
+                Channel channel{};
+                lua_Integer priority = 0;
+                for (const char *key : {"name", "provider", "baseUrl", "apiKey", "model", "enabled", "priority"})
+                {
+                    if (!requireField(L, itemIdx, key))
+                    {
+                        valid = false;
+                    }
+                }
+                readStringField(L, itemIdx, "baseUrl", channel.baseUrl, valid);
+                readStringField(L, itemIdx, "apiKey", channel.apiKey, valid);
+                readStringField(L, itemIdx, "model", channel.model, valid);
+                readBoolField(L, itemIdx, "enabled", channel.enabled, valid);
+                if (readNumberField(L, itemIdx, "priority", priority, valid))
+                {
+                    channel.priority = static_cast<int>(clampValue<lua_Integer>(priority, -1000000, 1000000));
+                }
+                channels.push_back(std::move(channel));
+                lua_pop(L, 1);
+            }
+
+            if (valid)
+            {
+                const Channel *active = nullptr;
+                for (const Channel &channel : channels)
+                {
+                    if (channel.enabled && !channel.baseUrl.empty() && !channel.model.empty() &&
+                        (active == nullptr || channel.priority >= active->priority))
+                    {
+                        active = &channel;
+                    }
+                }
+
+                cfg.upstreamUrl = active == nullptr ? std::string{} : active->baseUrl;
+                cfg.upstreamApiKey = active == nullptr ? std::string{} : active->apiKey;
+                cfg.upstreamModel = active == nullptr ? std::string{} : active->model;
+            }
             return valid;
         }
 
@@ -1757,6 +1889,22 @@ namespace mynet
         }
         lua_pop(L, 1);
 
+        lua_getglobal(L, "channels");
+        if (lua_istable(L, -1))
+        {
+            const int idx = lua_gettop(L);
+            if (!detail::loadChannelsSection(L, idx, newCfg.agent))
+            {
+                valid = false;
+            }
+        }
+        else if (lua_type(L, -1) != LUA_TNIL)
+        {
+            detail::printError("global 'channels' must be a table");
+            valid = false;
+        }
+        lua_pop(L, 1);
+
         // 探测是否包含 mylog 日志配置节
         lua_getglobal(L, "logger");
         if (lua_istable(L, -1))
@@ -1771,6 +1919,11 @@ namespace mynet
             hasMylogSection = true;
         }
         lua_pop(L, 1);
+
+        if (!detail::validateRequiredConfigFields(L))
+        {
+            valid = false;
+        }
 
         lua_close(L);
 

@@ -1,7 +1,8 @@
 #include "address.hpp"
-#include "socks/socks5_protocol.hpp"
 #include "socks/inbound.hpp"
 #include "socks/outbound.hpp"
+#include "socks/socks5_protocol.hpp"
+#include "test_config_support.hpp"
 #include <gtest/gtest.h>
 #include <string>
 #include <vector>
@@ -109,7 +110,7 @@ TEST(ProxyAddressTest, IPv6Codec)
 
 TEST(HandlerSocks5Test, ProxyConfigConstruction)
 {
-    ProxyConfig cfg;
+    ProxyConfig cfg{};
     cfg.autoReplyConnectSuccess = false;
     HandlerInboundSocks5 handler(cfg);
 

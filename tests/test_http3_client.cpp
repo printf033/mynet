@@ -1,19 +1,18 @@
-#include "http3/native.hpp"
 #include "http3/dialer.hpp"
+#include "http3/native.hpp"
 #include "reactor.hpp"
+#include "test_config_support.hpp"
 #include "transportStack.hpp"
-
-#include <gtest/gtest.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <unistd.h>
-
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <gtest/gtest.h>
 #include <memory>
+#include <poll.h>
 #include <string>
+#include <sys/socket.h>
 #include <thread>
+#include <unistd.h>
 
 #ifndef MYNET_TEST_CERT_DIR
 #error MYNET_TEST_CERT_DIR must point to the test certificates
@@ -68,9 +67,7 @@ TEST(Http3Client, ConnectsAndCarriesBidirectionalTunnelData)
     std::atomic<bool> serverStarted{false};
     std::thread serverThread(
         [&]
-        {
-            serverStarted.store(reactor.runUdp("127.0.0.1", 0, serverHandler).has_value(), std::memory_order_release);
-        });
+        { serverStarted.store(reactor.runUdp("127.0.0.1", 0, serverHandler).has_value(), std::memory_order_release); });
 
     uint16_t serverPort = 0;
     for (size_t i = 0; i < 200 && serverPort == 0; ++i)
@@ -112,12 +109,11 @@ TEST(Http3Client, ConnectsAndCarriesBidirectionalTunnelData)
                 (void)inbound.appendRequest(message);
             }
             Forwarder forwarder;
-            auto session = socketsCreated
-                               ? forwarder.bridgeDispatched(
-                                     inbound, std::move(dial->handler), clientSocket[1], dial->fd, true, false, false,
-                                     {}, Address::fromDomain("origin.example", 80), "http3", std::nullopt,
-                                     std::move(dial->channel))
-                               : nullptr;
+            auto session = socketsCreated ? forwarder.bridgeDispatched(inbound, std::move(dial->handler),
+                                                                       clientSocket[1], dial->fd, true, false, false,
+                                                                       {}, Address::fromDomain("origin.example", 80),
+                                                                       "http3", std::nullopt, std::move(dial->channel))
+                                          : nullptr;
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
             std::array<uint8_t, 4096> buffer{};
             while (session != nullptr && !session->outbound()->isEstablished() &&
@@ -172,6 +168,6 @@ TEST(Http3Client, ConnectsAndCarriesBidirectionalTunnelData)
     echoChannel.reset();
     EXPECT_TRUE(serverStarted.load(std::memory_order_acquire));
     EXPECT_TRUE(connected);
-    EXPECT_TRUE(echoed) << "server read " << serverReadBytes.load() << " bytes; client read "
-                        << clientReadBytes.load() << " bytes";
+    EXPECT_TRUE(echoed) << "server read " << serverReadBytes.load() << " bytes; client read " << clientReadBytes.load()
+                        << " bytes";
 }

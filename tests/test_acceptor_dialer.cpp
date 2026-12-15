@@ -1,13 +1,14 @@
 #include "acceptor.hpp"
+#include "acceptorManager.hpp"
 #include "connection.hpp"
 #include "core.hpp"
 #include "dialer.hpp"
+#include "dialerManager.hpp"
 #include "http/connection.hpp"
 #include "http2/connection.hpp"
 #include "http3/connection.hpp"
-#include "acceptorManager.hpp"
-#include "dialerManager.hpp"
 #include "reactor.hpp"
+#include "test_config_support.hpp"
 #include <atomic>
 #include <chrono>
 #include <gtest/gtest.h>
@@ -63,14 +64,16 @@ TEST(AcceptorDialerTest, ProtocolAcceptorsInstantiation)
     EXPECT_EQ(accHttp.type(), "http");
 
     const char httpReq[] = "GET / HTTP/1.1\r\n";
-    EXPECT_TRUE(accHttp.match(std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(httpReq), sizeof(httpReq) - 1)));
+    EXPECT_TRUE(
+        accHttp.match(std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(httpReq), sizeof(httpReq) - 1)));
 
     AcceptorHttp2 accHttp2("http2-in", "127.0.0.1", 8443, "user", "pass");
     EXPECT_EQ(accHttp2.tag(), "http2-in");
     EXPECT_EQ(accHttp2.type(), "http2");
     EXPECT_EQ(accHttp2.username(), "user");
     const char h2Preface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-    EXPECT_TRUE(accHttp2.match(std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(h2Preface), sizeof(h2Preface) - 1)));
+    EXPECT_TRUE(
+        accHttp2.match(std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(h2Preface), sizeof(h2Preface) - 1)));
 
     AcceptorHttp3 accHttp3("http3-in", "127.0.0.1", 443, "secret");
     EXPECT_EQ(accHttp3.tag(), "http3-in");
@@ -173,7 +176,8 @@ TEST(AcceptorDialerTest, DialerManagerOperations)
     // direct and block are registered by default
     EXPECT_GE(mgr.size(), 2u);
 
-    auto dialVless = std::make_shared<DialerVless>("vless-node", "127.0.0.1", 443, "a1b2c3d4-e5f6-7890-abcd-ef1234567890");
+    auto dialVless =
+        std::make_shared<DialerVless>("vless-node", "127.0.0.1", 443, "a1b2c3d4-e5f6-7890-abcd-ef1234567890");
     mgr.registerDialer(dialVless);
 
     EXPECT_TRUE(mgr.has("vless-node"));
@@ -188,44 +192,44 @@ TEST(AcceptorDialerTest, DialerManagerOperations)
 
 TEST(AcceptorDialerTest, HttpCoreConfiguration)
 {
-    MynetConfig cfg;
+    MynetConfig cfg{};
 
-    InboundConfig inH1;
+    InboundConfig inH1{};
     inH1.tag = "h1-in";
     inH1.protocol = "http";
     inH1.host = "127.0.0.1";
     inH1.port = 8080;
     cfg.inbounds.push_back(inH1);
 
-    InboundConfig inH2;
+    InboundConfig inH2{};
     inH2.tag = "h2-in";
     inH2.protocol = "http2";
     inH2.host = "127.0.0.1";
     inH2.port = 8443;
     cfg.inbounds.push_back(inH2);
 
-    InboundConfig inH3;
+    InboundConfig inH3{};
     inH3.tag = "h3-in";
     inH3.protocol = "http3";
     inH3.host = "127.0.0.1";
     inH3.port = 4433;
     cfg.inbounds.push_back(inH3);
 
-    OutboundConfig outH1;
+    OutboundConfig outH1{};
     outH1.tag = "h1-out";
     outH1.type = "http";
     outH1.host = "1.2.3.4";
     outH1.port = 8080;
     cfg.outbounds.push_back(outH1);
 
-    OutboundConfig outH2;
+    OutboundConfig outH2{};
     outH2.tag = "h2-out";
     outH2.type = "http2";
     outH2.host = "1.2.3.4";
     outH2.port = 8443;
     cfg.outbounds.push_back(outH2);
 
-    OutboundConfig outH3;
+    OutboundConfig outH3{};
     outH3.tag = "h3-out";
     outH3.type = "http3";
     outH3.host = "1.2.3.4";
@@ -256,9 +260,8 @@ TEST(AcceptorDialerTest, Http2ProxyHandshake)
 
     handler::HandlerOutboundHttp2Proxy outboundClient("admin", "secret", target);
     handler::HandlerInboundHttp2Proxy inboundServer;
-    inboundServer.setAuthenticator([](std::string_view u, std::string_view p) {
-        return u == "admin" && p == "secret";
-    });
+    inboundServer.setAuthenticator([](std::string_view u, std::string_view p)
+                                   { return u == "admin" && p == "secret"; });
 
     // 1. 客户端生成请求
     outboundClient.handle();
@@ -356,9 +359,9 @@ TEST(AcceptorDialerTest, ReactorExternalUdpHandlerEchoAndTimerStop)
                             {
                                 const sockaddr_in &dst = reactor.udpAddr();
                                 const char msg[] = "udp-echo-ok";
-                                [[maybe_unused]] ssize_t sn = ::sendto(
-                                    cliFd, msg, sizeof(msg) - 1, 0,
-                                    reinterpret_cast<const sockaddr *>(&dst), sizeof(dst));
+                                [[maybe_unused]] ssize_t sn =
+                                    ::sendto(cliFd, msg, sizeof(msg) - 1, 0, reinterpret_cast<const sockaddr *>(&dst),
+                                             sizeof(dst));
                             });
 
     reactor.loop().runEvery(std::chrono::milliseconds(10),

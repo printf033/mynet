@@ -17,8 +17,8 @@ namespace mynet
     /**
      * @brief 线程安全配置容器（发布者）
      *
-     * 采用 C++20 `std::atomic<std::shared_ptr<const T>>`、版本代次（Generation Counter）与 RCU 智能指针生命周期闭环机制。
-     * 配置写入（发布）通过原子 `store(release)` 替换内部指针并递增代次，读写全路径无互斥锁；
+     * 采用 C++20 `std::atomic<std::shared_ptr<const T>>`、版本代次（Generation Counter）与 RCU
+     * 智能指针生命周期闭环机制。 配置写入（发布）通过原子 `store(release)` 替换内部指针并递增代次，读写全路径无互斥锁；
      * 配合 ConfigSnapshot 与 Connection 会话生命周期绑定，存量连接自然持有旧代配置共享指针，
      * 当存量会话全部结束退出后，引用计数归零，旧配置自动触发优雅排空与安全析构，实现全路径无锁、零拷贝与 RCU 安全退役。
      *
@@ -220,23 +220,23 @@ namespace mynet
      */
     struct ServerConfig
     {
-        std::string host = "0.0.0.0";
-        uint16_t port = 8888;
-        int backlog = 128;
+        std::string host;
+        uint16_t port;
+        int backlog;
         /// 连接上限，同时也是引擎的池容量（唯一真源）：
         /// Reactor 用它做连接池槽位数，Proactor 用它做会话池槽位数。
         ///
         /// 注意这是**启动时预分配**的槽位数量，不是按需增长的上限：每个槽位连同
         /// 其请求/响应缓冲区实测约 3 KiB，因此 65536 会一次性占掉约 190 MiB RSS。
         /// 默认取 8192（约 24 MiB），按实际并发量调整。
-        size_t maxConnections = 8192;
-        int idleTimeoutSecs = 0;
-        bool tcpNoDelay = true;
-        bool tcpQuickAck = false;
-        bool enableSplice = true;
-        bool reuseAddr = true;          ///< 是否开启 SO_REUSEADDR 允许快速复用处于 TIME_WAIT 状态的端口
-        bool reusePort = true;          ///< 是否开启 SO_REUSEPORT 允许多线程/多进程监听同一端口负载均衡
-        std::string engine = "reactor"; ///< 运行引擎底层实现类型 ("reactor" 或 "proactor") [启动]
+        size_t maxConnections;
+        int idleTimeoutSecs;
+        bool tcpNoDelay;
+        bool tcpQuickAck;
+        bool enableSplice;
+        bool reuseAddr;     ///< 是否开启 SO_REUSEADDR 允许快速复用处于 TIME_WAIT 状态的端口
+        bool reusePort;     ///< 是否开启 SO_REUSEPORT 允许多线程/多进程监听同一端口负载均衡
+        std::string engine; ///< 运行引擎底层实现类型 ("reactor" 或 "proactor") [启动]
     };
 
     /**
@@ -244,8 +244,8 @@ namespace mynet
      */
     struct ReactorConfig
     {
-        int maxEvents = 1 << 10;        ///< 单次 epoll_wait 最大返回事件数 (个)
-        int idleSweepIntervalMs = 1000; ///< 空闲连接扫描节拍 (毫秒)
+        int maxEvents;           ///< 单次 epoll_wait 最大返回事件数 (个)
+        int idleSweepIntervalMs; ///< 空闲连接扫描节拍 (毫秒)
     };
 
     /**
@@ -253,14 +253,14 @@ namespace mynet
      */
     struct ProactorConfig
     {
-        size_t sqEntries = 2048;           ///< io_uring 提交队列深度 (SQE)
-        size_t cqEntries = 2048;           ///< io_uring 完成队列深度 (CQE，须 >= sqEntries)
-        size_t maxAcceptEvents = 256;      ///< 在途 multishot accept 并发上限 (个)
-        size_t bufEntries = 1024;          ///< 内核 Buffer Ring 槽位数量 (个)
-        size_t bufSize = 4096;             ///< Buffer Ring 单槽字节数 (字节)
-        size_t udpBufSize = 64 << 10;      ///< UDP 接收窗口下限 (字节)
-        size_t bufRingAlignment = 4 << 10; ///< Buffer Ring 底层内存对齐粒度；posix_memalign 要求 2 的幂
-        int cqeWaitMs = 1000;              ///< 等待完成事件的超时上限 (毫秒)，超时后扫描空闲会话并重提交
+        size_t sqEntries;        ///< io_uring 提交队列深度 (SQE)
+        size_t cqEntries;        ///< io_uring 完成队列深度 (CQE，须 >= sqEntries)
+        size_t maxAcceptEvents;  ///< 在途 multishot accept 并发上限 (个)
+        size_t bufEntries;       ///< 内核 Buffer Ring 槽位数量 (个)
+        size_t bufSize;          ///< Buffer Ring 单槽字节数 (字节)
+        size_t udpBufSize;       ///< UDP 接收窗口下限 (字节)
+        size_t bufRingAlignment; ///< Buffer Ring 底层内存对齐粒度；posix_memalign 要求 2 的幂
+        int cqeWaitMs;           ///< 等待完成事件的超时上限 (毫秒)，超时后扫描空闲会话并重提交
     };
 
     /**
@@ -268,15 +268,15 @@ namespace mynet
      */
     struct ConnectionConfig
     {
-        size_t responseCapacity = 64;        ///< 默认响应队列初始槽位容量 (条)
-        size_t readChunkSize = 4 << 10;      ///< 单次直写请求接收读取分块大小 (4 KiB)
-        size_t maxRequestBytes = 4 << 20;    ///< 单连接请求解析缓冲上限 (4 MiB)
-        size_t writeHighWaterMark = 4 << 20; ///< 单连接发送队列高水位线 (4 MiB)
-        size_t writeHardCapFactor = 2;       ///< 发送积压硬顶倍数（>= factor * writeHighWaterMark 时发完即关）
-        size_t spliceChunkSize = 64 << 10;   ///< Linux splice(2) 单次移动分块大小 (64 KiB)
-        size_t maxWriteIov = 16;             ///< 向量化 I/O (writev) 单次聚合发送分片上限 (1~64)
-        size_t readHighWaterMark = 64 << 10; ///< 单连接请求缓冲区滑动窗口高水位线 (64 KiB)
-        size_t maxDrainRounds = 64;          ///< 单次事件循环发送队列最大轮询清空轮次 (次)
+        size_t responseCapacity;   ///< 默认响应队列初始槽位容量 (条)
+        size_t readChunkSize;      ///< 单次直写请求接收读取分块大小 (4 KiB)
+        size_t maxRequestBytes;    ///< 单连接请求解析缓冲上限 (4 MiB)
+        size_t writeHighWaterMark; ///< 单连接发送队列高水位线 (4 MiB)
+        size_t writeHardCapFactor; ///< 发送积压硬顶倍数（>= factor * writeHighWaterMark 时发完即关）
+        size_t spliceChunkSize;    ///< Linux splice(2) 单次移动分块大小 (64 KiB)
+        size_t maxWriteIov;        ///< 向量化 I/O (writev) 单次聚合发送分片上限 (1~64)
+        size_t readHighWaterMark;  ///< 单连接请求缓冲区滑动窗口高水位线 (64 KiB)
+        size_t maxDrainRounds;     ///< 单次事件循环发送队列最大轮询清空轮次 (次)
     };
 
     /**
@@ -284,8 +284,8 @@ namespace mynet
      */
     struct DatagramConfig
     {
-        size_t maxDatagramBytes = (64 << 10) - 1; ///< 单个 UDP 数据报载荷上限 (65535 字节)
-        size_t maxPendingOutgoing = 1024;         ///< 待发送外发队列槽位上限 (条)
+        size_t maxDatagramBytes;   ///< 单个 UDP 数据报载荷上限 (65535 字节)
+        size_t maxPendingOutgoing; ///< 待发送外发队列槽位上限 (条)
     };
 
     /**
@@ -294,32 +294,32 @@ namespace mynet
     struct SecurityConfig
     {
         /// 服务端证书路径；runSsl(ip, port) 无路径重载从这里取。
-        std::string certFile{};
+        std::string certFile;
         /// 服务端私钥路径；同上。
-        std::string keyFile{};
+        std::string keyFile;
         /// CA 根证书路径（双向认证时使用）；空表示不加载自定义 CA。
-        std::string caFile{};
-        /// TLS 1.2 及以下密码套件列表。默认留空 = 不调用 SSL_CTX_set_cipher_list，
+        std::string caFile;
+        /// TLS 1.2 及以下密码套件列表。留空 = 不调用 SSL_CTX_set_cipher_list，
         /// 从而保留 libssl 从 openssl.cnf 读取的 system_default 策略。
         /// 写 "DEFAULT" 会被归一为同样的"不调用"。
-        std::string ciphers{};
+        std::string ciphers;
         /// TLS 1.3 密码套件列表（如 TLS_AES_256_GCM_SHA384 等）
-        std::string tls13CipherSuites{};
-        /// ALPN 协议列表（逗号分隔）。默认空 = 不协商 ALPN，与引擎引入配置驱动前一致：
+        std::string tls13CipherSuites;
+        /// ALPN 协议列表（逗号分隔）。空 = 不协商 ALPN，与引擎引入配置驱动前一致：
         /// 服务端只有在确实实现某协议时才应宣告它，否则会对客户端撒谎。
-        std::string alpnProtocols{};
-        /// 最低 TLS 版本（默认 0x0303 即 TLS 1.2，RFC 5246；0x0304 为 TLS 1.3）
-        int minVersion = 0x0303;
-        /// 最高 TLS 版本（默认 0 表示 OpenSSL 自动协商上限）
-        int maxVersion = 0;
-        /// 服务端 TLS 会话缓存超时时间（秒），默认 3600 秒（1 小时）
-        long sessionTimeout = 3600;
+        std::string alpnProtocols;
+        /// 最低 TLS 版本（0x0303 即 TLS 1.2，RFC 5246；0x0304 为 TLS 1.3）
+        int minVersion;
+        /// 最高 TLS 版本（0 表示 OpenSSL 自动协商上限）
+        int maxVersion;
+        /// 服务端 TLS 会话缓存超时时间（秒）
+        long sessionTimeout;
         /// 是否启用 TLS 会话凭证（Session Tickets，用于加速重连与会话恢复）
-        bool enableSessionTickets = true;
-        /// TLS 1.3 握手后发送的会话票据数量（OpenSSL 默认 2）
-        size_t numTickets = 2;
-        /// TLS 会话缓存标识上下文（默认 "mynet"）
-        std::string sessionIdContext = "mynet";
+        bool enableSessionTickets;
+        /// TLS 1.3 握手后发送的会话票据数量
+        size_t numTickets;
+        /// TLS 会话缓存标识上下文
+        std::string sessionIdContext;
     };
 
     /**
@@ -327,12 +327,12 @@ namespace mynet
      */
     struct Http1Config
     {
-        size_t maxUrlLength = 8192;              ///< URL 最大允许长度 (字节)
-        size_t maxHeadersCount = 100;            ///< 请求/响应允许包含的最大首部行数
-        size_t maxHeaderFieldLength = 4096;      ///< 单个首部字段名长度上限 (字节)
-        size_t maxHeaderValueLength = 16384;     ///< 单个首部字段值长度上限 (字节)
-        size_t maxTotalHeadersLength = 65536;    ///< 全部首部累计大小上限 (64 KiB)
-        size_t maxBodyLength = 16 * 1024 * 1024; ///< 请求/响应 Body 允许的最大长度 (16 MiB)
+        size_t maxUrlLength;          ///< URL 最大允许长度 (字节)
+        size_t maxHeadersCount;       ///< 请求/响应允许包含的最大首部行数
+        size_t maxHeaderFieldLength;  ///< 单个首部字段名长度上限 (字节)
+        size_t maxHeaderValueLength;  ///< 单个首部字段值长度上限 (字节)
+        size_t maxTotalHeadersLength; ///< 全部首部累计大小上限 (64 KiB)
+        size_t maxBodyLength;         ///< 请求/响应 Body 允许的最大长度 (16 MiB)
     };
 
     /**
@@ -340,11 +340,11 @@ namespace mynet
      */
     struct Http2Config
     {
-        size_t maxConcurrentStreams = 100;   ///< 单连接最大并发活跃流数量
-        size_t initialWindowSize = 65535;    ///< 连接级与流级初始流控窗口 (字节)
-        size_t maxFrameSize = 16384;         ///< 本端接受的单帧 Payload 上限 (字节)
-        size_t maxHeaderListSize = 64 << 10; ///< 本端接受的最大首部列表大小 (字节，默认 64 KiB)
-        size_t headerTableSize = 4096;       ///< HPACK 动态表初始容量上限 (字节，默认 4096)
+        size_t maxConcurrentStreams; ///< 单连接最大并发活跃流数量
+        size_t initialWindowSize;    ///< 连接级与流级初始流控窗口 (字节)
+        size_t maxFrameSize;         ///< 本端接受的单帧 Payload 上限 (字节)
+        size_t maxHeaderListSize;    ///< 本端接受的最大首部列表大小 (字节，默认 64 KiB)
+        size_t headerTableSize;      ///< HPACK 动态表初始容量上限 (字节，默认 4096)
     };
 
     /**
@@ -352,11 +352,11 @@ namespace mynet
      */
     struct Http3Config
     {
-        size_t maxRequestBodyBytes = 16 << 20;  ///< HTTP/3 请求 Body 上限 (16 MiB)
-        size_t maxStreamBufferBytes = 16 << 20; ///< HTTP/3 单流缓冲接收上限 (16 MiB)
-        size_t maxHeaderBlockBytes = 64 << 10;  ///< QPACK 编码首部块上限 (64 KiB)
-        size_t maxHeaderEntries = 256;          ///< QPACK 允许包含的最大首部条目数
-        uint16_t port = 4433;                   ///< HTTP/3 UDP 默认监听端口
+        size_t maxRequestBodyBytes;  ///< HTTP/3 请求 Body 上限 (16 MiB)
+        size_t maxStreamBufferBytes; ///< HTTP/3 单流缓冲接收上限 (16 MiB)
+        size_t maxHeaderBlockBytes;  ///< QPACK 编码首部块上限 (64 KiB)
+        size_t maxHeaderEntries;     ///< QPACK 允许包含的最大首部条目数
+        uint16_t port;               ///< HTTP/3 UDP 默认监听端口
     };
 
     /**
@@ -364,7 +364,7 @@ namespace mynet
      */
     struct ProxyConfig
     {
-        bool autoReplyConnectSuccess = true; ///< CONNECT 成功时自动向客户端回发 0x00 响应
+        bool autoReplyConnectSuccess; ///< CONNECT 成功时自动向客户端回发 0x00 响应
     };
 
     /**
@@ -372,16 +372,16 @@ namespace mynet
      */
     struct ForwarderConfig
     {
-        bool enableSplice = true;           ///< 是否启用 Linux splice(2) 内核零拷贝
-        bool propagateClose = true;         ///< 单向关闭是否自动级联至对端
-        size_t spliceChunkSize = 1024 << 10; ///< Linux splice(2) 单次移动分块大小 (1 MiB)
-        size_t splicePipeSize = 1024 << 10;  ///< Linux splice(2) 管道缓冲区容量 F_SETPIPE_SZ (1 MiB)
-        size_t spliceBatchSize = 4 << 20;    ///< Linux splice(2) 单轮批量移动上限 (4 MiB)
-        size_t spliceMaxRounds = 16;         ///< 单次事件唤醒最多执行的 splice 循环轮次
-        size_t pumpReadMaxRounds = 64;       ///< BUFFER_PUMP 模式下单次事件唤醒最多读取轮次
-        size_t bufferChunkSize = 16 << 10;  ///< 用户态缓冲回退双向泵送分块大小 (16 KiB)
-        int sessionIdleTimeoutSecs = 300;   ///< 流式转发会话空闲超时 (秒)
-        int udpSessionTimeoutSecs = 60;     ///< 数据报转发会话空闲超时 (秒)
+        bool enableSplice;          ///< 是否启用 Linux splice(2) 内核零拷贝
+        bool propagateClose;        ///< 单向关闭是否自动级联至对端
+        size_t spliceChunkSize;     ///< Linux splice(2) 单次移动分块大小 (1 MiB)
+        size_t splicePipeSize;      ///< Linux splice(2) 管道缓冲区容量 F_SETPIPE_SZ (1 MiB)
+        size_t spliceBatchSize;     ///< Linux splice(2) 单轮批量移动上限 (4 MiB)
+        size_t spliceMaxRounds;     ///< 单次事件唤醒最多执行的 splice 循环轮次
+        size_t pumpReadMaxRounds;   ///< BUFFER_PUMP 模式下单次事件唤醒最多读取轮次
+        size_t bufferChunkSize;     ///< 用户态缓冲回退双向泵送分块大小 (16 KiB)
+        int sessionIdleTimeoutSecs; ///< 流式转发会话空闲超时 (秒)
+        int udpSessionTimeoutSecs;  ///< 数据报转发会话空闲超时 (秒)
     };
 
     /**
@@ -389,19 +389,19 @@ namespace mynet
      */
     struct RouteRuleConfig
     {
-        std::string outbound = "direct";           ///< 命中的目标出站标签 (如 "direct", "block", "proxy-out")
-        std::vector<std::string> domains{};        ///< 完整域名精确匹配列表
-        std::vector<std::string> domainSuffixes{}; ///< 域名后缀匹配列表 (如 "google.com")
-        std::vector<std::string> domainKeywords{}; ///< 域名关键字匹配列表 (如 "adserver")
-        std::vector<std::string> ipCidrs{};        ///< IP CIDR 子网列表 (如 "192.168.0.0/16")
-        std::vector<std::string> portRanges{};     ///< 端口/范围列表 (如 "80", "8000-8080")
-        std::vector<std::string> protocols{};      ///< 嗅探协议名称列表 (如 "tls", "http", "quic")
-        std::string network = "any";               ///< 传输层网络协议 ("any", "tcp", "udp")
-        std::vector<std::string> inboundTags{};    ///< 入站来源标签列表 (如 "mixed-in")
-        bool invert = false;                       ///< 是否反转匹配条件 (NOT)
-        std::vector<std::string> geoIps{};         ///< GeoIP 国家/私网代码 (如 "cn", "private")
-        std::vector<std::string> geoSites{};       ///< GeoSite 域名资产分类 (如 "cn", "category-ads-all")
-        std::string processName{};                 ///< 客户端发起进程名 (如 "curl", "chrome")
+        std::string outbound;                    ///< 命中的目标出站标签 (如 "direct", "block", "proxy-out")
+        std::vector<std::string> domains;        ///< 完整域名精确匹配列表
+        std::vector<std::string> domainSuffixes; ///< 域名后缀匹配列表 (如 "google.com")
+        std::vector<std::string> domainKeywords; ///< 域名关键字匹配列表 (如 "adserver")
+        std::vector<std::string> ipCidrs;        ///< IP CIDR 子网列表 (如 "192.168.0.0/16")
+        std::vector<std::string> portRanges;     ///< 端口/范围列表 (如 "80", "8000-8080")
+        std::vector<std::string> protocols;      ///< 嗅探协议名称列表 (如 "tls", "http", "quic")
+        std::string network;                     ///< 传输层网络协议 ("any", "tcp", "udp")
+        std::vector<std::string> inboundTags;    ///< 入站来源标签列表 (如 "mixed-in")
+        bool invert;                             ///< 是否反转匹配条件 (NOT)
+        std::vector<std::string> geoIps;         ///< GeoIP 国家/私网代码 (如 "cn", "private")
+        std::vector<std::string> geoSites;       ///< GeoSite 域名资产分类 (如 "cn", "category-ads-all")
+        std::string processName;                 ///< 客户端发起进程名 (如 "curl", "chrome")
     };
 
     /**
@@ -409,8 +409,8 @@ namespace mynet
      */
     struct RouterConfig
     {
-        std::string defaultOutbound = "direct"; ///< 规则未命中时的默认出站节点标签
-        std::vector<RouteRuleConfig> rules{};   ///< 策略路由规则列表
+        std::string defaultOutbound;        ///< 规则未命中时的默认出站节点标签
+        std::vector<RouteRuleConfig> rules; ///< 策略路由规则列表
     };
 
     /**
@@ -418,10 +418,10 @@ namespace mynet
      */
     struct DnsConfig
     {
-        std::vector<std::string> servers = {"8.8.8.8", "1.1.1.1"}; ///< 上游 DNS 服务器列表
-        uint16_t port = 53;                                        ///< 默认 DNS 端口
-        uint32_t ttlSecs = 300;                                    ///< 默认 DNS 记录缓存存活期 (秒)
-        bool enableCache = true;                                   ///< 是否启用 DNS 查询结果内存缓存
+        std::vector<std::string> servers; ///< 上游 DNS 服务器列表
+        uint16_t port;                    ///< 默认 DNS 端口
+        uint32_t ttlSecs;                 ///< 默认 DNS 记录缓存存活期 (秒)
+        bool enableCache;                 ///< 是否启用 DNS 查询结果内存缓存
     };
 
     /**
@@ -429,20 +429,20 @@ namespace mynet
      */
     struct InboundConfig
     {
-        std::string tag = "mixed-in";      ///< 入站标签名称 (供分流规则匹配)
-        std::string protocol = "mixed";    ///< 入站协议类型 ("mixed", "socks5", "http", "trojan", "direct", "tproxy",
-                                           ///< "vless", "hysteria2", "shadowsocks", "tun")
-        std::string host = "0.0.0.0";      ///< 监听绑定地址
-        uint16_t port = 1080;              ///< 监听端口
-        std::string username{};            ///< 鉴权用户名 (可选)
-        std::string password{};            ///< 鉴权密码或密钥 (可选)
-        bool enableSniffing = true;        ///< 是否启用首包域名与协议嗅探
-        std::string uuid{};                ///< VLESS 用户 UUID (可选)
-        std::string flow{};                ///< VLESS 流控 (如 "xtls-rprx-vision")
-        std::string ifName = "tun0";       ///< TUN 设备名称 (TUN 专用)
-        std::string inetIp = "172.19.0.1"; ///< TUN 本地 IPv4 (TUN 专用)
-        std::string inetMask = "255.255.255.0"; ///< TUN 掩码 (TUN 专用)
-        uint32_t mtu = 1500;                    ///< TUN MTU (TUN 专用)
+        std::string tag;      ///< 入站标签名称 (供分流规则匹配)
+        std::string protocol; ///< 入站协议类型 ("mixed", "socks5", "http", "trojan", "direct", "tproxy",
+                              ///< "vless", "hysteria2", "shadowsocks", "tun")
+        std::string host;     ///< 监听绑定地址
+        uint16_t port;        ///< 监听端口
+        std::string username; ///< 鉴权用户名 (可选)
+        std::string password; ///< 鉴权密码或密钥 (可选)
+        bool enableSniffing;  ///< 是否启用首包域名与协议嗅探
+        std::string uuid;     ///< VLESS 用户 UUID (可选)
+        std::string flow;     ///< VLESS 流控 (如 "xtls-rprx-vision")
+        std::string ifName;   ///< TUN 设备名称 (TUN 专用)
+        std::string inetIp;   ///< TUN 本地 IPv4 (TUN 专用)
+        std::string inetMask; ///< TUN 掩码 (TUN 专用)
+        uint32_t mtu;         ///< TUN MTU (TUN 专用)
         transport::TransportConfig transport{}; ///< 可叠加传输层配置 (TLS / WebSocket / gRPC)
     };
 
@@ -451,15 +451,15 @@ namespace mynet
      */
     struct DialerOptions
     {
-        uint32_t fwmark{0};                      ///< Linux SO_MARK 策略路由打标（防止回环死锁）
-        std::string bindInterface{};             ///< SO_BINDTODEVICE 绑定出口网卡 (例如 eth0, wan1)
-        std::string bindAddress{};               ///< 绑定本地特定出口 IP 地址
-        bool tcpFastOpen{false};                 ///< 是否启用 TCP Fast Open (MSG_FASTOPEN)
-        bool transparent{false};                 ///< Linux IP_TRANSPARENT 支持（绑定原始源 IP）
-        uint8_t dscp{0};                         ///< DSCP 服务质量标记 (借鉴 dae dscp)
-        bool enableMptcp{false};                 ///< 是否启用 Multipath TCP (MPTCP)
-        std::vector<uint8_t> tcpPrefix{};        ///< TCP 前置注入前缀 (借鉴 sing-box tcp_prefix)
-        std::chrono::milliseconds timeout{5000}; ///< 拨号超时
+        uint32_t fwmark;                   ///< Linux SO_MARK 策略路由打标（防止回环死锁）
+        std::string bindInterface;         ///< SO_BINDTODEVICE 绑定出口网卡 (例如 eth0, wan1)
+        std::string bindAddress;           ///< 绑定本地特定出口 IP 地址
+        bool tcpFastOpen;                  ///< 是否启用 TCP Fast Open (MSG_FASTOPEN)
+        bool transparent;                  ///< Linux IP_TRANSPARENT 支持（绑定原始源 IP）
+        uint8_t dscp;                      ///< DSCP 服务质量标记 (借鉴 dae dscp)
+        bool enableMptcp;                  ///< 是否启用 Multipath TCP (MPTCP)
+        std::vector<uint8_t> tcpPrefix;    ///< TCP 前置注入前缀 (借鉴 sing-box tcp_prefix)
+        std::chrono::milliseconds timeout; ///< 拨号超时
     };
 
     /**
@@ -467,32 +467,32 @@ namespace mynet
      */
     struct OutboundConfig
     {
-        std::string tag = "direct";  ///< 出站标签名称
-        std::string type = "direct"; ///< 节点类型 ("direct", "block", "socks5", "trojan", "selector", "vless",
-                                     ///< "hysteria2", "urltest", "fallback")
-        std::string host{};          ///< 远端服务器地址或域名 (代理节点使用)
-        uint16_t port = 0;           ///< 远端服务器端口
-        std::string username{};      ///< 鉴权用户名 (SOCKS5 等可选)
-        std::string password{};      ///< 鉴权密码或密钥 (Trojan / SOCKS5 等可选)
-        std::string method{}; ///< 加密方式 (Shadowsocks 专用，如 "aes-128-gcm", "aes-256-gcm", "chacha20-poly1305")
-        std::vector<std::string> outbounds{}; ///< 选择器子出站节点标签列表 (Selector / UrlTest / Fallback 专用)
-        std::string defaultTag{};             ///< 选择器默认活动节点 (Selector 专用)
-        std::string uuid{};                   ///< VLESS / VMess 用户 UUID
-        std::string flow{};                   ///< VLESS 流控 (如 "xtls-rprx-vision")
-        std::string security = "auto";        ///< VMess 加密方式 (VMess 专用)
-        bool multiplexEnabled = false;        ///< 是否启用 sing-mux 多路复用
-        std::string multiplexProtocol{"h2mux"};
-        bool multiplexPadding = false;
-        std::string privateKey{};             ///< WireGuard 本地私钥 (Base64)
-        std::string peerPublicKey{};          ///< WireGuard 对端公钥 (Base64)
-        std::string preSharedKey{};           ///< WireGuard 预共享密钥 (Base64)
-        std::vector<std::string> localAddresses{}; ///< WireGuard / OpenVPN / Tailscale 本地网段
-        std::string serverName{};             ///< ShadowTLS / AnyTLS / Naive 伪装域名
-        std::string url = "http://cp.cloudflare.com/generate_204"; ///< 测速 URL (UrlTest 专用)
-        uint32_t intervalSecs = 300;                               ///< 测速周期 (秒, UrlTest 专用)
-        uint32_t toleranceMs = 50;                                 ///< 延迟抖动容差 (毫秒, UrlTest 专用)
-        transport::TransportConfig transport{};                    ///< 可叠加传输层配置 (TLS / WebSocket / gRPC)
-        DialerOptions dialer{};                                    ///< 底层出站拨号策略 (fwmark / bindInterface / TFO / MPTCP)
+        std::string tag;      ///< 出站标签名称
+        std::string type;     ///< 节点类型 ("direct", "block", "socks5", "trojan", "selector", "vless",
+                              ///< "hysteria2", "urltest", "fallback")
+        std::string host;     ///< 远端服务器地址或域名 (代理节点使用)
+        uint16_t port;        ///< 远端服务器端口
+        std::string username; ///< 鉴权用户名 (SOCKS5 等可选)
+        std::string password; ///< 鉴权密码或密钥 (Trojan / SOCKS5 等可选)
+        std::string method;   ///< 加密方式 (Shadowsocks 专用，如 "aes-128-gcm", "aes-256-gcm", "chacha20-poly1305")
+        std::vector<std::string> outbounds; ///< 选择器子出站节点标签列表 (Selector / UrlTest / Fallback 专用)
+        std::string defaultTag;             ///< 选择器默认活动节点 (Selector 专用)
+        std::string uuid;                   ///< VLESS / VMess 用户 UUID
+        std::string flow;                   ///< VLESS 流控 (如 "xtls-rprx-vision")
+        std::string security;               ///< VMess 加密方式 (VMess 专用)
+        bool multiplexEnabled;              ///< 是否启用 sing-mux 多路复用
+        std::string multiplexProtocol;
+        bool multiplexPadding;
+        std::string privateKey;                  ///< WireGuard 本地私钥 (Base64)
+        std::string peerPublicKey;               ///< WireGuard 对端公钥 (Base64)
+        std::string preSharedKey;                ///< WireGuard 预共享密钥 (Base64)
+        std::vector<std::string> localAddresses; ///< WireGuard / OpenVPN / Tailscale 本地网段
+        std::string serverName;                  ///< ShadowTLS / AnyTLS / Naive 伪装域名
+        std::string url;                         ///< 测速 URL (UrlTest 专用)
+        uint32_t intervalSecs;                   ///< 测速周期 (秒, UrlTest 专用)
+        uint32_t toleranceMs;                    ///< 延迟抖动容差 (毫秒, UrlTest 专用)
+        transport::TransportConfig transport{};  ///< 可叠加传输层配置 (TLS / WebSocket / gRPC)
+        DialerOptions dialer{};                  ///< 底层出站拨号策略 (fwmark / bindInterface / TFO / MPTCP)
     };
 
     /**
@@ -500,28 +500,28 @@ namespace mynet
      */
     struct EbpfConfig
     {
-        bool enabled = false;                       ///< 是否启用 eBPF 透明代理与旁路加速
-        std::string wanInterface = "eth0";          ///< 外网流量拦截网卡 (WAN)
-        std::string lanInterface = "lo";            ///< 内网回环网卡 (LAN)
-        uint16_t tproxyPort = 12345;                ///< 本地 TProxy 代理监听端口 (Fwmark 重定向目标)
-        uint32_t fwmark = 0x1;                      ///< 代理报文标记防火墙 Mark 值
-        bool enableDirectBypass = true;             ///< 是否开启内核级直连旁路 (TC_ACT_OK 放行)
-        bool enableLpmGeoIp = true;                 ///< 是否在内核挂载 LPM Trie GeoIP 规则
-        bool dropQuic = false;                      ///< 是否在内核 TC 层拦截 QUIC (UDP 443) 迫使其降级至 TCP
-        std::string bpfObjectPath{};                ///< 外部预编译 eBPF 目标文件路径 (可选，留空则使用嵌入式字节码)
-        std::string cgroupPath = "/sys/fs/cgroup";  ///< cgroupv2 挂载路径
-        bool enableDoubleEpoch = true;              ///< 是否开启双 Epoch 双缓冲路由表零停机原子热重载
-        bool enableMapPinning = false;              ///< 是否在 bpffs 持久化钉住 BPF Map 保证热重启连接不中断
-        std::string bpffsDir = "/sys/fs/bpf/mynet"; ///< BPF 文件系统钉住挂载目录
-        bool asymmetricGateway = false;             ///< 是否开启旁路由非对称 MAC 改写线速直连
-        std::string gatewayMac{};                   ///< 上级主路由 MAC 地址 (例如 00:11:22:33:44:55)
-        std::string wanMac{};                       ///< 本机 WAN 网卡 MAC 地址
-        bool enableConnStateJanitor = true;         ///< 是否开启 UDP 内核连接状态表与保活回收器
-        bool enableSkAssign = false; ///< 是否启用 bpf_sk_assign 内核直接套接字绑定（免 iptables/nftables）
-        bool enableUnconnectedUdpAttribution = true; ///< 是否通过 cgroup/sendmsg4/6 捕获无连接 UDP 进程属主
-        std::string virtualInterface{};              ///< 隔离转发虚拟接口名 (如 mynet0/veth/netkit)，留空则走标准路由
-        uint16_t rateLimitWindowMs = 1000;           ///< 阻断与恶意扫描在内核的令牌桶限速窗口 (毫秒)
-        bool tproxyPortProtect = false;              ///< 是否在内核 TC 层丢弃未经 eBPF 授权直连 tproxy 端口的外来报文
+        bool enabled;                         ///< 是否启用 eBPF 透明代理与旁路加速
+        std::string wanInterface;             ///< 外网流量拦截网卡 (WAN)
+        std::string lanInterface;             ///< 内网回环网卡 (LAN)
+        uint16_t tproxyPort;                  ///< 本地 TProxy 代理监听端口 (Fwmark 重定向目标)
+        uint32_t fwmark;                      ///< 代理报文标记防火墙 Mark 值
+        bool enableDirectBypass;              ///< 是否开启内核级直连旁路 (TC_ACT_OK 放行)
+        bool enableLpmGeoIp;                  ///< 是否在内核挂载 LPM Trie GeoIP 规则
+        bool dropQuic;                        ///< 是否在内核 TC 层拦截 QUIC (UDP 443) 迫使其降级至 TCP
+        std::string bpfObjectPath;            ///< 外部预编译 eBPF 目标文件路径 (可选，留空则使用嵌入式字节码)
+        std::string cgroupPath;               ///< cgroupv2 挂载路径
+        bool enableDoubleEpoch;               ///< 是否开启双 Epoch 双缓冲路由表零停机原子热重载
+        bool enableMapPinning;                ///< 是否在 bpffs 持久化钉住 BPF Map 保证热重启连接不中断
+        std::string bpffsDir;                 ///< BPF 文件系统钉住挂载目录
+        bool asymmetricGateway;               ///< 是否开启旁路由非对称 MAC 改写线速直连
+        std::string gatewayMac;               ///< 上级主路由 MAC 地址 (例如 00:11:22:33:44:55)
+        std::string wanMac;                   ///< 本机 WAN 网卡 MAC 地址
+        bool enableConnStateJanitor;          ///< 是否开启 UDP 内核连接状态表与保活回收器
+        bool enableSkAssign;                  ///< 是否启用 bpf_sk_assign 内核直接套接字绑定（免 iptables/nftables）
+        bool enableUnconnectedUdpAttribution; ///< 是否通过 cgroup/sendmsg4/6 捕获无连接 UDP 进程属主
+        std::string virtualInterface;         ///< 隔离转发虚拟接口名 (如 mynet0/veth/netkit)，留空则走标准路由
+        uint16_t rateLimitWindowMs;           ///< 阻断与恶意扫描在内核的令牌桶限速窗口 (毫秒)
+        bool tproxyPortProtect;               ///< 是否在内核 TC 层丢弃未经 eBPF 授权直连 tproxy 端口的外来报文
     };
 
     /**
@@ -529,9 +529,9 @@ namespace mynet
      */
     struct FakeIPConfig
     {
-        bool enabled = true;                     ///< 是否启用 FakeIP 虚拟地址池分流
-        std::string inetRange = "198.18.0.0/15"; ///< FakeIP 保留虚拟地址段 (RFC 6333)
-        size_t maxCapacity = 65534;              ///< FakeIP 内存池容量与 LRU 缓存上限
+        bool enabled;          ///< 是否启用 FakeIP 虚拟地址池分流
+        std::string inetRange; ///< FakeIP 保留虚拟地址段 (RFC 6333)
+        size_t maxCapacity;    ///< FakeIP 内存池容量与 LRU 缓存上限
     };
 
     /**
@@ -539,9 +539,9 @@ namespace mynet
      */
     struct GeoConfig
     {
-        std::string geoIpPath{};   ///< 外部 GeoIP 规则文件路径 (如 "geoip.dat")
-        std::string geoSitePath{}; ///< 外部 GeoSite 资产文件路径 (如 "geosite.dat")
-        bool autoReload = false;   ///< 文件变更时是否自动重新加载
+        std::string geoIpPath;   ///< 外部 GeoIP 规则文件路径 (如 "geoip.dat")
+        std::string geoSitePath; ///< 外部 GeoSite 资产文件路径 (如 "geosite.dat")
+        bool autoReload;         ///< 文件变更时是否自动重新加载
     };
 
     /**
@@ -549,10 +549,10 @@ namespace mynet
      */
     struct ControllerConfig
     {
-        bool enabled = false;           ///< 是否启用 RESTful 控制 API 监听
-        std::string host = "127.0.0.1"; ///< API 绑定监听地址
-        uint16_t port = 9090;           ///< API 绑定监听端口
-        std::string secret{};           ///< API Bearer Token 访问密钥 (可选)
+        bool enabled;       ///< 是否启用 RESTful 控制 API 监听
+        std::string host;   ///< API 绑定监听地址
+        uint16_t port;      ///< API 绑定监听端口
+        std::string secret; ///< API Bearer Token 访问密钥 (可选)
     };
 
     /**
@@ -560,20 +560,20 @@ namespace mynet
      */
     struct AgentMemberConfig
     {
-        std::string id{};
-        std::string role{};
-        bool enabled = true;
-        std::string workspace{};
-        std::string apiKey{};
-        std::string model{};
-        std::string upstreamUrl{};
-        std::string upstreamApiKey{};
-        std::string upstreamModel{};
-        std::string systemPrompt{};
-        size_t maxTurns = 0;
-        std::string effort{};
-        std::vector<std::string> inboundTags{};
-        std::vector<std::string> modelAliases{};
+        std::string id;
+        std::string role;
+        bool enabled;
+        std::string workspace;
+        std::string apiKey;
+        std::string model;
+        std::string upstreamUrl;
+        std::string upstreamApiKey;
+        std::string upstreamModel;
+        std::string systemPrompt;
+        size_t maxTurns;
+        std::string effort;
+        std::vector<std::string> inboundTags;
+        std::vector<std::string> modelAliases;
     };
 
     /**
@@ -581,32 +581,32 @@ namespace mynet
      */
     struct AgentConfig
     {
-        bool enabled = true;
-        std::string workspace = ".";
-        std::string apiKey{};
-        std::string model = "mynet-agent";
-        std::string upstreamUrl{};
-        std::string upstreamApiKey{};
-        std::string upstreamModel{};
-        std::string systemPrompt{};
-        size_t maxTurns = 24;
-        size_t maxParallelToolCalls = 8;
-        size_t maxContextTokens = 64000;
-        double compactThresholdRatio = 0.80;
-        size_t keepRecentMessages = 8;
-        size_t toolSpilloverLimit = 32768;
-        int bashTimeoutMs = 30000;
-        int modelTimeoutMs = 120000;
-        uint32_t maxTokens = 0;
-        std::string effort = "auto";
-        bool autoApprove = true;
-        bool enableStreaming = true;
-        bool enableCompaction = true;
-        bool enableRepeatGuard = true;
-        bool enablePrefixStability = true;
-        size_t maxContinuations = 2;
-        size_t maxEmptyRetries = 2;
-        std::vector<AgentMemberConfig> members{};
+        bool enabled;
+        std::string workspace;
+        std::string apiKey;
+        std::string model;
+        std::string upstreamUrl;
+        std::string upstreamApiKey;
+        std::string upstreamModel;
+        std::string systemPrompt;
+        size_t maxTurns;
+        size_t maxParallelToolCalls;
+        size_t maxContextTokens;
+        double compactThresholdRatio;
+        size_t keepRecentMessages;
+        size_t toolSpilloverLimit;
+        int bashTimeoutMs;
+        int modelTimeoutMs;
+        uint32_t maxTokens;
+        std::string effort;
+        bool autoApprove;
+        bool enableStreaming;
+        bool enableCompaction;
+        bool enableRepeatGuard;
+        bool enablePrefixStability;
+        size_t maxContinuations;
+        size_t maxEmptyRetries;
+        std::vector<AgentMemberConfig> members;
     };
 
     /**

@@ -170,12 +170,12 @@ namespace mynet::tls
         /**
          * @brief 根据证书路径与安全配置创建服务端 TLS 传输实例
          */
-        [[nodiscard]] static Result<std::unique_ptr<TlsTransport>>
-        createServer(const char *crt, const char *key, SecurityConfig options = {})
+        [[nodiscard]] static Result<std::unique_ptr<TlsTransport>> createServer(const char *crt, const char *key,
+                                                                                SecurityConfig options)
         {
             auto alpnList = mynet::detail::splitAlpnList(options.alpnProtocols);
-            auto ctxRes = mynet::detail::createServerContext(
-                crt, key, options, alpnList.empty() ? nullptr : &alpnList, TlsProtocolType::StreamTcp);
+            auto ctxRes = mynet::detail::createServerContext(crt, key, options, alpnList.empty() ? nullptr : &alpnList,
+                                                             TlsProtocolType::StreamTcp);
             if (!ctxRes)
             {
                 return std::unexpected(ctxRes.error());
@@ -191,8 +191,7 @@ namespace mynet::tls
         /**
          * @brief 创建客户端 TLS 传输实例（默认跳过或按 CA 验证证书，支持 SNI 与 ALPN）
          */
-        [[nodiscard]] static Result<std::unique_ptr<TlsTransport>>
-        createClient(std::string sni = "", SecurityConfig options = {})
+        [[nodiscard]] static Result<std::unique_ptr<TlsTransport>> createClient(std::string sni, SecurityConfig options)
         {
             SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
             if (ctx == nullptr)
@@ -200,9 +199,8 @@ namespace mynet::tls
                 return std::unexpected(ERR::SSL_CTX_FAILED);
             }
             auto alpnList = mynet::detail::splitAlpnList(options.alpnProtocols);
-            if (auto cfgRes = mynet::detail::configureTlsContext(ctx, options, false,
-                                                                 alpnList.empty() ? nullptr : &alpnList,
-                                                                 TlsProtocolType::StreamTcp);
+            if (auto cfgRes = mynet::detail::configureTlsContext(
+                    ctx, options, false, alpnList.empty() ? nullptr : &alpnList, TlsProtocolType::StreamTcp);
                 !cfgRes)
             {
                 SSL_CTX_free(ctx);
@@ -328,8 +326,7 @@ namespace mynet::tls
             size_t offset = 0;
             while (offset < wireIn.size())
             {
-                const int written =
-                    BIO_write(rbio_, wireIn.data() + offset, static_cast<int>(wireIn.size() - offset));
+                const int written = BIO_write(rbio_, wireIn.data() + offset, static_cast<int>(wireIn.size() - offset));
                 if (written <= 0)
                 {
                     state_ = mynet::transport::TransportState::FAILED;

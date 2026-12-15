@@ -9,6 +9,7 @@
 #include "clash/controller.hpp"
 #include "core.hpp"
 #include "http/outbound.hpp"
+#include "test_config_support.hpp"
 #if defined(MYNET_ENABLE_URING)
 #include "proactor.hpp"
 #endif
@@ -25,7 +26,8 @@ namespace mynet::agent
     public:
         MockModel() = default;
         explicit MockModel(std::vector<ChatOutcome> script, std::string modelName = "mock-model")
-            : script_(std::move(script)), modelName_(std::move(modelName))
+            : script_(std::move(script)),
+              modelName_(std::move(modelName))
         {
         }
 
@@ -51,10 +53,8 @@ namespace mynet::agent
             return script_[cursor_++];
         }
 
-        [[nodiscard]] ChatOutcome chatStream(const std::vector<Message> &messages,
-                                             const std::string &toolsSchemaJson,
-                                             const ChatOptions &opts,
-                                             const DeltaFn &onDelta,
+        [[nodiscard]] ChatOutcome chatStream(const std::vector<Message> &messages, const std::string &toolsSchemaJson,
+                                             const ChatOptions &opts, const DeltaFn &onDelta,
                                              std::stop_token stopToken = {}) override
         {
             recordedOpts_.push_back(opts);
@@ -129,13 +129,21 @@ using namespace mynet::agent;
 
 namespace
 {
+    mynet::MynetConfig testMynetConfig();
+
+    mynet::MynetConfig testMynetConfig();
+
     class AgentTest : public ::testing::Test
     {
     protected:
         void SetUp() override
         {
-            root_ = fs::temp_directory_path() / ("mynet_agent_test_" + std::to_string(::getpid()) +
-                                                "_" + std::to_string(::rand()));
+            savedConfig_ = mynet::getMynetConfig();
+            mynet::MynetConfig config = testMynetConfig();
+            mynet::publishMynetConfig(std::move(config));
+
+            root_ = fs::temp_directory_path() /
+                    ("mynet_agent_test_" + std::to_string(::getpid()) + "_" + std::to_string(::rand()));
             std::error_code ec;
             fs::create_directories(root_, ec);
             ASSERT_FALSE(ec) << ec.message();
@@ -145,10 +153,44 @@ namespace
         {
             std::error_code ec;
             fs::remove_all(root_, ec);
+            mynet::publishMynetConfig(std::move(savedConfig_));
         }
 
         fs::path root_;
+        mynet::MynetConfig savedConfig_{};
     };
+
+    inline AgentConfig testAgentConfig()
+    {
+        AgentConfig cfg{};
+        cfg.enabled = true;
+        cfg.workspace = ".";
+        cfg.model = "mynet-agent";
+        cfg.maxTurns = 24;
+        cfg.maxParallelToolCalls = 8;
+        cfg.maxContextTokens = 64000;
+        cfg.compactThresholdRatio = 0.80;
+        cfg.keepRecentMessages = 8;
+        cfg.toolSpilloverLimit = 32768;
+        cfg.bashTimeoutMs = 30000;
+        cfg.modelTimeoutMs = 120000;
+        cfg.effort = "auto";
+        cfg.autoApprove = true;
+        cfg.enableStreaming = true;
+        cfg.enableCompaction = true;
+        cfg.enableRepeatGuard = true;
+        cfg.enablePrefixStability = true;
+        cfg.maxContinuations = 2;
+        cfg.maxEmptyRetries = 2;
+        return cfg;
+    }
+
+    mynet::MynetConfig testMynetConfig()
+    {
+        mynet::MynetConfig config = mynet::test::makeRuntimeTestConfig();
+        config.agent = testAgentConfig();
+        return config;
+    }
 
     /// @brief 固定返回错误的模型，用于验证 ChatOutcome.error 经 Agent 传播。
     class ErrorModel final : public Model
@@ -167,8 +209,8 @@ TEST_F(AgentTest, MakeToolsHasNineTools)
 {
     auto tools = makeTools();
     ASSERT_EQ(tools.size(), 9u);
-    const std::vector<std::string> expected = {"read", "write", "edit", "ls",
-                                               "grep", "glob", "bash", "todo", "webfetch"};
+    const std::vector<std::string> expected = {"read", "write", "edit", "ls",      "grep",
+                                               "glob", "bash",  "todo", "webfetch"};
     for (size_t i = 0; i < expected.size(); ++i)
     {
         ASSERT_NE(tools[i], nullptr);
@@ -191,7 +233,7 @@ TEST_F(AgentTest, ParseOpenAiMessages)
         {"role":"tool","tool_call_id":"c1","name":"read","content":"ok"},
         {"role":"user","content":[{"type":"text","text":"part1"},{"type":"text","text":"part2"}]}
     ]})")
-                    .parse();
+                 .parse();
     ASSERT_TRUE(v.has_value());
 
     std::string err;
@@ -458,7 +500,7 @@ TEST_F(AgentTest, OpenAiParseResponseErrorAndEmpty)
 TEST_F(AgentTest, ModelErrorPropagatesAsEvent)
 {
     ErrorModel model;
-    Agent agent(root_.string(), model, makeTools());
+    Agent agent(root_.string(), model, makeTools(), testAgentConfig());
     std::vector<AgentEvent> events;
     agent.run({Message::user("hi")}, [&](const AgentEvent &e) { events.push_back(e); });
 
@@ -519,8 +561,13 @@ TEST_F(AgentTest, OpenAiSseDecoderHandlesUtf8SplitAndUsage)
     const std::string raw =
         "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"思考\"}}]}\n\n"
         "data: {\"choices\":[{\"delta\":{\"content\":\"你好世界\"}}]}\n\n"
-        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a\"}}]}}]}\n\n"
-        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\".txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":80},\"completion_tokens_details\":{\"reasoning_tokens\":12}}}\n\n"
+        "data: "
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read\","
+        "\"arguments\":\"{\\\"path\\\":\\\"a\"}}]}}]}\n\n"
+        "data: "
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\".txt\\\"}\"}}]},\"finish_"
+        "reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"prompt_tokens_details\":"
+        "{\"cached_tokens\":80},\"completion_tokens_details\":{\"reasoning_tokens\":12}}}\n\n"
         "data: [DONE]\n\n";
 
     for (size_t i = 0; i < raw.size(); i += 7)
@@ -606,8 +653,8 @@ TEST_F(AgentTest, CompactorBalancedCutsAndOverflowRecovery)
     msgs.push_back(Message::user("step 1"));
     msgs.push_back(Message::assistant("ok 1"));
     msgs.push_back(Message::user("step 2"));
-    msgs.push_back(Message::assistant("", {ToolCall{"t1", "read", R"({"path":"a"})"},
-                                           ToolCall{"t2", "read", R"({"path":"b"})"}}));
+    msgs.push_back(
+        Message::assistant("", {ToolCall{"t1", "read", R"({"path":"a"})"}, ToolCall{"t2", "read", R"({"path":"b"})"}}));
     msgs.push_back(Message::toolResult("t1", "read", std::string(1500, 'x')));
     msgs.push_back(Message::toolResult("t2", "read", std::string(1500, 'y')));
     msgs.push_back(Message::user("step 3"));
@@ -643,7 +690,7 @@ TEST_F(AgentTest, CompactorBalancedCutsAndOverflowRecovery)
         }
     } model;
 
-    AgentConfig cfg;
+    AgentConfig cfg = testAgentConfig();
     cfg.keepRecentMessages = 2;
     Agent agent(root_.string(), model, makeTools(), cfg);
     std::vector<AgentEvent> evs;
@@ -682,7 +729,7 @@ TEST_F(AgentTest, ParallelToolBatchPreservesOrderAndApprovalGate)
     model.enqueue(turn1);
     model.enqueue(turn2);
 
-    AgentConfig cfg;
+    AgentConfig cfg = testAgentConfig();
     cfg.autoApprove = false;
     int approvalPrompts = 0;
     ApproveFn approve = [&](const ApprovalRequest &req) -> ApprovalDecision
@@ -702,7 +749,8 @@ TEST_F(AgentTest, ParallelToolBatchPreservesOrderAndApprovalGate)
     model.enqueue(turn3);
 
     std::vector<std::string> toolOrder;
-    ASSERT_TRUE(agent.run({Message::user("go")}, [&](const AgentEvent &e)
+    ASSERT_TRUE(agent.run({Message::user("go")},
+                          [&](const AgentEvent &e)
                           {
                               if (e.kind == EventKind::ToolResult)
                                   toolOrder.push_back(e.id);
@@ -725,15 +773,16 @@ TEST_F(AgentTest, BashScrubsSensitiveEnvAndSupportsCancel)
     EXPECT_FALSE(mynet::agent::safety::isSensitiveEnvName("PATH"));
 
     std::stop_source stopSrc;
-    std::jthread killer([&]() {
-        std::this_thread::sleep_for(std::chrono::milliseconds(60));
-        stopSrc.request_stop();
-    });
+    std::jthread killer(
+        [&]()
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            stopSrc.request_stop();
+        });
     const auto t0 = std::chrono::steady_clock::now();
     auto res = mynet::agent::safety::runShellCommand("sleep 10", root_.string(), 5000, 4096, stopSrc.get_token());
-    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                             std::chrono::steady_clock::now() - t0)
-                             .count();
+    const auto elapsed =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
     ASSERT_FALSE(res.has_value());
     EXPECT_NE(res.error().find("cancelled"), std::string::npos);
     EXPECT_LT(elapsed, 2000);
@@ -768,7 +817,7 @@ TEST_F(AgentTest, EndToEndCoreOpenAiProtocolAndAgentLoopback)
         f << "mynet-openai-e2e-ok";
     }
 
-    mynet::MynetConfig cfg;
+    mynet::MynetConfig cfg = testMynetConfig();
     mynet::InboundConfig upCfg;
     upCfg.tag = "openai-up";
     upCfg.protocol = "openai";
@@ -808,69 +857,63 @@ TEST_F(AgentTest, EndToEndCoreOpenAiProtocolAndAgentLoopback)
     // 模拟上游 OpenAI 兼容服务端：首轮触发 read 工具，二轮返回流式/非流式总结
     std::atomic<int> upTurn{0};
     upAcc->setModels({"mock-upstream-gpt"});
-    upAcc->setOnChatRequest([&](const mynet::openai::ChatCompletionRequest &req, mynet::handler::OpenAiResponseSink sink)
-                            {
-                                bool hasToolResult = false;
-                                for (const auto &m : req.messages)
-                                {
-                                    if (m.role == mynet::openai::Role::Tool &&
-                                        m.content.find("mynet-openai-e2e-ok") != std::string::npos)
-                                    {
-                                        hasToolResult = true;
-                                    }
-                                }
-                                const int turn = ++upTurn;
-                                (void)turn;
-                                if (req.stream)
-                                {
-                                    sink.beginSseStream();
-                                    if (!hasToolResult)
-                                    {
-                                        const std::string delta =
-                                            R"({"tool_calls":[{"index":0,"id":"call_e2e_1","type":"function","function":{"name":"read","arguments":"{\"path\":\"secret_note.txt\"}"}}]})";
-                                        sink.sendSseData(mynet::openai::renderChunkJson(
-                                            "up-1", req.model, "1", delta, "tool_calls"));
-                                    }
-                                    else
-                                    {
-                                        sink.sendSseData(mynet::openai::renderChunkJson(
-                                            "up-2", req.model, "1",
-                                            R"({"reasoning_content":"read verified"})", ""));
-                                        sink.sendSseData(mynet::openai::renderChunkJson(
-                                            "up-2", req.model, "1",
-                                            R"({"content":"Verified: mynet-openai-e2e-ok"})", ""));
-                                        mynet::openai::Usage u{10, 5, 4, 0, 2};
-                                        sink.sendSseData(mynet::openai::renderChunkJson(
-                                            "up-2", req.model, "1", "{}", "stop", u));
-                                    }
-                                    sink.endSseStream();
-                                }
-                                else
-                                {
-                                    mynet::openai::Usage u{8, 4, 0, 0, 0};
-                                    sink.sendJson(200, "OK",
-                                                  mynet::openai::renderCompletionJson(
-                                                      "up-sync", req.model, "1", "sync-ok", u));
-                                }
-                            });
+    upAcc->setOnChatRequest(
+        [&](const mynet::openai::ChatCompletionRequest &req, mynet::handler::OpenAiResponseSink sink)
+        {
+            bool hasToolResult = false;
+            for (const auto &m : req.messages)
+            {
+                if (m.role == mynet::openai::Role::Tool && m.content.find("mynet-openai-e2e-ok") != std::string::npos)
+                {
+                    hasToolResult = true;
+                }
+            }
+            const int turn = ++upTurn;
+            (void)turn;
+            if (req.stream)
+            {
+                sink.beginSseStream();
+                if (!hasToolResult)
+                {
+                    const std::string delta =
+                        R"({"tool_calls":[{"index":0,"id":"call_e2e_1","type":"function","function":{"name":"read","arguments":"{\"path\":\"secret_note.txt\"}"}}]})";
+                    sink.sendSseData(mynet::openai::renderChunkJson("up-1", req.model, "1", delta, "tool_calls"));
+                }
+                else
+                {
+                    sink.sendSseData(mynet::openai::renderChunkJson("up-2", req.model, "1",
+                                                                    R"({"reasoning_content":"read verified"})", ""));
+                    sink.sendSseData(mynet::openai::renderChunkJson(
+                        "up-2", req.model, "1", R"({"content":"Verified: mynet-openai-e2e-ok"})", ""));
+                    mynet::openai::Usage u{10, 5, 4, 0, 2};
+                    sink.sendSseData(mynet::openai::renderChunkJson("up-2", req.model, "1", "{}", "stop", u));
+                }
+                sink.endSseStream();
+            }
+            else
+            {
+                mynet::openai::Usage u{8, 4, 0, 0, 0};
+                sink.sendJson(200, "OK", mynet::openai::renderCompletionJson("up-sync", req.model, "1", "sync-ok", u));
+            }
+        });
 
     // 装配下游一等 Agent 入站网关（复用 DialerOpenAi 访问上游）
     auto rt = std::make_shared<mynet::agent::AgentRuntime>();
+    rt->id = "default";
+    rt->role = "general";
+    rt->enabled = true;
+    rt->agentConfig = testAgentConfig();
     rt->workspace = root_.string();
     rt->apiKey = "sk-agent";
     rt->modelName = "mynet-agent";
     rt->agentConfig.modelTimeoutMs = 3000;
-    auto upDialerRes = mynet::DialerOpenAi::fromUrl(
-        "upstream", "http://127.0.0.1:" + std::to_string(upPort) + "/v1", "sk-upstream", "mock-upstream-gpt");
+    auto upDialerRes = mynet::DialerOpenAi::fromUrl("upstream", "http://127.0.0.1:" + std::to_string(upPort) + "/v1",
+                                                    "sk-upstream", "mock-upstream-gpt");
     ASSERT_TRUE(upDialerRes.has_value());
     rt->dialer = *upDialerRes;
     agAcc->setModels({"mynet-agent"});
     agAcc->setOnChatRequest(mynet::agent::makeAgentChatHandler(rt));
-    agAcc->setContextWindowProvider(
-        [rt](std::string_view) -> size_t
-        {
-            return rt->agentConfig.maxContextTokens;
-        });
+    agAcc->setContextWindowProvider([rt](std::string_view) -> size_t { return rt->agentConfig.maxContextTokens; });
 
     core.engine().loop().runAfter(std::chrono::milliseconds(5000), [&]() { core.quit(); });
 
@@ -879,47 +922,46 @@ TEST_F(AgentTest, EndToEndCoreOpenAiProtocolAndAgentLoopback)
     int unauthorizedStatus = 0;
     mynet::agent::detail::WebFetchResponse modelsResp;
 
-    std::thread clientThread([&]()
-                             {
-                                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    std::thread clientThread(
+        [&]()
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
 
-                                 // 1. 验证 GET /v1/models 复用 HttpClient
-                                 mynet::agent::detail::WebFetchRequestOptions mOpts;
-                                 mOpts.url = "http://127.0.0.1:" + std::to_string(agPort) + "/v1/models";
-                                 mOpts.headers = {{"Authorization", "Bearer sk-agent"}};
-                                 mOpts.timeout = std::chrono::seconds(3);
-                                 modelsResp = mynet::agent::detail::WebFetchClient::request(mOpts);
+            // 1. 验证 GET /v1/models 复用 HttpClient
+            mynet::agent::detail::WebFetchRequestOptions mOpts;
+            mOpts.url = "http://127.0.0.1:" + std::to_string(agPort) + "/v1/models";
+            mOpts.headers = {{"Authorization", "Bearer sk-agent"}};
+            mOpts.timeout = std::chrono::seconds(3);
+            modelsResp = mynet::agent::detail::WebFetchClient::request(mOpts);
 
-                                 // 2. 验证错误 API key 被 Bearer 鉴权拦截返回 401
-                                 auto badDialer = mynet::DialerOpenAi::fromUrl(
-                                     "bad", "http://127.0.0.1:" + std::to_string(agPort) + "/v1", "wrong-key",
-                                     "mynet-agent");
-                                 if (badDialer)
-                                 {
-                                     mynet::openai::ChatCompletionRequest req;
-                                     req.messages = {mynet::openai::ChatMessage::user("hi")};
-                                     auto bo = (*badDialer)->dialChat(req, nullptr, {}, std::chrono::seconds(3));
-                                     unauthorizedStatus = bo.httpStatus;
-                                 }
+            // 2. 验证错误 API key 被 Bearer 鉴权拦截返回 401
+            auto badDialer = mynet::DialerOpenAi::fromUrl("bad", "http://127.0.0.1:" + std::to_string(agPort) + "/v1",
+                                                          "wrong-key", "mynet-agent");
+            if (badDialer)
+            {
+                mynet::openai::ChatCompletionRequest req;
+                req.messages = {mynet::openai::ChatMessage::user("hi")};
+                auto bo = (*badDialer)->dialChat(req, nullptr, {}, std::chrono::seconds(3));
+                unauthorizedStatus = bo.httpStatus;
+            }
 
-                                 // 3. 端到端流式 Agent 调用：DialerOpenAi -> AcceptorOpenAi(Agent) -> ReadTool -> DialerOpenAi -> AcceptorOpenAi(MockLLM)
-                                 auto cliDialer = mynet::DialerOpenAi::fromUrl(
-                                     "cli", "http://127.0.0.1:" + std::to_string(agPort) + "/v1", "sk-agent",
-                                     "mynet-agent");
-                                 if (cliDialer)
-                                 {
-                                     mynet::openai::ChatCompletionRequest req;
-                                     req.stream = true;
-                                     req.messages = {mynet::openai::ChatMessage::user("inspect secret_note.txt")};
-                                     streamOut = (*cliDialer)->dialChat(
-                                         req,
-                                         [&](const mynet::openai::StreamDelta &d) { streamedText.append(d.text); },
-                                         {},
-                                         std::chrono::seconds(3));
-                                 }
+            // 3. 端到端流式 Agent 调用：DialerOpenAi -> AcceptorOpenAi(Agent) -> ReadTool -> DialerOpenAi ->
+            // AcceptorOpenAi(MockLLM)
+            auto cliDialer = mynet::DialerOpenAi::fromUrl("cli", "http://127.0.0.1:" + std::to_string(agPort) + "/v1",
+                                                          "sk-agent", "mynet-agent");
+            if (cliDialer)
+            {
+                mynet::openai::ChatCompletionRequest req;
+                req.stream = true;
+                req.messages = {mynet::openai::ChatMessage::user("inspect secret_note.txt")};
+                streamOut = (*cliDialer)
+                                ->dialChat(
+                                    req, [&](const mynet::openai::StreamDelta &d) { streamedText.append(d.text); }, {},
+                                    std::chrono::seconds(3));
+            }
 
-                                 core.quit();
-                             });
+            core.quit();
+        });
 
     ASSERT_TRUE(core.run().has_value());
     clientThread.join();
@@ -937,7 +979,7 @@ TEST_F(AgentTest, EndToEndCoreOpenAiProtocolAndAgentLoopback)
 
 TEST_F(AgentTest, CoreConnectionDirectToAgentAndForwarderOutbound)
 {
-    mynet::MynetConfig cfg;
+    mynet::MynetConfig cfg = testMynetConfig();
 
     mynet::InboundConfig upCfg;
     upCfg.tag = "llm-up";
@@ -957,8 +999,7 @@ TEST_F(AgentTest, CoreConnectionDirectToAgentAndForwarderOutbound)
 
     mynet::Core<> core(cfg);
     auto controller = std::make_shared<mynet::clash::Controller<>>(&core);
-    core.acceptors().registerAcceptor(std::make_shared<mynet::clash::AcceptorController<>>(
-        controller, "127.0.0.1", 0));
+    core.acceptors().registerAcceptor(std::make_shared<mynet::clash::AcceptorController<>>(controller, "127.0.0.1", 0));
     ASSERT_TRUE(core.start().has_value());
 
     std::shared_ptr<mynet::AcceptorOpenAi> upAcc;
@@ -983,48 +1024,45 @@ TEST_F(AgentTest, CoreConnectionDirectToAgentAndForwarderOutbound)
     agAcc->setModels({"mynet-ai-core"});
 
     // 上游 Mock LLM：第 1 轮调用 kernel_router(add_rule) + kernel_network(sessions)，第 2 轮返回最终确认文本
-    upAcc->setOnChatRequest([](const mynet::openai::ChatCompletionRequest &req, mynet::handler::OpenAiResponseSink sink)
-                            {
-                                bool hasRouterAck = false;
-                                for (const auto &m : req.messages)
-                                {
-                                    if (m.role == mynet::openai::Role::Tool &&
-                                        m.content.find("added route rule") != std::string::npos)
-                                    {
-                                        hasRouterAck = true;
-                                    }
-                                }
-                                if (req.stream)
-                                {
-                                    sink.beginSseStream();
-                                    if (!hasRouterAck)
-                                    {
-                                        const std::string delta =
-                                            R"({"tool_calls":[{"index":0,"id":"k1","type":"function","function":{"name":"kernel_router","arguments":"{\"action\":\"add_rule\",\"outbound\":\"block\",\"domain\":\"ads.internal.test\"}"}},{"index":1,"id":"k2","type":"function","function":{"name":"kernel_network","arguments":"{\"action\":\"sessions\"}"}}]})";
-                                        sink.sendSseData(mynet::openai::renderChunkJson(
-                                            "k-1", req.model, "1", delta, "tool_calls"));
-                                    }
-                                    else
-                                    {
-                                        sink.sendSseData(mynet::openai::renderChunkJson(
-                                            "k-2", req.model, "1", R"({"content":"Kernel rule applied via Router peer"})",
-                                            ""));
-                                        mynet::openai::Usage u{18, 7, 0, 0, 0};
-                                        sink.sendSseData(mynet::openai::renderChunkJson(
-                                            "k-2", req.model, "1", "{}", "stop", u));
-                                    }
-                                    sink.endSseStream();
-                                }
-                                else
-                                {
-                                    sink.sendJson(200, "OK",
-                                                  mynet::openai::renderCompletionJson(
-                                                      "k-sync", req.model, "1", "Kernel sync ok", {10, 4, 0, 0, 0}));
-                                }
-                            });
+    upAcc->setOnChatRequest(
+        [](const mynet::openai::ChatCompletionRequest &req, mynet::handler::OpenAiResponseSink sink)
+        {
+            bool hasRouterAck = false;
+            for (const auto &m : req.messages)
+            {
+                if (m.role == mynet::openai::Role::Tool && m.content.find("added route rule") != std::string::npos)
+                {
+                    hasRouterAck = true;
+                }
+            }
+            if (req.stream)
+            {
+                sink.beginSseStream();
+                if (!hasRouterAck)
+                {
+                    const std::string delta =
+                        R"({"tool_calls":[{"index":0,"id":"k1","type":"function","function":{"name":"kernel_router","arguments":"{\"action\":\"add_rule\",\"outbound\":\"block\",\"domain\":\"ads.internal.test\"}"}},{"index":1,"id":"k2","type":"function","function":{"name":"kernel_network","arguments":"{\"action\":\"sessions\"}"}}]})";
+                    sink.sendSseData(mynet::openai::renderChunkJson("k-1", req.model, "1", delta, "tool_calls"));
+                }
+                else
+                {
+                    sink.sendSseData(mynet::openai::renderChunkJson(
+                        "k-2", req.model, "1", R"({"content":"Kernel rule applied via Router peer"})", ""));
+                    mynet::openai::Usage u{18, 7, 0, 0, 0};
+                    sink.sendSseData(mynet::openai::renderChunkJson("k-2", req.model, "1", "{}", "stop", u));
+                }
+                sink.endSseStream();
+            }
+            else
+            {
+                sink.sendJson(
+                    200, "OK",
+                    mynet::openai::renderCompletionJson("k-sync", req.model, "1", "Kernel sync ok", {10, 4, 0, 0, 0}));
+            }
+        });
 
-    auto upDialer = mynet::DialerOpenAi::fromUrl(
-        "up-llm", "http://127.0.0.1:" + std::to_string(upPort) + "/v1", "sk-up", "mock-up");
+    auto upDialer = mynet::DialerOpenAi::fromUrl("up-llm", "http://127.0.0.1:" + std::to_string(upPort) + "/v1",
+                                                 "sk-up", "mock-up");
     ASSERT_TRUE(upDialer.has_value());
 
     // 将 DialerOpenAi 挂载到 Core 核内持有的 AgentGroup 默认成员（对外请求经由 Router + ForwarderStreamSession）
@@ -1046,37 +1084,37 @@ TEST_F(AgentTest, CoreConnectionDirectToAgentAndForwarderOutbound)
     mynet::agent::detail::WebFetchResponse eventsResp;
     mynet::agent::detail::WebFetchResponse connsResp;
 
-    std::thread clientThread([&]()
-                             {
-                                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    std::thread clientThread(
+        [&]()
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
 
-                                 auto cli = mynet::DialerOpenAi::fromUrl(
-                                     "cli", "http://127.0.0.1:" + std::to_string(agPort) + "/v1", "sk-kernel",
-                                     "mynet-ai-core");
-                                 if (cli)
-                                 {
-                                     mynet::openai::ChatCompletionRequest req;
-                                     req.stream = true;
-                                     req.messages = {mynet::openai::ChatMessage::user("block ads.internal.test")};
-                                     streamOut = (*cli)->dialChat(
-                                         req, [&](const mynet::openai::StreamDelta &d) { streamed.append(d.text); }, {},
-                                         std::chrono::seconds(4));
-                                 }
+            auto cli = mynet::DialerOpenAi::fromUrl("cli", "http://127.0.0.1:" + std::to_string(agPort) + "/v1",
+                                                    "sk-kernel", "mynet-ai-core");
+            if (cli)
+            {
+                mynet::openai::ChatCompletionRequest req;
+                req.stream = true;
+                req.messages = {mynet::openai::ChatMessage::user("block ads.internal.test")};
+                streamOut = (*cli)->dialChat(
+                    req, [&](const mynet::openai::StreamDelta &d) { streamed.append(d.text); }, {},
+                    std::chrono::seconds(4));
+            }
 
-                                 auto fetchClash = [&](std::string path)
-                                 {
-                                     mynet::agent::detail::WebFetchRequestOptions opts;
-                                     opts.url = "http://127.0.0.1:" + std::to_string(clashPort) + path;
-                                     opts.timeout = std::chrono::seconds(2);
-                                     return mynet::agent::detail::WebFetchClient::request(opts);
-                                 };
-                                 agentsResp = fetchClash("/agents");
-                                 sessionsResp = fetchClash("/agent/sessions");
-                                 eventsResp = fetchClash("/agent/events?stream=true&once=true");
-                                 connsResp = fetchClash("/connections");
+            auto fetchClash = [&](std::string path)
+            {
+                mynet::agent::detail::WebFetchRequestOptions opts;
+                opts.url = "http://127.0.0.1:" + std::to_string(clashPort) + path;
+                opts.timeout = std::chrono::seconds(2);
+                return mynet::agent::detail::WebFetchClient::request(opts);
+            };
+            agentsResp = fetchClash("/agents");
+            sessionsResp = fetchClash("/agent/sessions");
+            eventsResp = fetchClash("/agent/events?stream=true&once=true");
+            connsResp = fetchClash("/connections");
 
-                                 core.quit();
-                             });
+            core.quit();
+        });
 
     ASSERT_TRUE(core.run().has_value());
     clientThread.join();
@@ -1111,7 +1149,7 @@ TEST_F(AgentTest, CoreConnectionDirectToAgentAndForwarderOutbound)
 
 TEST_F(AgentTest, CoreAgentGroupMultiAgentCollaboration)
 {
-    mynet::MynetConfig cfg;
+    mynet::MynetConfig cfg = testMynetConfig();
     mynet::InboundConfig agCfg;
     agCfg.tag = "team-in";
     agCfg.protocol = "openai";
@@ -1133,7 +1171,8 @@ TEST_F(AgentTest, CoreAgentGroupMultiAgentCollaboration)
                  .arguments = R"({"action":"send_message","to":"router-ops","content":"priority:high"})"},
         ToolCall{.id = "d1",
                  .name = "agent_team",
-                 .arguments = R"({"action":"delegate","target_agent":"router-ops","task":"add block rule for tracker.local"})"},
+                 .arguments =
+                     R"({"action":"delegate","target_agent":"router-ops","task":"add block rule for tracker.local"})"},
     };
     ChatOutcome c2;
     c2.text = "coordinator verified delegation";
@@ -1162,8 +1201,10 @@ TEST_F(AgentTest, CoreAgentGroupMultiAgentCollaboration)
     opsModel->enqueue(o2);
 
     auto opsRt = std::make_shared<AgentRuntime>();
+    opsRt->agentConfig = testAgentConfig();
     opsRt->id = "router-ops";
     opsRt->role = "routing";
+    opsRt->enabled = true;
     opsRt->workspace = root_.string();
     opsRt->modelName = "router-ops";
     opsRt->customModel = opsModel;
@@ -1172,20 +1213,21 @@ TEST_F(AgentTest, CoreAgentGroupMultiAgentCollaboration)
     core.engine().loop().runAfter(std::chrono::milliseconds(5000), [&]() { core.quit(); });
 
     mynet::openai::ChatCompletionOutcome out;
-    std::thread cli([&]()
-                    {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-                        auto c = mynet::DialerOpenAi::fromUrl(
-                            "cli", "http://127.0.0.1:" + std::to_string(agPort) + "/v1", "", "coord-agent");
-                        if (c)
-                        {
-                            mynet::openai::ChatCompletionRequest req;
-                            req.stream = false;
-                            req.messages = {mynet::openai::ChatMessage::user("block tracker.local via team")};
-                            out = (*c)->dialChat(req, nullptr, {}, std::chrono::seconds(4));
-                        }
-                        core.quit();
-                    });
+    std::thread cli(
+        [&]()
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            auto c = mynet::DialerOpenAi::fromUrl("cli", "http://127.0.0.1:" + std::to_string(agPort) + "/v1", "",
+                                                  "coord-agent");
+            if (c)
+            {
+                mynet::openai::ChatCompletionRequest req;
+                req.stream = false;
+                req.messages = {mynet::openai::ChatMessage::user("block tracker.local via team")};
+                out = (*c)->dialChat(req, nullptr, {}, std::chrono::seconds(4));
+            }
+            core.quit();
+        });
 
     ASSERT_TRUE(core.run().has_value());
     cli.join();
@@ -1207,7 +1249,7 @@ TEST_F(AgentTest, CoreAgentGroupMultiAgentCollaboration)
 
 TEST_F(AgentTest, CoreAgentFallbackToRouterAndRespectsOutboundPolicy)
 {
-    mynet::MynetConfig cfg;
+    mynet::MynetConfig cfg = testMynetConfig();
     mynet::InboundConfig upCfg;
     upCfg.tag = "up-direct";
     upCfg.protocol = "openai";
@@ -1243,30 +1285,31 @@ TEST_F(AgentTest, CoreAgentFallbackToRouterAndRespectsOutboundPolicy)
     const uint16_t agPort = agAcc->port();
     agAcc->setForwardTarget(mynet::Address::fromHostPort("127.0.0.1", upPort));
 
-    upAcc->setOnChatRequest([](const mynet::openai::ChatCompletionRequest &req, mynet::handler::OpenAiResponseSink sink)
-                            {
-                                sink.sendJson(200, "OK",
-                                              mynet::openai::renderCompletionJson(
-                                                  "fb-1", req.model, "1", "routed-when-no-agent", {5, 3, 0, 0, 0}));
-                            });
+    upAcc->setOnChatRequest(
+        [](const mynet::openai::ChatCompletionRequest &req, mynet::handler::OpenAiResponseSink sink)
+        {
+            sink.sendJson(
+                200, "OK",
+                mynet::openai::renderCompletionJson("fb-1", req.model, "1", "routed-when-no-agent", {5, 3, 0, 0, 0}));
+        });
 
     core.engine().loop().runAfter(std::chrono::milliseconds(5000), [&]() { core.quit(); });
 
     mynet::openai::ChatCompletionOutcome fbOut;
-    std::thread cli([&]()
-                    {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-                        auto c = mynet::DialerOpenAi::fromUrl(
-                            "cli", "http://127.0.0.1:" + std::to_string(agPort) + "/v1", "", "m");
-                        if (c)
-                        {
-                            mynet::openai::ChatCompletionRequest req;
-                            req.stream = false;
-                            req.messages = {mynet::openai::ChatMessage::user("ping fallback")};
-                            fbOut = (*c)->dialChat(req, nullptr, {}, std::chrono::seconds(3));
-                        }
-                        core.quit();
-                    });
+    std::thread cli(
+        [&]()
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            auto c = mynet::DialerOpenAi::fromUrl("cli", "http://127.0.0.1:" + std::to_string(agPort) + "/v1", "", "m");
+            if (c)
+            {
+                mynet::openai::ChatCompletionRequest req;
+                req.stream = false;
+                req.messages = {mynet::openai::ChatMessage::user("ping fallback")};
+                fbOut = (*c)->dialChat(req, nullptr, {}, std::chrono::seconds(3));
+            }
+            core.quit();
+        });
 
     ASSERT_TRUE(core.run().has_value());
     cli.join();
@@ -1296,20 +1339,21 @@ TEST_F(AgentTest, CoreAgentFallbackToRouterAndRespectsOutboundPolicy)
     core2.engine().loop().runAfter(std::chrono::milliseconds(5000), [&]() { core2.quit(); });
 
     mynet::openai::ChatCompletionOutcome blkOut;
-    std::thread cli2([&]()
-                     {
-                         std::this_thread::sleep_for(std::chrono::milliseconds(20));
-                         auto c = mynet::DialerOpenAi::fromUrl(
-                             "cli2", "http://127.0.0.1:" + std::to_string(agPort2) + "/v1", "", "mynet-agent");
-                         if (c)
-                         {
-                             mynet::openai::ChatCompletionRequest req;
-                             req.stream = false;
-                             req.messages = {mynet::openai::ChatMessage::user("try blocked outbound")};
-                             blkOut = (*c)->dialChat(req, nullptr, {}, std::chrono::seconds(3));
-                         }
-                         core2.quit();
-                     });
+    std::thread cli2(
+        [&]()
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            auto c = mynet::DialerOpenAi::fromUrl("cli2", "http://127.0.0.1:" + std::to_string(agPort2) + "/v1", "",
+                                                  "mynet-agent");
+            if (c)
+            {
+                mynet::openai::ChatCompletionRequest req;
+                req.stream = false;
+                req.messages = {mynet::openai::ChatMessage::user("try blocked outbound")};
+                blkOut = (*c)->dialChat(req, nullptr, {}, std::chrono::seconds(3));
+            }
+            core2.quit();
+        });
 
     ASSERT_TRUE(core2.run().has_value());
     cli2.join();
@@ -1330,14 +1374,15 @@ TEST_F(AgentTest, CoreProactorAgentOpenAiReuseIfAvailable)
         GTEST_SKIP() << "listenTcp unavailable";
     }
     probe.loop().runAfter(std::chrono::milliseconds(5), [&]() { probe.stop(); });
-    mynet::ServerConfig scfg;
-    mynet::ProactorConfig pcfg;
+    const mynet::MynetConfig testConfig = testMynetConfig();
+    mynet::ServerConfig scfg = testConfig.server;
+    mynet::ProactorConfig pcfg = testConfig.proactor;
     if (auto sr = probe.serve(scfg, pcfg); !sr)
     {
         GTEST_SKIP() << "io_uring restricted in sandbox environment";
     }
 
-    mynet::MynetConfig cfg;
+    mynet::MynetConfig cfg = testMynetConfig();
     mynet::InboundConfig upCfg;
     upCfg.tag = "up-uring";
     upCfg.protocol = "openai";
@@ -1369,13 +1414,14 @@ TEST_F(AgentTest, CoreProactorAgentOpenAiReuseIfAvailable)
     const uint16_t upPort = upAcc->port();
     const uint16_t agPort = agAcc->port();
 
-    upAcc->setOnChatRequest([](const mynet::openai::ChatCompletionRequest &req, mynet::handler::OpenAiResponseSink sink)
-                            {
-                                sink.beginSseStream();
-                                sink.sendSseData(mynet::openai::renderChunkJson(
-                                    "ur-1", req.model, "1", R"({"content":"Proactor Agent OK"})", "stop"));
-                                sink.endSseStream();
-                            });
+    upAcc->setOnChatRequest(
+        [](const mynet::openai::ChatCompletionRequest &req, mynet::handler::OpenAiResponseSink sink)
+        {
+            sink.beginSseStream();
+            sink.sendSseData(
+                mynet::openai::renderChunkJson("ur-1", req.model, "1", R"({"content":"Proactor Agent OK"})", "stop"));
+            sink.endSseStream();
+        });
 
     auto upDl = mynet::DialerOpenAi::fromUrl("up", "http://127.0.0.1:" + std::to_string(upPort) + "/v1", "", "m");
     ASSERT_TRUE(upDl.has_value());
@@ -1386,20 +1432,21 @@ TEST_F(AgentTest, CoreProactorAgentOpenAiReuseIfAvailable)
     core.engine().loop().runAfter(std::chrono::milliseconds(5000), [&]() { core.quit(); });
 
     mynet::openai::ChatCompletionOutcome out;
-    std::thread cli([&]()
-                    {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-                        auto c = mynet::DialerOpenAi::fromUrl(
-                            "c", "http://127.0.0.1:" + std::to_string(agPort) + "/v1", "", "mynet-agent");
-                        if (c)
-                        {
-                            mynet::openai::ChatCompletionRequest req;
-                            req.stream = true;
-                            req.messages = {mynet::openai::ChatMessage::user("ping")};
-                            out = (*c)->dialChat(req, nullptr, {}, std::chrono::seconds(3));
-                        }
-                        core.quit();
-                    });
+    std::thread cli(
+        [&]()
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            auto c = mynet::DialerOpenAi::fromUrl("c", "http://127.0.0.1:" + std::to_string(agPort) + "/v1", "",
+                                                  "mynet-agent");
+            if (c)
+            {
+                mynet::openai::ChatCompletionRequest req;
+                req.stream = true;
+                req.messages = {mynet::openai::ChatMessage::user("ping")};
+                out = (*c)->dialChat(req, nullptr, {}, std::chrono::seconds(3));
+            }
+            core.quit();
+        });
 
     ASSERT_TRUE(core.run().has_value());
     cli.join();

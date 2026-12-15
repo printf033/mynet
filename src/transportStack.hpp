@@ -10,8 +10,8 @@
 
 #include "connection.hpp"
 #include "grpc/grpc.hpp"
-#include "http2/transport.hpp"
 #include "http/httpupgrade.hpp"
+#include "http2/transport.hpp"
 #include "quic/transport.hpp"
 #include "tls/reality_transport.hpp"
 #include "tls/transport.hpp"
@@ -27,33 +27,31 @@ namespace mynet::transport
      * @brief 为开启服务端 TLS 的 TransportConfig 预构建可跨连接共享的 OpenSSL SSL_CTX
      */
     [[nodiscard]] inline Result<SSL_CTX *>
-    createSharedServerSslContext(const TransportConfig &cfg,
-                                 TlsProtocolType protocol = TlsProtocolType::StreamTcp)
+    createSharedServerSslContext(const TransportConfig &cfg, TlsProtocolType protocol = TlsProtocolType::StreamTcp)
     {
         if (cfg.certFile.empty() || cfg.keyFile.empty())
         {
             return std::unexpected(ERR::SSL_CONFIG_FAILED);
         }
-        SecurityConfig sec{};
-        sec.alpnProtocols = cfg.alpnProtocols.empty() && protocol == TlsProtocolType::DatagramQuic
-                                ? "h3"
-                                : cfg.alpnProtocols;
+        SecurityConfig sec = getSecurityConfig();
+        sec.alpnProtocols =
+            cfg.alpnProtocols.empty() && protocol == TlsProtocolType::DatagramQuic ? "h3" : cfg.alpnProtocols;
         sec.caFile = cfg.caFile;
         auto alpnList = mynet::detail::splitAlpnList(sec.alpnProtocols);
-        return mynet::detail::createServerContext(
-            cfg.certFile.c_str(), cfg.keyFile.c_str(), sec, alpnList.empty() ? nullptr : &alpnList, protocol);
+        return mynet::detail::createServerContext(cfg.certFile.c_str(), cfg.keyFile.c_str(), sec,
+                                                  alpnList.empty() ? nullptr : &alpnList, protocol);
     }
 
     /**
      * @brief 按 TransportConfig 为协议 Handler 统一装配外层至内层可叠加传输栈
      */
-    [[nodiscard]] inline Result<> attachConfiguredTransport(Handler &handler, const TransportConfig &cfg,
-                                                            bool isServer, SSL_CTX *sharedServerCtx = nullptr)
+    [[nodiscard]] inline Result<> attachConfiguredTransport(Handler &handler, const TransportConfig &cfg, bool isServer,
+                                                            SSL_CTX *sharedServerCtx = nullptr)
     {
         const bool useTls = cfg.enableTls || cfg.type == TransportType::TLS;
         if (useTls)
         {
-            SecurityConfig sec{};
+            SecurityConfig sec = getSecurityConfig();
             sec.alpnProtocols = cfg.alpnProtocols;
             sec.caFile = cfg.caFile;
 

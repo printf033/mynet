@@ -877,7 +877,7 @@ TEST(EbpfTest, SysctlManagerGatewaySafeguards)
     }
 
     // 3. 验证管理器调优接口
-    EbpfConfig cfg;
+    EbpfConfig cfg{};
     cfg.lanInterface = "eth0";
     cfg.wanInterface = "eth1";
     EbpfEngine mgr(cfg);
@@ -987,14 +987,14 @@ TEST(EbpfTest, BpfStatsAndMynetEventStructure)
 TEST(EbpfTest, DualRoleSingleNicMode)
 {
     // 1. 双网卡模式 (WAN != LAN)
-    EbpfConfig cfgDualNic;
+    EbpfConfig cfgDualNic{};
     cfgDualNic.lanInterface = "eth0";
     cfgDualNic.wanInterface = "eth1";
     EbpfEngine mgrDual(cfgDualNic);
     EXPECT_FALSE(mgrDual.isDualRole());
 
     // 2. 单网卡双角色模式 (WAN == LAN, 典型旁路由/树莓派设备)
-    EbpfConfig cfgSingleNic;
+    EbpfConfig cfgSingleNic{};
     cfgSingleNic.lanInterface = "eth0";
     cfgSingleNic.wanInterface = "eth0";
     EbpfEngine mgrSingle(cfgSingleNic);
@@ -1131,7 +1131,7 @@ TEST(EbpfTest, SockMapFdGatedByVerdictAttached)
     // 未真实挂载 sk_skb/stream_verdict 前，sockMapFd() 必须返回 -1 以免误判开启内核卸载
     EXPECT_EQ(engine.sockMapFd(), -1);
 
-    EbpfConfig cfg;
+    EbpfConfig cfg{};
     cfg.enabled = false;
     EXPECT_TRUE(engine.init(cfg));
     EXPECT_FALSE(engine.isVerdictAttached());

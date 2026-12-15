@@ -3,6 +3,7 @@
 #include "connection.hpp"
 #include "http/inbound.hpp"
 #include "http/parser.hpp"
+#include "test_config_support.hpp"
 #include <fcntl.h>
 #include <gtest/gtest.h>
 #include <string>
@@ -658,7 +659,10 @@ namespace
     class TrackedOwnedHandler final : public Handler
     {
     public:
-        explicit TrackedOwnedHandler(int *destroyCount) noexcept : destroyCount_(destroyCount) {}
+        explicit TrackedOwnedHandler(int *destroyCount) noexcept
+            : destroyCount_(destroyCount)
+        {
+        }
         ~TrackedOwnedHandler() noexcept override
         {
             if (destroyCount_ != nullptr)
@@ -737,8 +741,14 @@ namespace
     class DummyNonPassthroughTransport final : public transport::ITransport
     {
     public:
-        [[nodiscard]] transport::TransportType type() const noexcept override { return transport::TransportType::WEBSOCKET; }
-        [[nodiscard]] transport::TransportState state() const noexcept override { return transport::TransportState::STREAMING; }
+        [[nodiscard]] transport::TransportType type() const noexcept override
+        {
+            return transport::TransportType::WEBSOCKET;
+        }
+        [[nodiscard]] transport::TransportState state() const noexcept override
+        {
+            return transport::TransportState::STREAMING;
+        }
         [[nodiscard]] bool isReady() const noexcept override { return true; }
         void reset() noexcept override {}
     };
