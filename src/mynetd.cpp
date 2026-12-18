@@ -48,16 +48,13 @@ namespace
 {
 
     std::function<void()> g_stopHandler{nullptr};
-    std::function<void()> g_reloadHandler{nullptr};
+    volatile std::sig_atomic_t g_reloadRequested{0};
 
     void handleSignal(int sig) noexcept
     {
         if (sig == SIGHUP)
         {
-            if (g_reloadHandler)
-            {
-                g_reloadHandler();
-            }
+            g_reloadRequested = 1;
         }
         else if (sig == SIGINT || sig == SIGTERM)
         {
@@ -102,57 +99,27 @@ namespace
     {
         mynet::Core<EngineTpl> core(cfg);
 
-        g_reloadHandler = [&core, &configPath]()
-        {
-            LOG_INFO("SIGHUP received: live reloading Lua configuration from '{}'...", configPath);
-            if (mynet::reloadConfig(configPath, false))
-            {
-                const auto reloadedCfg = mynet::getMynetConfig();
-                core.applyConfig(reloadedCfg);
-                LOG_INFO("Configuration live reloaded successfully");
-            }
-            else
-            {
-                LOG_ERROR("Configuration reload failed, keeping current running config");
-            }
-        };
-
         using ControllerT = mynet::clash::Controller<mynet::Core<EngineTpl>>;
         std::shared_ptr<ControllerT> apiController{nullptr};
-        if (cfg.controller.enabled)
+        std::function<bool()> reloadConfigNow;
+        auto registerExternalAcceptors = [&](const mynet::MynetConfig &currentCfg)
         {
-            apiController = std::make_shared<ControllerT>(&core, cfg.controller);
-            apiController->setReloadHandler([&core, &configPath]() -> bool {
-                LOG_INFO("API /reload received: live reloading Lua configuration from '{}'...", configPath);
-                if (mynet::reloadConfig(configPath, false))
-                {
-                    core.applyConfig(mynet::getMynetConfig());
-                    LOG_INFO("Configuration live reloaded successfully via API");
-                    return true;
-                }
-                LOG_ERROR("Configuration reload failed via API, keeping current running config");
-                return false;
-            });
-            core.acceptors().registerAcceptor(std::make_shared<mynet::clash::AcceptorController<
-                                               mynet::Core<EngineTpl>>>(apiController, cfg.controller.host,
-                                                                        cfg.controller.port));
-            if (cfg.controller.port != cfg.server.port)
+            apiController.reset();
+            if (currentCfg.controller.enabled)
             {
+                apiController = std::make_shared<ControllerT>(&core, currentCfg.controller);
+                apiController->setReloadHandler([&reloadConfigNow]() { return reloadConfigNow(); });
                 core.acceptors().registerAcceptor(std::make_shared<mynet::clash::AcceptorController<
-                                                   mynet::Core<EngineTpl>>>(apiController, cfg.server.host,
-                                                                            cfg.server.port));
+                                                   mynet::Core<EngineTpl>>>(apiController, currentCfg.controller.host,
+                                                                            currentCfg.controller.port));
+                if (currentCfg.controller.port != currentCfg.server.port)
+                {
+                    core.acceptors().registerAcceptor(std::make_shared<mynet::clash::AcceptorController<
+                                                       mynet::Core<EngineTpl>>>(apiController, currentCfg.server.host,
+                                                                                currentCfg.server.port));
+                }
             }
-        }
 
-        if (core.ebpf() != nullptr)
-        {
-            LOG_INFO("dae eBPF Engine: initialized on interface '{}' (Kernel BPF: {}, Mode: {})",
-                     cfg.ebpf.wanInterface, core.ebpf()->isKernelBpfActive() ? "ACTIVE" : "EMULATION",
-                     core.ebpf()->isKernelBpfActive() ? "Kernel TC Hook" : "User-space LPM Trie");
-        }
-
-        // 若配置未显式占用 cfg.server.port，则由 Core 自动补齐默认 mixed 入站，彻底统一到单一事件循环分发路径
-        {
             bool hasMainTcpInbound = false;
             for (const auto &inbound : core.acceptors().acceptors())
             {
@@ -160,20 +127,52 @@ namespace
                 {
                     continue;
                 }
-                const bool sameHost = (cfg.server.host == "0.0.0.0" || inbound->host() == "0.0.0.0" ||
-                                       inbound->host() == cfg.server.host);
+                const bool sameHost = (currentCfg.server.host == "0.0.0.0" || inbound->host() == "0.0.0.0" ||
+                                       inbound->host() == currentCfg.server.host);
                 if (inbound->type() != "datagram" && inbound->type() != "udp" && inbound->type() != "tun" &&
-                    sameHost && inbound->port() == cfg.server.port)
+                    sameHost && inbound->port() == currentCfg.server.port)
                 {
                     hasMainTcpInbound = true;
                     break;
                 }
             }
-            if (!hasMainTcpInbound && cfg.server.port > 0)
+            if (!hasMainTcpInbound && currentCfg.server.port > 0)
             {
                 core.acceptors().registerAcceptor(
-                    std::make_shared<mynet::AcceptorMixed>("default-mixed", cfg.server.host, cfg.server.port));
+                    std::make_shared<mynet::AcceptorMixed>("default-mixed", currentCfg.server.host,
+                                                           currentCfg.server.port));
             }
+        };
+        reloadConfigNow = [&]() -> bool
+        {
+            if (!mynet::reloadConfig(configPath, false))
+            {
+                LOG_ERROR("Configuration reload failed, keeping current running config");
+                return false;
+            }
+
+            const auto reloadedCfg = mynet::getMynetConfig();
+            core.applyConfig(reloadedCfg);
+            registerExternalAcceptors(reloadedCfg);
+            if (core.isRunning())
+            {
+                if (auto res = core.restartAfterReconfigure(reloadedCfg.server.backlog); !res)
+                {
+                    LOG_ERROR("Configuration reload failed while restarting listeners: {}",
+                              mynet::toString(res.error()));
+                    return false;
+                }
+            }
+            LOG_INFO("Configuration live reloaded successfully");
+            return true;
+        };
+        registerExternalAcceptors(cfg);
+
+        if (core.ebpf() != nullptr)
+        {
+            LOG_INFO("dae eBPF Engine: initialized on interface '{}' (Kernel BPF: {}, Mode: {})",
+                     cfg.ebpf.wanInterface, core.ebpf()->isKernelBpfActive() ? "ACTIVE" : "EMULATION",
+                     core.ebpf()->isKernelBpfActive() ? "Kernel TC Hook" : "User-space LPM Trie");
         }
 
         // 启动入站监听与出站管理器
@@ -206,6 +205,18 @@ namespace
 
         // 运行编译期绑定的 Core 内置 I/O 引擎
         g_stopHandler = [&core]() { core.quit(); };
+        g_reloadRequested = 0;
+        const uint64_t reloadPollTimerId = core.engine().loop().runEvery(
+            std::chrono::milliseconds(100),
+            [&reloadConfigNow]()
+            {
+                if (g_reloadRequested != 0)
+                {
+                    g_reloadRequested = 0;
+                    LOG_INFO("SIGHUP received: live reloading Lua configuration...");
+                    (void)reloadConfigNow();
+                }
+            });
         int exitCode = 0;
         if (auto runRes = core.run(); !runRes)
         {
@@ -213,10 +224,13 @@ namespace
             exitCode = 1;
         }
         g_stopHandler = nullptr;
+        if (reloadPollTimerId != 0)
+        {
+            [[maybe_unused]] auto _ = core.engine().loop().cancelTimer(reloadPollTimerId);
+        }
 
         // 优雅关断
         LOG_INFO("Shutting down mynet proxy kernel gracefully...");
-        g_reloadHandler = nullptr;
         if (throneService != nullptr)
         {
             throneService->stop();

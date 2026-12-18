@@ -56,7 +56,7 @@ namespace mynet::clash
 
         void setReloadHandler(std::function<bool()> handler) { reloadHandler_ = std::move(handler); }
 
-        void handleRequest(http::Request request, http::ResponseSink sink)
+        void handleRequest(http::Request request, http::ResponseSink sink, Handler *h = nullptr)
         {
             std::string_view fullPath = request.target;
             std::string_view path = fullPath;
@@ -158,7 +158,7 @@ namespace mynet::clash
             else if (path == "/v1/models" && request.method == http::method::kGet)
                 respond(200, "application/json", handleV1Models());
             else if (path == "/v1/chat/completions" && request.method == http::method::kPost)
-                handleV1ChatCompletions(request.body, request.keepAlive, std::move(sink));
+                handleV1ChatCompletions(request.body, request.keepAlive, std::move(sink), h);
             else
                 respond(404, "application/json", R"({"error":"Not Found"})");
         }
@@ -467,7 +467,8 @@ namespace mynet::clash
             return body;
         }
 
-        void handleV1ChatCompletions(std::string_view body, bool keepAlive, http::ResponseSink responseSink)
+        void handleV1ChatCompletions(std::string_view body, bool keepAlive, http::ResponseSink responseSink,
+                                     Handler *h = nullptr)
         {
             auto parsed = mynet::json::parse(body);
             if (!parsed.has_value() || !parsed->isObject())
@@ -496,6 +497,9 @@ namespace mynet::clash
 
             auto ctrl = std::make_shared<handler::OpenAiResponseSink::ControlBlock>();
             ctrl->keepAlive = keepAlive;
+            // 绑定入站 handler：使 hasLoopScheduler() 为 true，agent 回合被派发到
+            // AgentWorkerPool 工作线程执行，reactor 线程保持空闲以逐块 flush SSE。
+            ctrl->handler = h;
             ctrl->responseSink = std::move(responseSink);
             core_->agentGroup()->handleOpenAiRequest("", req, handler::OpenAiResponseSink(ctrl));
         }
@@ -629,11 +633,16 @@ namespace mynet::clash
         [[nodiscard]] std::unique_ptr<Handler> createHandler() override
         {
             auto controller = controller_;
-            return std::make_unique<handler::HandlerInboundHttp>(
-                [controller = std::move(controller)](http::Request request, http::ResponseSink response) {
+            // 两段式构造：先创建 handler 本体，再自捕获其裸指针传给 Controller。
+            // lambda 存储于 handler 内部，生命周期与 raw 严格一致，不会悬垂；
+            // raw 仅用于填充 OpenAiResponseSink::ControlBlock::handler，让 agent
+            // 回合离开 reactor 线程执行（否则 SSE chunk 会排队到回合结束才发出）。
+            auto h = std::make_unique<handler::HandlerInboundHttp>();
+            h->setRequestHandler(
+                [controller, raw = h.get()](http::Request request, http::ResponseSink response) {
                     if (controller)
                     {
-                        controller->handleRequest(std::move(request), std::move(response));
+                        controller->handleRequest(std::move(request), std::move(response), raw);
                     }
                     else
                     {
@@ -644,6 +653,7 @@ namespace mynet::clash
                         (void)response.finish();
                     }
                 });
+            return h;
         }
     };
 

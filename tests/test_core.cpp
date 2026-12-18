@@ -390,6 +390,43 @@ TEST(CoreTest, ApplyConfigHotReloadClearsStaleRulesAndConfiguresTransport)
     EXPECT_FALSE(core.configureOutboundTransport("missing-out", wsCfg).has_value());
 }
 
+TEST(CoreTest, RestartAfterRuntimeConfigApplyRestartsExternalAcceptors)
+{
+    MynetConfig cfg = testCoreConfig();
+    InboundConfig inbound{};
+    inbound.tag = "runtime-in";
+    inbound.protocol = "mixed";
+    inbound.host = "127.0.0.1";
+    inbound.port = 0;
+    cfg.inbounds.push_back(inbound);
+
+    Core core(cfg);
+    ASSERT_TRUE(core.start().has_value());
+
+    MynetConfig reloadedCfg = testCoreConfig();
+    InboundConfig reloadedInbound{};
+    reloadedInbound.tag = "reloaded-in";
+    reloadedInbound.protocol = "mixed";
+    reloadedInbound.host = "127.0.0.1";
+    reloadedInbound.port = 0;
+    reloadedCfg.inbounds.push_back(reloadedInbound);
+    core.applyConfig(reloadedCfg);
+
+    auto controller = std::make_shared<AcceptorSocks5>("runtime-controller", "127.0.0.1", 0);
+    core.acceptors().registerAcceptor(controller);
+    ASSERT_FALSE(controller->isRunning());
+
+    ASSERT_TRUE(core.restartAfterReconfigure().has_value());
+    EXPECT_TRUE(core.isRunning());
+    const auto reloadedListener = core.acceptors().get("reloaded-in");
+    ASSERT_NE(reloadedListener, nullptr);
+    EXPECT_TRUE(reloadedListener->isRunning());
+    EXPECT_TRUE(controller->isRunning());
+    EXPECT_GE(controller->listenFd(), 0);
+
+    core.stop();
+}
+
 TEST(CoreTest, AttachEventLoopDrivesOutboundWatchWithoutPolling)
 {
     int listenFd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);

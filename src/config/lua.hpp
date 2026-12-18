@@ -1356,8 +1356,6 @@ namespace mynet
             readStringField(L, idx, "systemPrompt", cfg.systemPrompt, valid);
 
             lua_Integer v = 0;
-            if (readNumberField(L, idx, "maxTurns", v, valid))
-                cfg.maxTurns = static_cast<size_t>(clampValue<lua_Integer>(v, 1, 256));
             if (readNumberField(L, idx, "maxParallelToolCalls", v, valid))
                 cfg.maxParallelToolCalls = static_cast<size_t>(clampValue<lua_Integer>(v, 1, 64));
             if (readNumberField(L, idx, "maxContextTokens", v, valid))
@@ -1409,9 +1407,6 @@ namespace mynet
                         readStringField(L, mIdx, "upstreamApiKey", m.upstreamApiKey, valid);
                         readStringField(L, mIdx, "upstreamModel", m.upstreamModel, valid);
                         readStringField(L, mIdx, "systemPrompt", m.systemPrompt, valid);
-                        lua_Integer mt = 0;
-                        if (readNumberField(L, mIdx, "maxTurns", mt, valid))
-                            m.maxTurns = static_cast<size_t>(clampValue<lua_Integer>(mt, 1, 256));
                         readStringField(L, mIdx, "effort", m.effort, valid);
                         readStringList(L, mIdx, "inboundTags", m.inboundTags, valid);
                         readStringList(L, mIdx, "modelAliases", m.modelAliases, valid);

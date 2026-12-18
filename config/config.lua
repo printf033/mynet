@@ -61,7 +61,7 @@ server = {
     reusePort = true,
 
     -- 运行引擎底层实现选择（"reactor" 基于 epoll，"proactor" 基于 Linux io_uring）[启动]
-    engine = "reactor"
+    engine = "reactor",
 }
 
 -- -----------------------------------------------------------------------------
@@ -74,7 +74,7 @@ reactor = {
     -- 空闲连接扫描节拍（毫秒，合法区间 [10, 60000]）[启动]
     -- 只影响"多久检查一次谁超时"，超时本身是 server.idleTimeoutSecs。
     -- 越小越精确、开销越大；设为超时值的 1/10 左右是常见选择。
-    idleSweepIntervalMs = 1000
+    idleSweepIntervalMs = 1000,
 }
 
 -- -----------------------------------------------------------------------------
@@ -107,7 +107,7 @@ proactor = {
 
     -- 等待完成事件的超时上限（毫秒，合法区间 [1, 60000]）
     -- 超时后才会扫描空闲会话、投递取消批次并重新提交，属于事件循环轮转节拍。
-    cqeWaitMs = 1000
+    cqeWaitMs = 1000,
 }
 
 -- -----------------------------------------------------------------------------
@@ -139,7 +139,7 @@ connection = {
     readHighWaterMark = 64 * 1024,
 
     -- 单次事件循环发送队列最大轮询清空轮次 (次) [热]
-    maxDrainRounds = 64
+    maxDrainRounds = 64,
 }
 
 -- -----------------------------------------------------------------------------
@@ -150,7 +150,7 @@ datagram = {
     maxDatagramBytes = 65535,
 
     -- 单个处理器外发队列积压报文条数上限 (条，合法区间 [16, 65536])
-    maxPendingOutgoing = 1024
+    maxPendingOutgoing = 1024,
 }
 
 -- -----------------------------------------------------------------------------
@@ -188,7 +188,7 @@ security = {
     numTickets = 2,
 
     -- TLS 会话缓存标识上下文 [启动]
-    sessionIdContext = "mynet"
+    sessionIdContext = "mynet",
 }
 
 -- -----------------------------------------------------------------------------
@@ -211,7 +211,7 @@ http1 = {
     maxTotalHeadersLength = 65536,
 
     -- 请求/响应 Body 允许的最大长度 (字节)
-    maxBodyLength = 16 * 1024 * 1024
+    maxBodyLength = 16 * 1024 * 1024,
 }
 
 -- -----------------------------------------------------------------------------
@@ -231,7 +231,7 @@ http2 = {
     maxHeaderListSize = 64 * 1024,
 
     -- HPACK 动态表初始容量上限（字节，合法区间 [0, 1048576]）
-    headerTableSize = 4096
+    headerTableSize = 4096,
 }
 
 -- -----------------------------------------------------------------------------
@@ -251,7 +251,7 @@ http3 = {
     maxHeaderEntries = 256,
 
     -- HTTP/3 UDP 默认监听端口 [启动]
-    port = 4433
+    port = 4433,
 }
 
 -- -----------------------------------------------------------------------------
@@ -259,7 +259,7 @@ http3 = {
 -- -----------------------------------------------------------------------------
 proxy = {
     -- CONNECT 握手成功时是否自动回送 0x00 响应报文 [热]
-    autoReplyConnectSuccess = true
+    autoReplyConnectSuccess = true,
 }
 
 -- -----------------------------------------------------------------------------
@@ -287,7 +287,7 @@ forwarder = {
     sessionIdleTimeoutSecs = 300,
 
     -- UDP 数据报会话空闲超时（秒）[热]
-    udpSessionTimeoutSecs = 60
+    udpSessionTimeoutSecs = 60,
 }
 
 -- -----------------------------------------------------------------------------
@@ -295,7 +295,7 @@ forwarder = {
 -- -----------------------------------------------------------------------------
 dns = {
     -- 上游 DNS 解析服务器列表 [热]
-    servers = {"8.8.8.8", "1.1.1.1"},
+    servers = { "8.8.8.8", "1.1.1.1" },
 
     -- 默认 DNS 服务端口 [启动]
     port = 53,
@@ -304,7 +304,7 @@ dns = {
     ttlSecs = 300,
 
     -- 是否启用 DNS 内存缓存加速 [热]
-    enableCache = true
+    enableCache = true,
 }
 
 -- -----------------------------------------------------------------------------
@@ -315,7 +315,7 @@ router = {
     defaultOutbound = "direct",
 
     -- 分流规则列表 [热]
-    rules = {}
+    rules = {},
 }
 
 -- -----------------------------------------------------------------------------
@@ -369,7 +369,7 @@ ebpf = {
     enableUnconnectedUdpAttribution = true,
     virtualInterface = "",
     rateLimitWindowMs = 1000,
-    tproxyPortProtect = false
+    tproxyPortProtect = false,
 }
 
 -- -----------------------------------------------------------------------------
@@ -383,7 +383,7 @@ fakeip = {
     inetRange = "198.18.0.0/15",
 
     -- FakeIP 内存池容量与 LRU 缓存上限 [启动]
-    maxCapacity = 65534
+    maxCapacity = 65534,
 }
 
 -- -----------------------------------------------------------------------------
@@ -397,7 +397,7 @@ geo = {
     geoSitePath = "",
 
     -- 文件变更时是否自动重新加载 [启动]
-    autoReload = false
+    autoReload = false,
 }
 
 -- -----------------------------------------------------------------------------
@@ -414,7 +414,7 @@ controller = {
     port = 9090,
 
     -- API Bearer Token 访问密钥 (为空表示无须鉴权) [启动]
-    secret = ""
+    secret = "",
 }
 
 -- -----------------------------------------------------------------------------
@@ -437,7 +437,7 @@ logger = {
     maxLogLength = 4096,
 
     -- 遇到 FATAL 日志后的动作："none" | "exit" | "abort"
-    fatalAction = "none"
+    fatalAction = "none",
 }
 
 -- -----------------------------------------------------------------------------
@@ -458,9 +458,6 @@ agent = {
 
     -- 系统提示词（留空则使用内核默认提示词）[热]
     systemPrompt = "",
-
-    -- 单次对话最大轮次 [热]
-    maxTurns = 24,
 
     -- 最大并行工具调用数 [热]
     maxParallelToolCalls = 8,
@@ -510,7 +507,7 @@ agent = {
     -- 最大空响应重试次数 [热]
     maxEmptyRetries = 2,
 
-    members = {}
+    members = {},
 }
 
 --------------------------------------------------------------------------------
@@ -530,9 +527,18 @@ channels = {
         name = "hiyo-luna",
         provider = "openai-compatible",
         baseUrl = "https://free.hiyo.top/v1",
-        apiKey = "",
+        apiKey = "sk-dbf25394a2b00c521a04e0030e7bae73902a353bb181376d9d2178d6e3bc2d37",
         model = "gpt-6-luna",
         enabled = true,
-        priority = 2,
+        priority = 11,
+    },
+    {
+        name = "3090",
+        provider = "openai-compatible",
+        baseUrl = "http://127.0.0.1:11434/v1",
+        apiKey = "",
+        model = "qwen3.8:27b-q4_K_M",
+        enabled = true,
+        priority = 12,
     },
 }

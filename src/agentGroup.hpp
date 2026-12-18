@@ -1411,8 +1411,6 @@ namespace mynet::agent
                     effective.upstreamModel = mc.upstreamModel;
                 if (!mc.systemPrompt.empty())
                     effective.systemPrompt = mc.systemPrompt;
-                if (mc.maxTurns > 0)
-                    effective.maxTurns = mc.maxTurns;
                 if (!mc.effort.empty())
                     effective.effort = mc.effort;
                 mem->applySettings(effective);

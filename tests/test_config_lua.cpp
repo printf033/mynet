@@ -1178,7 +1178,6 @@ TEST(ConfigLua, LoadsAgentSection)
                               "  upstreamUrl = \"https://api.howtofix.id/v1\",\n"
                               "  upstreamApiKey = \"sk-test\",\n"
                               "  upstreamModel = \"deepseek-v4.1-flash-1017\",\n"
-                              "  maxTurns = 12,\n"
                               "  maxParallelToolCalls = 4,\n"
                               "  compactThresholdRatio = 0.75,\n"
                               "  effort = \"high\",\n"
@@ -1196,9 +1195,9 @@ TEST(ConfigLua, LoadsAgentSection)
     EXPECT_EQ(ac.workspace, "/tmp/ws");
     EXPECT_EQ(ac.model, "deepseek-v4.1-flash-1017");
     EXPECT_EQ(ac.upstreamUrl, "https://free.hiyo.top/v1");
-    EXPECT_TRUE(ac.upstreamApiKey.empty());
+    // upstreamApiKey 由最高优先级启用通道解析填充（bundled 配置可能含个人 key），
+    // 其传播行为由 LoadsHighestPriorityEnabledChannelAsAgentUpstream 用受控值断言，此处不固定取值。
     EXPECT_EQ(ac.upstreamModel, "gpt-6-luna");
-    EXPECT_EQ(ac.maxTurns, 12u);
     EXPECT_EQ(ac.maxParallelToolCalls, 4u);
     EXPECT_DOUBLE_EQ(ac.compactThresholdRatio, 0.75);
     EXPECT_EQ(ac.effort, "high");

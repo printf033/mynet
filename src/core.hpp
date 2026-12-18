@@ -94,6 +94,7 @@ namespace mynet
         std::shared_ptr<Forwarder> forwarder_{nullptr};
         std::shared_ptr<ebpf::EbpfEngine> ebpfEngine_{nullptr};
         std::shared_ptr<agent::AgentGroup> agentGroup_{std::make_shared<agent::AgentGroup>()};
+        std::vector<int> watchedAcceptors_{};
 
         mutable std::mutex mutex_{};
         std::shared_ptr<const MynetConfig> mynetConfig_{std::make_shared<const MynetConfig>()};
@@ -128,6 +129,14 @@ namespace mynet
         inline void applyConfig(const MynetConfig &cfg)
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            if (running_.load(std::memory_order_acquire))
+            {
+                for (int fd : watchedAcceptors_)
+                {
+                    engine_.loop().delWatch(fd);
+                }
+                watchedAcceptors_.clear();
+            }
             mynetConfig_ = std::make_shared<const MynetConfig>(cfg);
             if (forwarder_ != nullptr)
             {
@@ -672,8 +681,7 @@ namespace mynet
             }
 
             attachEventLoop(engine_.loop());
-            std::vector<int> watchedAcceptors;
-            attachAcceptorsToEngine(watchedAcceptors);
+            attachAcceptorsToEngine(watchedAcceptors_);
             const uint64_t loopSweepTimerId =
                 engine_.loop().runEvery(std::chrono::seconds(1), [this]() { sweepIdleSessions(60); });
 
@@ -688,10 +696,11 @@ namespace mynet
             }
             engine_.reset();
 
-            for (int fd : watchedAcceptors)
+            for (int fd : watchedAcceptors_)
             {
                 engine_.loop().delWatch(fd);
             }
+            watchedAcceptors_.clear();
             if (loopSweepTimerId != 0)
             {
                 [[maybe_unused]] auto _ = engine_.loop().cancelTimer(loopSweepTimerId);
@@ -923,6 +932,25 @@ namespace mynet
                     dialerManager_->stopAll();
                 }
             }
+        }
+
+        [[nodiscard]] inline Result<> restartAfterReconfigure(int backlog = 128)
+        {
+            running_.store(false, std::memory_order_release);
+            if (auto res = start(backlog); !res)
+            {
+                if (acceptorManager_ != nullptr)
+                {
+                    acceptorManager_->stopAll();
+                }
+                if (dialerManager_ != nullptr)
+                {
+                    dialerManager_->stopAll();
+                }
+                return res;
+            }
+            attachAcceptorsToEngine(watchedAcceptors_);
+            return {};
         }
 
         /**

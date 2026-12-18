@@ -83,7 +83,6 @@ namespace mynet::test
         cfg.agent.enabled = true;
         cfg.agent.workspace = ".";
         cfg.agent.model = "mynet-agent";
-        cfg.agent.maxTurns = 24;
         cfg.agent.maxParallelToolCalls = 8;
         cfg.agent.maxContextTokens = 64000;
         cfg.agent.compactThresholdRatio = 0.80;

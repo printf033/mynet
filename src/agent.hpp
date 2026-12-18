@@ -221,8 +221,8 @@ namespace mynet::agent
             size_t emptyRetries = 0;
             std::string carriedText;
 
-            const size_t maxTurns = std::max<size_t>(1, cfg_.maxTurns);
-            for (size_t turn = 0; turn < maxTurns; ++turn)
+            // 无轮次上限：循环持续运行直到任务完成（模型给出最终答复）或被取消/出错
+            for (size_t turn = 0;; ++turn)
             {
                 if (stopToken.stop_requested())
                 {
@@ -441,9 +441,6 @@ namespace mynet::agent
                 }
                 return true;
             }
-
-            emitError(emit, "max turns (" + std::to_string(maxTurns) + ") exceeded");
-            return false;
         }
 
         std::string root_{"."};

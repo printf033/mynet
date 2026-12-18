@@ -166,7 +166,6 @@ namespace
         cfg.enabled = true;
         cfg.workspace = ".";
         cfg.model = "mynet-agent";
-        cfg.maxTurns = 24;
         cfg.maxParallelToolCalls = 8;
         cfg.maxContextTokens = 64000;
         cfg.compactThresholdRatio = 0.80;

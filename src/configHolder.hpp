@@ -570,7 +570,6 @@ namespace mynet
         std::string upstreamApiKey;
         std::string upstreamModel;
         std::string systemPrompt;
-        size_t maxTurns;
         std::string effort;
         std::vector<std::string> inboundTags;
         std::vector<std::string> modelAliases;
@@ -589,7 +588,6 @@ namespace mynet
         std::string upstreamApiKey;
         std::string upstreamModel;
         std::string systemPrompt;
-        size_t maxTurns;
         size_t maxParallelToolCalls;
         size_t maxContextTokens;
         double compactThresholdRatio;
@@ -778,7 +776,6 @@ namespace mynet
         {"agent.upstreamApiKey", ReloadMode::Hot},
         {"agent.upstreamModel", ReloadMode::Hot},
         {"agent.systemPrompt", ReloadMode::Hot},
-        {"agent.maxTurns", ReloadMode::Hot},
         {"agent.maxParallelToolCalls", ReloadMode::Hot},
         {"agent.maxContextTokens", ReloadMode::Hot},
         {"agent.compactThresholdRatio", ReloadMode::Hot},
@@ -985,8 +982,7 @@ namespace mynet
      */
     [[nodiscard]] inline bool validAgentConfig(const AgentConfig &cfg) noexcept
     {
-        return cfg.maxTurns >= 1 && cfg.maxParallelToolCalls >= 1 && cfg.bashTimeoutMs >= 100 &&
-               cfg.modelTimeoutMs >= 100;
+        return cfg.maxParallelToolCalls >= 1 && cfg.bashTimeoutMs >= 100 && cfg.modelTimeoutMs >= 100;
     }
 
     /**

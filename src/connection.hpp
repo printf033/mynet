@@ -208,6 +208,15 @@ namespace mynet
                 ::setsockopt(fd_, IPPROTO_TCP, TCP_QUICKACK, &val, sizeof(val));
             }
         }
+
+        inline void applyNoDelay() noexcept
+        {
+            if (isTcp() && fd_ >= 0)
+            {
+                int val = 1;
+                ::setsockopt(fd_, IPPROTO_TCP, TCP_NODELAY, &val, sizeof(val));
+            }
+        }
     };
 
     inline int Handler::fd() const noexcept
@@ -349,6 +358,7 @@ namespace mynet
         {
             config_ = getMynetConfigShared();
             applyQuickAck();
+            applyNoDelay();
             if (handler_ != nullptr)
             {
                 handler_->onConnect(fd_);
