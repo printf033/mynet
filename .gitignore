@@ -15,3 +15,4 @@ compile_commands.json
 *.apk.idsig
 /build*/
 local/
+/config.lua

@@ -411,7 +411,7 @@ controller = {
     host = "127.0.0.1",
 
     -- API 绑定监听端口 [启动]
-    port = 9090,
+    port = 4221,
 
     -- API Bearer Token 访问密钥 (为空表示无须鉴权) [启动]
     secret = "",
@@ -422,7 +422,7 @@ controller = {
 -- -----------------------------------------------------------------------------
 logger = {
     -- 最低日志输出级别："trace" | "debug" | "info" | "warn" | "error" | "fatal"
-    suppressLevel = "info",
+    suppressLevel = "trace",
 
     -- 终端是否输出鲜艳 ANSI 彩色
     stdoutVivid = true,
@@ -456,14 +456,20 @@ agent = {
     -- 对外暴露的模型名 [热]
     model = "mynet",
 
+    -- 大模型 API 请求独立出站策略（"" / "router"=跟随路由, "direct"=直连, "block"=阻断, 或指定 outbounds tag）[热]
+    outbound = "",
+
+    -- 工具网络请求（如 web_fetch）独立出站策略（""=继承 outbound）[热]
+    toolOutbound = "",
+
     -- 系统提示词（留空则使用内核默认提示词）[热]
     systemPrompt = "",
 
     -- 最大并行工具调用数 [热]
     maxParallelToolCalls = 8,
 
-    -- 上下文最大 Token 数 [热]
-    maxContextTokens = 64000,
+    -- 上下文最大 Token 数（0 表示不主动限制，按上游返回或溢出自动压缩）[热]
+    maxContextTokens = 0,
 
     -- 上下文压缩触发阈值比例 [热]
     compactThresholdRatio = 0.80,
@@ -473,12 +479,6 @@ agent = {
 
     -- 工具输出溢出落盘阈值（字节）[热]
     toolSpilloverLimit = 32768,
-
-    -- Bash 工具超时时间（毫秒）[热]
-    bashTimeoutMs = 30000,
-
-    -- 模型请求超时时间（毫秒）[热]
-    modelTimeoutMs = 120000,
 
     -- 最大生成 Token 数（0 表示由上游默认控制）[热]
     maxTokens = 0,
@@ -512,6 +512,7 @@ agent = {
 
 --------------------------------------------------------------------------------
 -- 17. LLM 渠道管理（mynet-tui 渠道配置）[热]
+-- 每个渠道的 http2=true 会让 OpenAI 兼容请求通过 TLS ALPN / prior knowledge 使用 HTTP/2。
 --------------------------------------------------------------------------------
 channels = {
     {
@@ -520,6 +521,7 @@ channels = {
         baseUrl = "http://localhost:20128/v1",
         apiKey = "",
         model = "gemini/gemini-3.8-flash",
+        http2 = false,
         enabled = true,
         priority = 1,
     },
@@ -527,10 +529,11 @@ channels = {
         name = "hiyo-luna",
         provider = "openai-compatible",
         baseUrl = "https://free.hiyo.top/v1",
-        apiKey = "sk-dbf25394a2b00c521a04e0030e7bae73902a353bb181376d9d2178d6e3bc2d37",
+        apiKey = "",
         model = "gpt-6-luna",
+        http2 = false,
         enabled = true,
-        priority = 11,
+        priority = 13,
     },
     {
         name = "3090",
@@ -538,6 +541,7 @@ channels = {
         baseUrl = "http://127.0.0.1:11434/v1",
         apiKey = "",
         model = "qwen3.8:27b-q4_K_M",
+        http2 = false,
         enabled = true,
         priority = 12,
     },
