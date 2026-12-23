@@ -1,7 +1,7 @@
 #pragma once
 
 /**
- * @file http2/handler.hpp
+ * @file http2/multiplexer.hpp
  * @brief HTTP/2 连接级多路复用协调器。
  *
  * 帧解码、首部块解析、响应序列化和每流响应适配分别由相邻模块负责。
@@ -43,8 +43,8 @@ namespace mynet
     {
 
     /**
-     * @class HandlerHttp2
-     * @brief HTTP/2 协议处理器：将单一字节流解复用为多个独立逻辑交互流。
+     * @class MultiplexerHttp2
+     * @brief HTTP/2 连接级多路复用器：将单一字节流解复用为多个独立逻辑交互流。
      *
      * 实现 HandlerConnection 契约概念，可直接作为连接的协议处理器。
      * 负责连接控制帧、流准入、流控窗口和请求/响应生命周期协调。
@@ -55,7 +55,7 @@ namespace mynet
      */
     template <typename StreamHandler = Handler>
         requires MandatoryMethodConnection<StreamHandler>
-    class HandlerHttp2 : public Handler
+    class MultiplexerHttp2 : public Handler
     {
         template <typename>
         friend class ResponseSinkAdapter;
@@ -63,14 +63,14 @@ namespace mynet
     public:
         using Stream = StreamHandler;
         using RequestCallback = std::function<void(http::Request, http::ResponseSink)>;
-        using ResponseContext = ::mynet::http2::ResponseContext<HandlerHttp2<StreamHandler>>;
-        using StreamSlot = ::mynet::http2::StreamSlot<StreamHandler, HandlerHttp2<StreamHandler>>;
+        using ResponseContext = ::mynet::http2::ResponseContext<MultiplexerHttp2<StreamHandler>>;
+        using StreamSlot = ::mynet::http2::StreamSlot<StreamHandler, MultiplexerHttp2<StreamHandler>>;
 
         /// @brief RFC 9113 Section 3.4 客户端连接前言（连接的第一段 24 字节）
         static constexpr std::string_view kClientPreface = Http2Parser::kClientPreface;
 
-        HandlerHttp2() noexcept = default;
-        ~HandlerHttp2() noexcept override
+        MultiplexerHttp2() noexcept = default;
+        ~MultiplexerHttp2() noexcept override
         {
             streams_.clear(
                 [this]([[maybe_unused]] uint32_t id, StreamSlot &slot)
@@ -82,13 +82,13 @@ namespace mynet
                     }
                 });
         }
-        HandlerHttp2(const HandlerHttp2 &) =
-            delete; // an http2 handler owns the stream table and the frames bound to it
-        HandlerHttp2 &
-        operator=(const HandlerHttp2 &) = delete; // an http2 handler owns the stream table and the frames bound to it
-        HandlerHttp2(HandlerHttp2 &&) = delete;   // an http2 handler owns the stream table and the frames bound to it
-        HandlerHttp2 &
-        operator=(HandlerHttp2 &&) = delete; // an http2 handler owns the stream table and the frames bound to it
+        MultiplexerHttp2(const MultiplexerHttp2 &) =
+            delete; // an http2 multiplexer owns the stream table and the frames bound to it
+        MultiplexerHttp2 &
+        operator=(const MultiplexerHttp2 &) = delete; // an http2 multiplexer owns the stream table and the frames bound to it
+        MultiplexerHttp2(MultiplexerHttp2 &&) = delete;   // an http2 multiplexer owns the stream table and the frames bound to it
+        MultiplexerHttp2 &
+        operator=(MultiplexerHttp2 &&) = delete; // an http2 multiplexer owns the stream table and the frames bound to it
 
         /**
          * @brief 设置允许的最大并发活跃流数量。
@@ -102,12 +102,12 @@ namespace mynet
                 if (auto poolRes = streamPool_.init(maxStreams_); !poolRes) [[unlikely]]
                 {
                     // 池不可用时 ensureStreamPool/acquire 侧自然降级，不影响已建立的流
-                    LOG_ERROR("HandlerHttp2::setMaxConcurrentStreams: initialising stream pool ({} slots) failed",
+                    LOG_ERROR("MultiplexerHttp2::setMaxConcurrentStreams: initialising stream pool ({} slots) failed",
                               maxStreams_);
                 }
                 if (auto tableRes = streams_.init(maxStreams_); !tableRes) [[unlikely]]
                 {
-                    LOG_ERROR("HandlerHttp2::setMaxConcurrentStreams: initialising stream table ({} slots) failed",
+                    LOG_ERROR("MultiplexerHttp2::setMaxConcurrentStreams: initialising stream table ({} slots) failed",
                               maxStreams_);
                 }
             }
@@ -346,7 +346,7 @@ namespace mynet
             }
             if (listBytes > peerMaxHeaderListBytes_) [[unlikely]]
             {
-                LOG_WARN("HandlerHttp2: response header list for stream {} ({} bytes) exceeds the peer limit {}",
+                LOG_WARN("MultiplexerHttp2: response header list for stream {} ({} bytes) exceeds the peer limit {}",
                          streamId, listBytes, peerMaxHeaderListBytes_);
                 sendResetStream(streamId, STREAM_ERROR::ENHANCE_YOUR_CALM);
                 closeStream(streamId);
@@ -504,7 +504,7 @@ namespace mynet
                     if (auto poolRes = streamPool_.init(maxStreams_); !poolRes) [[unlikely]]
                     {
                         // noexcept 链上不能抛：池保持不可用，acquire() 返回 nullptr 自然降级
-                        LOG_ERROR("HandlerHttp2::ensureStreamPool: initialising stream pool ({} slots) failed",
+                        LOG_ERROR("MultiplexerHttp2::ensureStreamPool: initialising stream pool ({} slots) failed",
                                   maxStreams_);
                     }
                 }
@@ -513,7 +513,7 @@ namespace mynet
                     if (auto tableRes = streams_.init(maxStreams_); !tableRes) [[unlikely]]
                     {
                         // 表不可用时 open() 返回 nullptr，openStream 侧以 REFUSED_STREAM 自然降级
-                        LOG_ERROR("HandlerHttp2::ensureStreamPool: initialising stream table ({} slots) failed",
+                        LOG_ERROR("MultiplexerHttp2::ensureStreamPool: initialising stream table ({} slots) failed",
                                   maxStreams_);
                     }
                 }
@@ -524,7 +524,7 @@ namespace mynet
 
         inline void handleFrame(const FrameView &frame)
         {
-            LOG_DEBUG("HandlerHttp2: frame type {} flags {} on stream {} ({} payload byte(s))",
+            LOG_DEBUG("MultiplexerHttp2: frame type {} flags {} on stream {} ({} payload byte(s))",
                       std::to_underlying(frame.type), frame.flags, frame.streamId, frame.payload.size());
             // RFC 9113 §6.2：首部块一旦开始分片，只能由同一流的 CONTINUATION 续接，
             // 期间连接上不得出现任何其他帧。这条规则同时是 CVE-2024-27983 的防线：
@@ -640,7 +640,7 @@ namespace mynet
             {
                 if (goawayReceived_) [[unlikely]]
                 {
-                    LOG_WARN("HandlerHttp2: refusing a new stream after GOAWAY from the peer");
+                    LOG_WARN("MultiplexerHttp2: refusing a new stream after GOAWAY from the peer");
                     sendResetStream(id, STREAM_ERROR::REFUSED_STREAM);
                     return;
                 }
@@ -755,7 +755,7 @@ namespace mynet
             // END_STREAM 再回响应"这种实现，若不在这里拦截，单个上传即可吃满内存。
             if (bytes.size() > slot->handler->readCredit()) [[unlikely]]
             {
-                LOG_WARN("HandlerHttp2: stream {} exceeded the per-stream request buffer limit", frame.streamId);
+                LOG_WARN("MultiplexerHttp2: stream {} exceeded the per-stream request buffer limit", frame.streamId);
                 // 本帧已从连接级窗口扣减：拒绝该流时把额度还回去，否则每次超限
                 // 都会永久吃掉一段连接级信用（窗口只有 64 KiB，几次就降额）。
                 creditConnectionWindow();
@@ -771,7 +771,7 @@ namespace mynet
             const size_t connCredit = currentAggregate >= maxConn ? 0 : maxConn - currentAggregate;
             if (bytes.size() > connCredit) [[unlikely]]
             {
-                LOG_WARN("HandlerHttp2: stream {} exceeded the connection aggregate request buffer limit ({} bytes)",
+                LOG_WARN("MultiplexerHttp2: stream {} exceeded the connection aggregate request buffer limit ({} bytes)",
                          frame.streamId, maxConn);
                 creditConnectionWindow();
                 sendResetStream(frame.streamId, STREAM_ERROR::ENHANCE_YOUR_CALM);
@@ -789,7 +789,7 @@ namespace mynet
                 if (auto res = slot->handler->appendRequest(bytes.data(), static_cast<ssize_t>(bytes.size())); !res)
                     [[unlikely]]
                 {
-                    LOG_ERROR("HandlerHttp2: stream {} appendRequest failed: {}", frame.streamId,
+                    LOG_ERROR("MultiplexerHttp2: stream {} appendRequest failed: {}", frame.streamId,
                               toString(res.error()));
                     creditConnectionWindow();
                     sendResetStream(frame.streamId, STREAM_ERROR::INTERNAL_ERROR);
@@ -1047,7 +1047,7 @@ namespace mynet
             goawayReceived_ = true;
             const uint32_t lastId = frame::readBigEndian32(frame.payload.data()) & frame::kStreamIdMask;
             const auto code = static_cast<STREAM_ERROR>(frame::readBigEndian32(frame.payload.data() + 4));
-            LOG_INFO("HandlerHttp2: peer sent GOAWAY (last stream {}, code {})", lastId, std::to_underlying(code));
+            LOG_INFO("MultiplexerHttp2: peer sent GOAWAY (last stream {}, code {})", lastId, std::to_underlying(code));
 
             // RFC 7540 Section 6.8:
             // 收到 GOAWAY 后，任何 streamId > lastId 的活跃流均视为未被对端处理，
@@ -1075,7 +1075,7 @@ namespace mynet
             StreamHandler *handler = streamPool_.acquire();
             if (handler == nullptr) [[unlikely]]
             {
-                LOG_WARN("HandlerHttp2: the stream pool is exhausted at {} streams, refusing stream {}", maxStreams_,
+                LOG_WARN("MultiplexerHttp2: the stream pool is exhausted at {} streams, refusing stream {}", maxStreams_,
                          id);
                 lastPeerStreamId_ = id;
                 return nullptr;
@@ -1088,7 +1088,7 @@ namespace mynet
             {
                 // 表不可用或装填因子超限：回滚池租约，按 REFUSED_STREAM 降级
                 streamPool_.release(handler);
-                LOG_WARN("HandlerHttp2::openStream: stream table is full at {} active streams, refusing stream {}",
+                LOG_WARN("MultiplexerHttp2::openStream: stream table is full at {} active streams, refusing stream {}",
                          streams_.size(), id);
                 return nullptr;
             }
@@ -1152,7 +1152,7 @@ namespace mynet
             context->postTask = loopSchedulerPost();
             context->streamId = id;
             slot.responseContext = context;
-            auto sink = ResponseSinkAdapter<HandlerHttp2<StreamHandler>>::create(context);
+            auto sink = ResponseSinkAdapter<MultiplexerHttp2<StreamHandler>>::create(context);
             requestCallback_(std::move(slot.request), std::move(sink));
         }
 
@@ -1210,7 +1210,7 @@ namespace mynet
             {
                 return;
             }
-            LOG_WARN("HandlerHttp2: stream {} response failed: {}", context.streamId, reason);
+            LOG_WARN("MultiplexerHttp2: stream {} response failed: {}", context.streamId, reason);
             if (!context.started)
             {
                 http::ResponseHead head;
@@ -1490,7 +1490,7 @@ namespace mynet
             {
                 return;
             }
-            LOG_ERROR("HandlerHttp2: protocol error on stream {}: {}", lastPeerStreamId_, why);
+            LOG_ERROR("MultiplexerHttp2: protocol error on stream {}: {}", lastPeerStreamId_, why);
             char payloadHdr[8];
             const uint32_t lastId = std::byteswap(lastPeerStreamId_ & frame::kStreamIdMask);
             const uint32_t errCode = std::byteswap(static_cast<uint32_t>(std::to_underlying(code)));

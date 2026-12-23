@@ -117,6 +117,7 @@ namespace mynet::transport
         virtual void reset() noexcept = 0;
 
         [[nodiscard]] virtual bool isPassthrough() const noexcept { return false; }
+        [[nodiscard]] virtual bool blocksOuterSslOffload() const noexcept { return false; }
         [[nodiscard]] virtual void *nativeSslHandle() const noexcept { return nullptr; }
         [[nodiscard]] virtual bool ktlsRxActive() const noexcept { return false; }
         [[nodiscard]] virtual bool ktlsTxActive() const noexcept { return false; }
@@ -208,6 +209,20 @@ namespace mynet::transport
             {
                 layers_.push_back(std::move(layer));
             }
+        }
+
+        [[nodiscard]] inline std::vector<std::unique_ptr<ITransport>> takeLayers() noexcept
+        {
+            std::vector<std::unique_ptr<ITransport>> out = std::move(layers_);
+            layers_.clear();
+            scratchA_.reset();
+            scratchB_.reset();
+            if (queuesInit_)
+            {
+                queueA_.reset();
+                queueB_.reset();
+            }
+            return out;
         }
 
         inline void clear() noexcept
@@ -306,8 +321,24 @@ namespace mynet::transport
             return false;
         }
 
+        [[nodiscard]] inline bool blocksOuterSslOffload() const noexcept
+        {
+            for (const auto &l : layers_)
+            {
+                if (l != nullptr && l->blocksOuterSslOffload())
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         [[nodiscard]] inline void *nativeSslHandle() const noexcept
         {
+            if (blocksOuterSslOffload())
+            {
+                return nullptr;
+            }
             for (const auto &l : layers_)
             {
                 if (l != nullptr)
@@ -323,6 +354,10 @@ namespace mynet::transport
 
         [[nodiscard]] inline bool ktlsRxActive() const noexcept
         {
+            if (blocksOuterSslOffload())
+            {
+                return false;
+            }
             for (const auto &l : layers_)
             {
                 if (l != nullptr && l->ktlsRxActive())
@@ -335,6 +370,10 @@ namespace mynet::transport
 
         [[nodiscard]] inline bool ktlsTxActive() const noexcept
         {
+            if (blocksOuterSslOffload())
+            {
+                return false;
+            }
             for (const auto &l : layers_)
             {
                 if (l != nullptr && l->ktlsTxActive())

@@ -1,5 +1,5 @@
 // 字节传输核心基准测试：涵盖 RequestBuffer 缓冲区、帧编解码器、
-// Handler 响应队列、ObjectPool 对象池与 HandlerHttp2 多路复用器。
+// Handler 响应队列、ObjectPool 对象池与 MultiplexerHttp2 多路复用器。
 //
 // 测试框架设计刻意保持极简。Google Benchmark 非常优秀，但在一个已依赖
 // 4 个系统包的库中引入它来测试几个循环，其依赖体量反而超过了被测代码本身。
@@ -16,7 +16,7 @@
 #include "config/log.hpp"
 #include "connection.hpp"
 #include "http2/frame.hpp"
-#include "http2/handler.hpp"
+#include "http2/multiplexer.hpp"
 #include "objectPool.hpp"
 #include "requestBuffer.hpp"
 #include <algorithm>
@@ -310,11 +310,11 @@ namespace
         report("EchoBenchHandler::handle (1KiB)", echo, static_cast<double>(1 << 10));
     }
 
-    // ---- HTTP/2 多路复用器 (HandlerHttp2) 基准测试 ----
+    // ---- HTTP/2 多路复用器 (MultiplexerHttp2) 基准测试 ----
 
     void benchHttp2RoundTrip()
     {
-        class NoopMux : public http2::HandlerHttp2<Handler>
+        class NoopMux : public http2::MultiplexerHttp2<Handler>
         {
         };
         constexpr size_t kStreams = 64;
@@ -372,7 +372,7 @@ namespace
                 g_sink += sink;
             },
             kStreams);
-        report("HandlerHttp2 open+echo+close (64 streams)", sample);
+        report("MultiplexerHttp2 open+echo+close (64 streams)", sample);
     }
 } // namespace
 

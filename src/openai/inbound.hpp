@@ -145,16 +145,10 @@ namespace mynet::handler
             {
                 return false;
             }
-            std::string raw;
-            const std::string_view path = url().empty() ? std::string_view("/v1/chat/completions") : url();
-            const std::string_view reqBody = body();
-            raw.reserve(256 + path.size() + reqBody.size());
-            raw.append(methodName() != nullptr ? methodName() : "POST");
-            raw.push_back(' ');
-            raw.append(path);
-            raw.append(" HTTP/1.1\r\n");
+            http::Request req;
+            req.method = methodName() != nullptr ? methodName() : "POST";
+            req.target = url().empty() ? "/v1/chat/completions" : std::string(url());
             bool hasHost = false;
-            bool hasContentLength = false;
             for (const auto &[k, v] : headers())
             {
                 if (http::iequals(k, "transfer-encoding"))
@@ -165,30 +159,19 @@ namespace mynet::handler
                 {
                     hasHost = true;
                 }
-                if (http::iequals(k, "content-length"))
-                {
-                    hasContentLength = true;
-                    raw.append("Content-Length: ").append(std::to_string(reqBody.size())).append("\r\n");
-                    continue;
-                }
-                raw.append(k).append(": ").append(v).append("\r\n");
+                req.headers.push_back({k, v});
             }
             if (!hasHost)
             {
-                raw.append("Host: ").append(targetAddress_->host);
+                req.authority = targetAddress_->host;
                 if (targetAddress_->port != 0 && targetAddress_->port != 80 && targetAddress_->port != 443)
                 {
-                    raw.push_back(':');
-                    raw.append(std::to_string(targetAddress_->port));
+                    req.authority.push_back(':');
+                    req.authority.append(std::to_string(targetAddress_->port));
                 }
-                raw.append("\r\n");
             }
-            if (!hasContentLength && !reqBody.empty())
-            {
-                raw.append("Content-Length: ").append(std::to_string(reqBody.size())).append("\r\n");
-            }
-            raw.append("\r\n");
-            raw.append(reqBody);
+            req.body = std::string(body());
+            const std::string raw = http::HttpSerializer<http::HTTP_MODE::REQUEST>::serialize(req);
 
             requestBuffer_.reset();
             if (!requestBuffer_.append(raw.data(), raw.size()))
@@ -426,7 +409,7 @@ namespace mynet::handler
             response.headers = headers;
             response.body = body;
             response.keepAlive = responseKeepAlive && keepAlive();
-            return pushResponse(http::v1::serializeResponse(response));
+            return pushResponse(http::HttpSerializer<http::HTTP_MODE::RESPONSE>::serialize(response));
         }
     };
 } // namespace mynet::handler

@@ -1,4 +1,4 @@
-// HandlerHttp2<EchoTestHandler>：在单条物理字节流上承载多个独立的流式交互。
+// MultiplexerHttp2<EchoTestHandler>：在单条物理字节流上承载多个独立的流式交互。
 // 这些测试模拟网络连接的行为驱动它——将完整的帧追加到请求缓冲区，
 // 并从响应队列中读回其回复，这是上层唯一实际依赖的接口。
 #include "configHolder.hpp"
@@ -6,8 +6,10 @@
 #include "http/common.hpp"
 #include "http2/acceptor.hpp"
 #include "http2/frame.hpp"
-#include "http2/handler.hpp"
+#include "http2/multiplexer.hpp"
 #include "http2/outbound.hpp"
+#include "openai/dialer.hpp"
+#include "openai/outbound.hpp"
 #include "test_config_support.hpp"
 #include <algorithm>
 #include <cstdint>
@@ -49,7 +51,75 @@ TEST(HttpMessage, HTTP2HeaderBlockMapsToSharedMessages)
     EXPECT_EQ(decodedResponse->headers[0].name, "proxy-authenticate");
 }
 
-static_assert(std::same_as<HandlerHttp2<>, HandlerHttp2<Handler>>);
+TEST(OpenAiHttp2, FiltersHopByHopHeadersAndUsesUrlScheme)
+{
+    openai::ChatCompletionRequest request;
+    request.model = "test-model";
+    request.messages = {openai::ChatMessage::user("hello")};
+    request.extraHeaders = {
+        {"Connection", "close, x-hop"},
+        {"X-Hop", "remove"},
+        {"TE", "gzip"},
+        {"TE", "trailers"},
+    };
+
+    handler::HandlerOutboundOpenAi client("api.example", 8443, "/v1", "", std::move(request),
+                                          Address::fromHostPort("api.example", 8443), nullptr, nullptr, nullptr, true);
+    client.setHttpVersion(http::HTTP_VERSION::HTTP2);
+    client.handle();
+
+    std::string wire;
+    while (client.hasResponse())
+    {
+        wire += client.takeResponse();
+    }
+    ASSERT_TRUE(wire.starts_with(Http2Parser::kClientPreface));
+
+    RequestBuffer input;
+    ASSERT_TRUE(input.append(std::string_view(wire).substr(Http2Parser::kClientPreface.size())));
+    FrameDecoder frameDecoder;
+    const auto settings = frameDecoder.next(input);
+    ASSERT_TRUE(settings.has_value());
+    ASSERT_TRUE(settings->has_value());
+    const auto headersFrame = frameDecoder.next(input);
+    ASSERT_TRUE(headersFrame.has_value());
+    ASSERT_TRUE(headersFrame->has_value());
+    EXPECT_EQ(headersFrame->value().type, FRAME_TYPE::HEADERS);
+
+    HpackDecoder hpackDecoder;
+    const auto headers = hpackDecoder.decode(headersFrame->value().payload);
+    ASSERT_TRUE(headers.has_value());
+    EXPECT_EQ(http::findHeader(*headers, http::pseudo::kScheme), "https");
+    EXPECT_EQ(http::findHeader(*headers, http::pseudo::kAuthority), "api.example:8443");
+    EXPECT_FALSE(http::findHeader(*headers, "connection").has_value());
+    EXPECT_FALSE(http::findHeader(*headers, "x-hop").has_value());
+    EXPECT_FALSE(http::findHeader(*headers, "transfer-encoding").has_value());
+    EXPECT_EQ(http::findHeader(*headers, "te"), "trailers");
+    EXPECT_TRUE(std::any_of(headers->begin(), headers->end(),
+                            [](const http::Header &header) { return header.name == "content-type"; }));
+    EXPECT_FALSE(
+        std::any_of(headers->begin(), headers->end(), [](const http::Header &header)
+                    { return std::ranges::any_of(header.name, [](char c) { return c >= 'A' && c <= 'Z'; }); }));
+}
+
+TEST(OpenAiDialer, Http2OptionControlsAlpnAndCanBeDisabled)
+{
+    auto dialer = DialerOpenAi::fromUrl("test", "https://api.example:8443/v1");
+    ASSERT_TRUE(dialer.has_value());
+    auto config = (*dialer)->transportConfig();
+    config.alpnProtocols = "h2, http/1.1, acme-tls/1";
+    (*dialer)->setTransportConfig(std::move(config));
+
+    (*dialer)->setHttp2(false);
+    EXPECT_FALSE((*dialer)->http2Enabled());
+    EXPECT_EQ((*dialer)->transportConfig().alpnProtocols, "http/1.1,acme-tls/1");
+
+    (*dialer)->setHttp2(true);
+    EXPECT_TRUE((*dialer)->http2Enabled());
+    EXPECT_EQ((*dialer)->transportConfig().alpnProtocols, "h2");
+}
+
+static_assert(std::same_as<MultiplexerHttp2<>, MultiplexerHttp2<Handler>>);
 
 namespace
 {
@@ -120,7 +190,7 @@ namespace
         }
     };
 
-    class TwoPartMux : public HandlerHttp2<TwoPartHandler>
+    class TwoPartMux : public MultiplexerHttp2<TwoPartHandler>
     {
     public:
         void push(const Frame &frame)
@@ -164,11 +234,11 @@ namespace
 
     // 用于验证 initialWindowSize 配置真的落到协议状态上：
     // SETTINGS 宣告、连接级 WINDOW_UPDATE 抬升、流级接收窗口初值。
-    class WindowMux : public HandlerHttp2<Handler>
+    class WindowMux : public MultiplexerHttp2<Handler>
     {
     public:
-        using HandlerHttp2<Handler>::connRecvWindow_;
-        using HandlerHttp2<Handler>::stream;
+        using MultiplexerHttp2<Handler>::connRecvWindow_;
+        using MultiplexerHttp2<Handler>::stream;
 
         void push(const Frame &frame)
         {
@@ -201,7 +271,7 @@ namespace
         }
     };
 
-    class ProbeMux : public HandlerHttp2<EchoTestHandler>
+    class ProbeMux : public MultiplexerHttp2<EchoTestHandler>
     {
     public:
         std::vector<uint32_t> opens;
@@ -212,8 +282,8 @@ namespace
         std::optional<STREAM_ERROR> error;
         std::string why;
 
-        using HandlerHttp2<EchoTestHandler>::connRecvWindow_;
-        using HandlerHttp2<EchoTestHandler>::stream;
+        using MultiplexerHttp2<EchoTestHandler>::connRecvWindow_;
+        using MultiplexerHttp2<EchoTestHandler>::stream;
 
         [[nodiscard]] uint32_t streamRecvLimit() const noexcept { return streamRecvLimit_; }
 
@@ -413,7 +483,7 @@ TEST(HandlerOutboundHttp2, RespectsRequestFlowControlAndResumesOnWindowUpdate)
     EXPECT_TRUE(ended);
 }
 
-TEST(HandlerHttp2, FirstProcessAnnouncesSettings)
+TEST(MultiplexerHttp2, FirstProcessAnnouncesSettings)
 {
     ProbeMux mux;
     mux.handle();
@@ -464,10 +534,10 @@ TEST(HandlerHttp2, FirstProcessAnnouncesSettings)
     EXPECT_FALSE(mux.hasResponse());
 }
 
-TEST(AcceptorHttp2Server, DispatchesRequestsToTheSharedStreamingHandler)
+TEST(AcceptorHttp2, DispatchesRequestsToTheSharedStreamingHandler)
 {
     bool requestHandled = false;
-    AcceptorHttp2Server acceptor("http2-test", "127.0.0.1", 0,
+    AcceptorHttp2 acceptor("http2-test", "127.0.0.1", 0,
                                  [&requestHandled](http::Request request, http::ResponseSink response)
                                  {
                                      requestHandled = true;
@@ -480,7 +550,7 @@ TEST(AcceptorHttp2Server, DispatchesRequestsToTheSharedStreamingHandler)
                                      ASSERT_TRUE(response.finish());
                                  });
 
-    const std::string_view preface = HandlerHttp2<>::kClientPreface;
+    const std::string_view preface = MultiplexerHttp2<>::kClientPreface;
     const auto initialBytes = std::span(reinterpret_cast<const uint8_t *>(preface.data()), preface.size());
     ASSERT_TRUE(acceptor.match(initialBytes));
     auto handler = acceptor.createHandler();
@@ -527,7 +597,7 @@ TEST(AcceptorHttp2Server, DispatchesRequestsToTheSharedStreamingHandler)
     EXPECT_TRUE(sawEndStream);
 }
 
-TEST(HandlerHttp2, SettingsFromThePeerIsAcknowledgedAndNothingElseIsSent)
+TEST(MultiplexerHttp2, SettingsFromThePeerIsAcknowledgedAndNothingElseIsSent)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -540,7 +610,7 @@ TEST(HandlerHttp2, SettingsFromThePeerIsAcknowledgedAndNothingElseIsSent)
     EXPECT_TRUE(frames[0].payload.empty());
 }
 
-TEST(HandlerHttp2, SettingsAckWithAPayloadIsAProtocolError)
+TEST(MultiplexerHttp2, SettingsAckWithAPayloadIsAProtocolError)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -551,7 +621,7 @@ TEST(HandlerHttp2, SettingsAckWithAPayloadIsAProtocolError)
     EXPECT_EQ(countOfType(mux.takeFrames(), FRAME_TYPE::GOAWAY), 1u);
 }
 
-TEST(HandlerHttp2, HeadersOpenAStreamAndItsDataEchoesBack)
+TEST(MultiplexerHttp2, HeadersOpenAStreamAndItsDataEchoesBack)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -586,7 +656,7 @@ TEST(HandlerHttp2, HeadersOpenAStreamAndItsDataEchoesBack)
     EXPECT_TRUE(mux.closes.empty());
 }
 
-TEST(HandlerHttp2, EndStreamAfterTheEchoClosesTheStream)
+TEST(MultiplexerHttp2, EndStreamAfterTheEchoClosesTheStream)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -608,7 +678,7 @@ TEST(HandlerHttp2, EndStreamAfterTheEchoClosesTheStream)
     EXPECT_EQ(mux.closes[0], 1u);
 }
 
-TEST(HandlerHttp2, HeadersWithEndStreamCloseAnIdleStream)
+TEST(MultiplexerHttp2, HeadersWithEndStreamCloseAnIdleStream)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -623,7 +693,7 @@ TEST(HandlerHttp2, HeadersWithEndStreamCloseAnIdleStream)
     EXPECT_EQ(mux.openStreams(), 0u);
 }
 
-TEST(HandlerHttp2, AReusedTombstoneSlotStartsWithCleanStreamFlags)
+TEST(MultiplexerHttp2, AReusedTombstoneSlotStartsWithCleanStreamFlags)
 {
     ProbeMux mux;
     mux.setMaxConcurrentStreams(1);
@@ -659,7 +729,7 @@ TEST(HandlerHttp2, AReusedTombstoneSlotStartsWithCleanStreamFlags)
     EXPECT_EQ(mux.closes[1], 17u);
 }
 
-TEST(HandlerHttp2, PingIsAcknowledgedWithTheSamePayload)
+TEST(MultiplexerHttp2, PingIsAcknowledgedWithTheSamePayload)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -677,7 +747,7 @@ TEST(HandlerHttp2, PingIsAcknowledgedWithTheSamePayload)
     EXPECT_TRUE(mux.takeFrames().empty());
 }
 
-TEST(HandlerHttp2, PingWithTheWrongPayloadLengthIsAProtocolError)
+TEST(MultiplexerHttp2, PingWithTheWrongPayloadLengthIsAProtocolError)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -686,7 +756,7 @@ TEST(HandlerHttp2, PingWithTheWrongPayloadLengthIsAProtocolError)
     EXPECT_EQ(mux.error, STREAM_ERROR::PROTOCOL_ERROR);
 }
 
-TEST(HandlerHttp2, AnEvenStreamIdIsAProtocolError)
+TEST(MultiplexerHttp2, AnEvenStreamIdIsAProtocolError)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -702,7 +772,7 @@ TEST(HandlerHttp2, AnEvenStreamIdIsAProtocolError)
     EXPECT_TRUE(mux.opens.empty());
 }
 
-TEST(HandlerHttp2, DataOnAStreamThatWasNeverOpenedIsAProtocolError)
+TEST(MultiplexerHttp2, DataOnAStreamThatWasNeverOpenedIsAProtocolError)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -712,7 +782,7 @@ TEST(HandlerHttp2, DataOnAStreamThatWasNeverOpenedIsAProtocolError)
     EXPECT_EQ(countOfType(mux.takeFrames(), FRAME_TYPE::GOAWAY), 1u);
 }
 
-TEST(HandlerHttp2, ResetOnAFinishedStreamIsOnlyAReset)
+TEST(MultiplexerHttp2, ResetOnAFinishedStreamIsOnlyAReset)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -730,7 +800,7 @@ TEST(HandlerHttp2, ResetOnAFinishedStreamIsOnlyAReset)
     EXPECT_EQ(frame::readBigEndian32(frames[0].payload.data()), std::to_underlying(STREAM_ERROR::STREAM_CLOSED));
 }
 
-TEST(HandlerHttp2, DataBiggerThanTheReceiveWindowIsAFlowControlError)
+TEST(MultiplexerHttp2, DataBiggerThanTheReceiveWindowIsAFlowControlError)
 {
     // SETTINGS_MAX_FRAME_SIZE 只约束本端出站分片。要注入超过默认 16 KiB 的
     // 入站帧，必须抬高本端的接收上限（配置 -> applyHttp2Config）。
@@ -756,7 +826,7 @@ TEST(HandlerHttp2, DataBiggerThanTheReceiveWindowIsAFlowControlError)
     EXPECT_EQ(goaways, 1u);
 }
 
-TEST(HandlerHttp2, WindowUpdateForTheConnectionGrowsTheSendWindow)
+TEST(MultiplexerHttp2, WindowUpdateForTheConnectionGrowsTheSendWindow)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -772,7 +842,7 @@ TEST(HandlerHttp2, WindowUpdateForTheConnectionGrowsTheSendWindow)
     EXPECT_EQ(mux.error, STREAM_ERROR::PROTOCOL_ERROR);
 }
 
-TEST(HandlerHttp2, PushPromiseIsAProtocolErrorOnAServer)
+TEST(MultiplexerHttp2, PushPromiseIsAProtocolErrorOnAServer)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -782,7 +852,7 @@ TEST(HandlerHttp2, PushPromiseIsAProtocolErrorOnAServer)
     EXPECT_NE(mux.why.find("PUSH_PROMISE"), std::string::npos);
 }
 
-TEST(HandlerHttp2, PriorityIsIgnoredAndLeavesTheConnectionAlone)
+TEST(MultiplexerHttp2, PriorityIsIgnoredAndLeavesTheConnectionAlone)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -794,7 +864,7 @@ TEST(HandlerHttp2, PriorityIsIgnoredAndLeavesTheConnectionAlone)
     EXPECT_TRUE(mux.opens.empty()); // 优先级提示帧不构成新流
 }
 
-TEST(HandlerHttp2, GoawayFromThePeerRefusesNewStreams)
+TEST(MultiplexerHttp2, GoawayFromThePeerRefusesNewStreams)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -815,7 +885,7 @@ TEST(HandlerHttp2, GoawayFromThePeerRefusesNewStreams)
     EXPECT_EQ(frame::readBigEndian32(frames[0].payload.data()), std::to_underlying(STREAM_ERROR::REFUSED_STREAM));
 }
 
-TEST(HandlerHttp2, ShortGoawayPayloadIsAProtocolError)
+TEST(MultiplexerHttp2, ShortGoawayPayloadIsAProtocolError)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -824,7 +894,7 @@ TEST(HandlerHttp2, ShortGoawayPayloadIsAProtocolError)
     EXPECT_EQ(mux.error, STREAM_ERROR::PROTOCOL_ERROR);
 }
 
-TEST(HandlerHttp2, MaxConcurrentStreamsBoundsTheStreamTable)
+TEST(MultiplexerHttp2, MaxConcurrentStreamsBoundsTheStreamTable)
 {
     ProbeMux mux;
     mux.setMaxConcurrentStreams(2);
@@ -847,7 +917,7 @@ TEST(HandlerHttp2, MaxConcurrentStreamsBoundsTheStreamTable)
     ASSERT_EQ(mux.opens.size(), 2u);
 }
 
-TEST(HandlerHttp2, AZeroStreamLimitIsClampedToOne)
+TEST(MultiplexerHttp2, AZeroStreamLimitIsClampedToOne)
 {
     ProbeMux mux;
     mux.setMaxConcurrentStreams(0);
@@ -855,7 +925,7 @@ TEST(HandlerHttp2, AZeroStreamLimitIsClampedToOne)
     EXPECT_EQ(mux.streamPoolCapacity(), 1u);
 }
 
-TEST(HandlerHttp2, AFrameSplitAcrossAppendsIsBufferedUntilWhole)
+TEST(MultiplexerHttp2, AFrameSplitAcrossAppendsIsBufferedUntilWhole)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -876,7 +946,7 @@ TEST(HandlerHttp2, AFrameSplitAcrossAppendsIsBufferedUntilWhole)
     EXPECT_EQ(mux.headers[0].second, kGetHeadersBlock);
 }
 
-TEST(HandlerHttp2, AFrameLongerThanTheCeilingEndsTheConnection)
+TEST(MultiplexerHttp2, AFrameLongerThanTheCeilingEndsTheConnection)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -889,7 +959,7 @@ TEST(HandlerHttp2, AFrameLongerThanTheCeilingEndsTheConnection)
     ASSERT_EQ(countOfType(frames, FRAME_TYPE::GOAWAY), 1u);
 }
 
-TEST(HandlerHttp2, ResetReturnsTheConnectionToAFreshState)
+TEST(MultiplexerHttp2, ResetReturnsTheConnectionToAFreshState)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -909,7 +979,7 @@ TEST(HandlerHttp2, ResetReturnsTheConnectionToAFreshState)
     EXPECT_EQ(frames[0].type, FRAME_TYPE::SETTINGS);
 }
 
-TEST(HandlerHttp2, PaddedDataHasItsPaddingRemovedBeforeTheHandlerSeesIt)
+TEST(MultiplexerHttp2, PaddedDataHasItsPaddingRemovedBeforeTheHandlerSeesIt)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -929,7 +999,7 @@ TEST(HandlerHttp2, PaddedDataHasItsPaddingRemovedBeforeTheHandlerSeesIt)
     EXPECT_EQ(frames[0].payload, "body");
 }
 
-TEST(HandlerHttp2, PaddingLongerThanThePayloadIsAProtocolError)
+TEST(MultiplexerHttp2, PaddingLongerThanThePayloadIsAProtocolError)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -943,7 +1013,7 @@ TEST(HandlerHttp2, PaddingLongerThanThePayloadIsAProtocolError)
     EXPECT_NE(mux.why.find("padding"), std::string::npos);
 }
 
-TEST(HandlerHttp2, WindowUpdateConnectionOverflowIsFlowControlError)
+TEST(MultiplexerHttp2, WindowUpdateConnectionOverflowIsFlowControlError)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -955,7 +1025,7 @@ TEST(HandlerHttp2, WindowUpdateConnectionOverflowIsFlowControlError)
     EXPECT_TRUE(mux.closeAfterResponse());
 }
 
-TEST(HandlerHttp2, WindowUpdateStreamOverflowIsReset)
+TEST(MultiplexerHttp2, WindowUpdateStreamOverflowIsReset)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -974,7 +1044,7 @@ TEST(HandlerHttp2, WindowUpdateStreamOverflowIsReset)
     EXPECT_EQ(mux.stream(1), nullptr); // 流发生流控错误后必须被关闭回收，防止槽位泄漏
 }
 
-TEST(HandlerHttp2, StreamWindowUpdateZeroIncrementResetsAndClosesStream)
+TEST(MultiplexerHttp2, StreamWindowUpdateZeroIncrementResetsAndClosesStream)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -994,7 +1064,7 @@ TEST(HandlerHttp2, StreamWindowUpdateZeroIncrementResetsAndClosesStream)
     EXPECT_EQ(mux.stream(1), nullptr); // 增量为 0 的流控错误同样必须关闭回收流槽位
 }
 
-TEST(HandlerHttp2, PriorityFrameWrongPayloadLengthSendsFrameSizeError)
+TEST(MultiplexerHttp2, PriorityFrameWrongPayloadLengthSendsFrameSizeError)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1010,7 +1080,7 @@ TEST(HandlerHttp2, PriorityFrameWrongPayloadLengthSendsFrameSizeError)
     EXPECT_EQ(frame::readBigEndian32(frames[0].payload.data()), std::to_underlying(STREAM_ERROR::FRAME_SIZE_ERROR));
 }
 
-TEST(HandlerHttp2, RstStreamOnIdleStreamIsProtocolError)
+TEST(MultiplexerHttp2, RstStreamOnIdleStreamIsProtocolError)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1022,7 +1092,7 @@ TEST(HandlerHttp2, RstStreamOnIdleStreamIsProtocolError)
     EXPECT_TRUE(mux.closeAfterResponse());
 }
 
-TEST(HandlerHttp2, SettingsInitialWindowSizeOverflowIsFlowControlError)
+TEST(MultiplexerHttp2, SettingsInitialWindowSizeOverflowIsFlowControlError)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1032,7 +1102,7 @@ TEST(HandlerHttp2, SettingsInitialWindowSizeOverflowIsFlowControlError)
     EXPECT_TRUE(mux.closeAfterResponse());
 }
 
-TEST(HandlerHttp2, SettingsInvalidMaxFrameSizeIsProtocolError)
+TEST(MultiplexerHttp2, SettingsInvalidMaxFrameSizeIsProtocolError)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1043,7 +1113,7 @@ TEST(HandlerHttp2, SettingsInvalidMaxFrameSizeIsProtocolError)
     EXPECT_TRUE(mux.closeAfterResponse());
 }
 
-TEST(HandlerHttp2, DataOnConnectionStreamIsProtocolError)
+TEST(MultiplexerHttp2, DataOnConnectionStreamIsProtocolError)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1053,7 +1123,7 @@ TEST(HandlerHttp2, DataOnConnectionStreamIsProtocolError)
     EXPECT_TRUE(mux.closeAfterResponse());
 }
 
-TEST(HandlerHttp2, PriorityOnConnectionStreamIsProtocolError)
+TEST(MultiplexerHttp2, PriorityOnConnectionStreamIsProtocolError)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1063,7 +1133,7 @@ TEST(HandlerHttp2, PriorityOnConnectionStreamIsProtocolError)
     EXPECT_TRUE(mux.closeAfterResponse());
 }
 
-TEST(HandlerHttp2, WindowUpdateOnIdleStreamIsProtocolError)
+TEST(MultiplexerHttp2, WindowUpdateOnIdleStreamIsProtocolError)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1075,7 +1145,7 @@ TEST(HandlerHttp2, WindowUpdateOnIdleStreamIsProtocolError)
     EXPECT_TRUE(mux.closeAfterResponse());
 }
 
-TEST(HandlerHttp2, UnexpectedContinuationFrameIsProtocolError)
+TEST(MultiplexerHttp2, UnexpectedContinuationFrameIsProtocolError)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1085,7 +1155,7 @@ TEST(HandlerHttp2, UnexpectedContinuationFrameIsProtocolError)
     EXPECT_TRUE(mux.closeAfterResponse());
 }
 
-TEST(HandlerHttp2, InitialWindowReductionPausesStreamUntilWindowUpdate)
+TEST(MultiplexerHttp2, InitialWindowReductionPausesStreamUntilWindowUpdate)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1114,7 +1184,7 @@ TEST(HandlerHttp2, InitialWindowReductionPausesStreamUntilWindowUpdate)
     EXPECT_EQ(frames[0].payload, "hello");
 }
 
-TEST(HandlerHttp2, StreamWithMultipleResponsesSendsAllPartsBeforeEndStream)
+TEST(MultiplexerHttp2, StreamWithMultipleResponsesSendsAllPartsBeforeEndStream)
 {
     TwoPartMux mux;
     mux.warmUp();
@@ -1140,7 +1210,7 @@ TEST(HandlerHttp2, StreamWithMultipleResponsesSendsAllPartsBeforeEndStream)
     EXPECT_TRUE(frames[2].payload.empty());
 }
 
-TEST(HandlerHttp2, SettingsInitialWindowDeltaOverflowIsFlowControlError)
+TEST(MultiplexerHttp2, SettingsInitialWindowDeltaOverflowIsFlowControlError)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1158,7 +1228,7 @@ TEST(HandlerHttp2, SettingsInitialWindowDeltaOverflowIsFlowControlError)
     EXPECT_TRUE(mux.closeAfterResponse());
 }
 
-TEST(HandlerHttp2, RapidResetFloodTriggersEnhanceYourCalm)
+TEST(MultiplexerHttp2, RapidResetFloodTriggersEnhanceYourCalm)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1178,7 +1248,7 @@ TEST(HandlerHttp2, RapidResetFloodTriggersEnhanceYourCalm)
     EXPECT_TRUE(mux.closeAfterResponse());
 }
 
-TEST(HandlerHttp2, PingFloodTriggersEnhanceYourCalm)
+TEST(MultiplexerHttp2, PingFloodTriggersEnhanceYourCalm)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1197,7 +1267,7 @@ TEST(HandlerHttp2, PingFloodTriggersEnhanceYourCalm)
     EXPECT_TRUE(mux.closeAfterResponse());
 }
 
-TEST(HandlerHttp2, HeadersAreAssembledAcrossContinuations)
+TEST(MultiplexerHttp2, HeadersAreAssembledAcrossContinuations)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1218,7 +1288,7 @@ TEST(HandlerHttp2, HeadersAreAssembledAcrossContinuations)
     EXPECT_EQ(mux.openStreams(), 1u);
 }
 
-TEST(HandlerHttp2, APriorityFlagSurvivesHeaderBlockFragmentation)
+TEST(MultiplexerHttp2, APriorityFlagSurvivesHeaderBlockFragmentation)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1233,7 +1303,7 @@ TEST(HandlerHttp2, APriorityFlagSurvivesHeaderBlockFragmentation)
     EXPECT_EQ(mux.headers[0].second, kGetHeadersBlock);
 }
 
-TEST(HandlerHttp2, AnInterleavedFrameEndsTheConnection)
+TEST(MultiplexerHttp2, AnInterleavedFrameEndsTheConnection)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1247,7 +1317,7 @@ TEST(HandlerHttp2, AnInterleavedFrameEndsTheConnection)
     EXPECT_NE(mux.why.find("fragmented header block"), std::string::npos);
 }
 
-TEST(HandlerHttp2, ContinuationOnAnotherStreamEndsTheConnection)
+TEST(MultiplexerHttp2, ContinuationOnAnotherStreamEndsTheConnection)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1258,7 +1328,7 @@ TEST(HandlerHttp2, ContinuationOnAnotherStreamEndsTheConnection)
     EXPECT_TRUE(mux.closeAfterResponse());
 }
 
-TEST(HandlerHttp2, ContinuationFloodTriggersEnhanceYourCalm)
+TEST(MultiplexerHttp2, ContinuationFloodTriggersEnhanceYourCalm)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1289,7 +1359,7 @@ namespace
     }
 } // namespace
 
-TEST(HandlerHttp2, AnOversizedFragmentedHeaderBlockResetsOnlyThatStream)
+TEST(MultiplexerHttp2, AnOversizedFragmentedHeaderBlockResetsOnlyThatStream)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1331,7 +1401,7 @@ TEST(HandlerHttp2, AnOversizedFragmentedHeaderBlockResetsOnlyThatStream)
     EXPECT_EQ(mux.openStreams(), 1u);
 }
 
-TEST(HandlerHttp2, ThePeerHeaderListLimitBoundsResponseHeaders)
+TEST(MultiplexerHttp2, ThePeerHeaderListLimitBoundsResponseHeaders)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1359,7 +1429,7 @@ TEST(HandlerHttp2, ThePeerHeaderListLimitBoundsResponseHeaders)
     EXPECT_EQ(mux.openStreams(), 0u);
 }
 
-TEST(HandlerHttp2, SettingsFloodTriggersEnhanceYourCalm)
+TEST(MultiplexerHttp2, SettingsFloodTriggersEnhanceYourCalm)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1376,7 +1446,7 @@ TEST(HandlerHttp2, SettingsFloodTriggersEnhanceYourCalm)
     EXPECT_TRUE(mux.closeAfterResponse());
 }
 
-TEST(HandlerHttp2, EmptyFrameFloodTriggersEnhanceYourCalm)
+TEST(MultiplexerHttp2, EmptyFrameFloodTriggersEnhanceYourCalm)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1396,7 +1466,7 @@ TEST(HandlerHttp2, EmptyFrameFloodTriggersEnhanceYourCalm)
     EXPECT_TRUE(mux.closeAfterResponse());
 }
 
-TEST(HandlerHttp2, WindowUpdateFloodTriggersEnhanceYourCalm)
+TEST(MultiplexerHttp2, WindowUpdateFloodTriggersEnhanceYourCalm)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1416,7 +1486,7 @@ TEST(HandlerHttp2, WindowUpdateFloodTriggersEnhanceYourCalm)
     EXPECT_TRUE(mux.closeAfterResponse());
 }
 
-TEST(HandlerHttp2, PriorityFloodTriggersEnhanceYourCalm)
+TEST(MultiplexerHttp2, PriorityFloodTriggersEnhanceYourCalm)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1433,7 +1503,7 @@ TEST(HandlerHttp2, PriorityFloodTriggersEnhanceYourCalm)
     EXPECT_TRUE(mux.closeAfterResponse());
 }
 
-TEST(HandlerHttp2, PaddedDataDeductsEntirePayloadFromWindow)
+TEST(MultiplexerHttp2, PaddedDataDeductsEntirePayloadFromWindow)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1456,7 +1526,7 @@ TEST(HandlerHttp2, PaddedDataDeductsEntirePayloadFromWindow)
     EXPECT_EQ(streamWinBefore - mux.stream(1)->recvWindow, 15u);
 }
 
-TEST(HandlerHttp2, GoawayClosesStreamsAboveLastStreamId)
+TEST(MultiplexerHttp2, GoawayClosesStreamsAboveLastStreamId)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1497,11 +1567,11 @@ public:
     }
 };
 
-class BigReplyMux : public HandlerHttp2<BigReplyHandler>
+class BigReplyMux : public MultiplexerHttp2<BigReplyHandler>
 {
 public:
-    using HandlerHttp2<BigReplyHandler>::connRecvWindow_;
-    using HandlerHttp2<BigReplyHandler>::stream;
+    using MultiplexerHttp2<BigReplyHandler>::connRecvWindow_;
+    using MultiplexerHttp2<BigReplyHandler>::stream;
 
     std::optional<STREAM_ERROR> error;
     std::string why;
@@ -1554,7 +1624,7 @@ public:
     }
 };
 
-TEST(HandlerHttp2, SlowReaderPausesStreamLevelWindowCredit)
+TEST(MultiplexerHttp2, SlowReaderPausesStreamLevelWindowCredit)
 {
     // 本端接收上限抬到 1 MiB：测试注入 40 KiB 的 DATA 帧，超过默认 16 KiB
     // 会被（正确地）判为超长帧。对端 SETTINGS 只影响本端出站分片。
@@ -1610,7 +1680,7 @@ TEST(HandlerHttp2, SlowReaderPausesStreamLevelWindowCredit)
     EXPECT_EQ(mux.error, STREAM_ERROR::FLOW_CONTROL_ERROR);
 }
 
-TEST(HandlerHttp2, DrainingOutboundRestoresPausedStreamWindow)
+TEST(MultiplexerHttp2, DrainingOutboundRestoresPausedStreamWindow)
 {
     // 本端接收上限抬到 1 MiB：测试注入 40 KiB 的 DATA 帧，超过默认 16 KiB
     // 会被（正确地）判为超长帧。对端 SETTINGS 只影响本端出站分片。
@@ -1667,9 +1737,9 @@ TEST(HandlerHttp2, DrainingOutboundRestoresPausedStreamWindow)
     EXPECT_EQ(mux.stream(1)->recvWindow, http2::mux::kInitialWindowSize);
 }
 
-TEST(HandlerHttp2, LifecycleAndFd)
+TEST(MultiplexerHttp2, LifecycleAndFd)
 {
-    HandlerHttp2 mux;
+    MultiplexerHttp2 mux;
     EXPECT_EQ(mux.fd(), -1);
 
     mux.onConnect(55);
@@ -1679,7 +1749,7 @@ TEST(HandlerHttp2, LifecycleAndFd)
     EXPECT_EQ(mux.fd(), -1);
 }
 
-TEST(HandlerHttp2, SendHeadersDataAndResponse)
+TEST(MultiplexerHttp2, SendHeadersDataAndResponse)
 {
     TwoPartMux mux;
     mux.warmUp();
@@ -1734,7 +1804,7 @@ TEST(HandlerHttp2, SendHeadersDataAndResponse)
     EXPECT_FALSE(mux.sendData(99, "d", false));
 }
 
-TEST(HandlerHttp2, DeferredResponseUsesExistingStreamUntilFinish)
+TEST(MultiplexerHttp2, DeferredResponseUsesExistingStreamUntilFinish)
 {
     ProbeMux mux;
     http::ResponseSink deferred;
@@ -1762,7 +1832,7 @@ TEST(HandlerHttp2, DeferredResponseUsesExistingStreamUntilFinish)
     EXPECT_EQ(mux.openStreams(), 0u);
 }
 
-TEST(HandlerHttp2, ConfiguredInitialWindowIsAdvertisedAndApplied)
+TEST(MultiplexerHttp2, ConfiguredInitialWindowIsAdvertisedAndApplied)
 {
     // initialWindowSize 不是"配了就算"：它必须同时出现在 SETTINGS 里、
     // 真正提升 connection 级接收窗口、并成为新流的接收窗口初值。
@@ -1816,7 +1886,7 @@ TEST(HandlerHttp2, ConfiguredInitialWindowIsAdvertisedAndApplied)
     mynet::publishMynetConfig(saved);
 }
 
-TEST(HandlerHttp2, ConfiguredInitialWindowDoesNotInflateTheSendWindow)
+TEST(MultiplexerHttp2, ConfiguredInitialWindowDoesNotInflateTheSendWindow)
 {
     // connSendWindow_ 是对端给我们的额度，connection 级只受 WINDOW_UPDATE 影响。
     // 用本端接收配置去初始化它，会让服务器越过对端窗口直接触发 FLOW_CONTROL_ERROR。
@@ -1834,7 +1904,7 @@ TEST(HandlerHttp2, ConfiguredInitialWindowDoesNotInflateTheSendWindow)
     mynet::publishMynetConfig(saved);
 }
 
-TEST(HandlerHttp2, SmallInitialWindowDoesNotShrinkConnectionLevelCredit)
+TEST(MultiplexerHttp2, SmallInitialWindowDoesNotShrinkConnectionLevelCredit)
 {
     // connection 级窗口在 RFC 9113 里无法被"缩小"：对端始终以 65535 起算，
     // SETTINGS_INITIAL_WINDOW_SIZE 只作用于 stream 级。若本端把连接级记账值
@@ -1882,7 +1952,7 @@ TEST(HandlerHttp2, SmallInitialWindowDoesNotShrinkConnectionLevelCredit)
     mynet::publishMynetConfig(saved);
 }
 
-TEST(HandlerHttp2, SmallInitialWindowDoesNotRejectCompliantPeerDataFrames)
+TEST(MultiplexerHttp2, SmallInitialWindowDoesNotRejectCompliantPeerDataFrames)
 {
     // SETTINGS_INITIAL_WINDOW_SIZE 可以调小，但只在对端**收到并处理我们的 SETTINGS**
     // 之后生效。在此之前对端仍按协议默认 65535 发送；若本地流级窗口一开始就是
@@ -1922,7 +1992,7 @@ namespace
         void handle() noexcept {}
     };
 
-    class EchoMux : public HandlerHttp2<QuietStream>
+    class EchoMux : public MultiplexerHttp2<QuietStream>
     {
     public:
         std::optional<STREAM_ERROR> error;
@@ -1976,7 +2046,7 @@ namespace
     };
 } // namespace
 
-TEST(HandlerHttp2, ARealClientRequestGetsAnHttp2Response)
+TEST(MultiplexerHttp2, ARealClientRequestGetsAnHttp2Response)
 {
     EchoMux mux;
 
@@ -2028,7 +2098,7 @@ TEST(HandlerHttp2, ARealClientRequestGetsAnHttp2Response)
     EXPECT_EQ(mux.openStreams(), 0u);
 }
 
-TEST(HandlerHttp2, PrefaceIsValidatedAndMayArriveInPieces)
+TEST(MultiplexerHttp2, PrefaceIsValidatedAndMayArriveInPieces)
 {
     EchoMux mux;
     // 分两段到达的前言：仍未收齐时既不解帧也不报错
@@ -2044,7 +2114,7 @@ TEST(HandlerHttp2, PrefaceIsValidatedAndMayArriveInPieces)
     EXPECT_FALSE(mux.error.has_value());
 }
 
-TEST(HandlerHttp2, AMalformedPrefaceEndsTheConnection)
+TEST(MultiplexerHttp2, AMalformedPrefaceEndsTheConnection)
 {
     EchoMux mux;
     std::string wire("PRI * HTTP/1.1\r\n\r\nSM\r\n\r\n", 24);
@@ -2055,7 +2125,7 @@ TEST(HandlerHttp2, AMalformedPrefaceEndsTheConnection)
 
 // ---- 复核回归：每流缓冲上限 / 小窗口回补 / 窗口更新进展 / 连接复用状态 ----
 
-TEST(HandlerHttp2, OversizedStreamRequestBodyIsRefused)
+TEST(MultiplexerHttp2, OversizedStreamRequestBodyIsRefused)
 {
     // connection.maxRequestBytes 只管连接级 handler；HTTP/2 的请求体驻留在
     // per-stream handler 里，必须由多路复用器显式拦截，否则单个上传可吃满内存。
@@ -2081,11 +2151,11 @@ TEST(HandlerHttp2, OversizedStreamRequestBodyIsRefused)
     EXPECT_EQ(mux.openStreams(), 0u);
 }
 
-class BufferedProbeMux : public HandlerHttp2<QuietStream>
+class BufferedProbeMux : public MultiplexerHttp2<QuietStream>
 {
 public:
-    using HandlerHttp2<QuietStream>::stream;
-    using HandlerHttp2<QuietStream>::connRecvWindow_;
+    using MultiplexerHttp2<QuietStream>::stream;
+    using MultiplexerHttp2<QuietStream>::connRecvWindow_;
 
     void push(const Frame &frame)
     {
@@ -2119,13 +2189,13 @@ public:
 
     void warmUp()
     {
-        this->appendRequest(HandlerHttp2<QuietStream>::kClientPreface);
+        this->appendRequest(MultiplexerHttp2<QuietStream>::kClientPreface);
         this->handle();
         [[maybe_unused]] auto _ = takeFrames();
     }
 };
 
-TEST(HandlerHttp2, AggregateStreamRequestBodyLimitIsEnforced)
+TEST(MultiplexerHttp2, AggregateStreamRequestBodyLimitIsEnforced)
 {
     // 验证连接级聚合上限：即使单流未达到 maxRequestBytes，多流并发累积
     // 超过连接级总配额时，超出预算的流将被 ENHANCE_YOUR_CALM 拒绝，
@@ -2167,7 +2237,7 @@ TEST(HandlerHttp2, AggregateStreamRequestBodyLimitIsEnforced)
     mynet::publishMynetConfig(saved);
 }
 
-TEST(HandlerHttp2, SetMaxRequestBytesHotReloadPropagatesToStreams)
+TEST(MultiplexerHttp2, SetMaxRequestBytesHotReloadPropagatesToStreams)
 {
     // 验证配置热更与动态 setMaxRequestBytes 能穿透到每流处理器与聚合判定：
     // 对象池构造时是 4 MiB 默认值，动态设置为 1024 后，新开流与当前连接立即受新限约束。
@@ -2192,7 +2262,7 @@ TEST(HandlerHttp2, SetMaxRequestBytesHotReloadPropagatesToStreams)
     EXPECT_EQ(mux.openStreams(), 0u);
 }
 
-TEST(HandlerHttp2, SmallAdvertisedWindowStillGrantsCredit)
+TEST(MultiplexerHttp2, SmallAdvertisedWindowStillGrantsCredit)
 {
     // 宣告 16 KiB 时，对端发满 16 KiB 后本端必须回补：若回补阈值仍按本地
     // 记账基准 65535 的一半计算，窗口会停在 49151 且永不再涨，上传直接挂死。
@@ -2237,7 +2307,7 @@ public:
     }
 };
 
-class LargeReplyMux : public HandlerHttp2<LargeReplyHandler>
+class LargeReplyMux : public MultiplexerHttp2<LargeReplyHandler>
 {
 public:
     std::optional<STREAM_ERROR> error;
@@ -2283,7 +2353,7 @@ public:
     }
 };
 
-TEST(HandlerHttp2, WindowUpdatesThatMakeProgressAreNotAFlood)
+TEST(MultiplexerHttp2, WindowUpdatesThatMakeProgressAreNotAFlood)
 {
     // 真实下载里对端每补一次信用，服务端就推进一次发送。这类 WINDOW_UPDATE
     // 连续出现数百次是正常的；把"连续帧数"当洪水判据会在约 1.6 MB 处误杀连接。
@@ -2309,7 +2379,7 @@ TEST(HandlerHttp2, WindowUpdatesThatMakeProgressAreNotAFlood)
     EXPECT_FALSE(mux.error.has_value()) << "window updates that advance the response are not a flood";
 }
 
-TEST(HandlerHttp2, ResetDropsThePeerInitialSendWindow)
+TEST(MultiplexerHttp2, ResetDropsThePeerInitialSendWindow)
 {
     // 连接对象来自对象池，会跨连接复用：reset() 漏复位 initialSendWindow_
     // 会让新连接的流沿用上一条连接对端宣告的初始窗口。
@@ -2330,7 +2400,7 @@ TEST(HandlerHttp2, ResetDropsThePeerInitialSendWindow)
     EXPECT_EQ(mux.stream(1)->sendWindow, http2::mux::kInitialWindowSize);
 }
 
-TEST(HandlerHttp2, LargeResponseResumesAfterTheResponseQueueDrains)
+TEST(MultiplexerHttp2, LargeResponseResumesAfterTheResponseQueueDrains)
 {
     // 响应 2 MiB 远超响应队列容量（64 项 × 16 KiB）。多路复用器在队列压满时停泵，
     // 必须能在连接层搬空队列后继续，否则客户端只会收到约 1 MiB 就永久停住。
@@ -2370,7 +2440,7 @@ TEST(HandlerHttp2, LargeResponseResumesAfterTheResponseQueueDrains)
     EXPECT_TRUE(ended) << "the terminal DATA frame must not be stranded in the outbound scratch";
 }
 
-TEST(HandlerHttp2, ManySmallContinuationFragmentsAreAccepted)
+TEST(MultiplexerHttp2, ManySmallContinuationFragmentsAreAccepted)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -2405,7 +2475,7 @@ TEST(HandlerHttp2, ManySmallContinuationFragmentsAreAccepted)
     EXPECT_EQ(mux.headers[0].second, block);
 }
 
-TEST(HandlerHttp2, ARefusedFragmentedHeadersDoesNotBreakTheConnection)
+TEST(MultiplexerHttp2, ARefusedFragmentedHeadersDoesNotBreakTheConnection)
 {
     ProbeMux mux;
     mux.setMaxConcurrentStreams(1);
@@ -2434,7 +2504,7 @@ TEST(HandlerHttp2, ARefusedFragmentedHeadersDoesNotBreakTheConnection)
     EXPECT_EQ(mux.openStreams(), 1u); // 流 1 不受影响
 }
 
-TEST(HandlerHttp2, InFlightFramesAfterARefusedStreamDoNotEndTheConnection)
+TEST(MultiplexerHttp2, InFlightFramesAfterARefusedStreamDoNotEndTheConnection)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -2483,7 +2553,7 @@ TEST(HandlerHttp2, InFlightFramesAfterARefusedStreamDoNotEndTheConnection)
     EXPECT_EQ(mux.openStreams(), 1u);
 }
 
-TEST(HandlerHttp2, HeadersOnAClosedStreamIsAProtocolError)
+TEST(MultiplexerHttp2, HeadersOnAClosedStreamIsAProtocolError)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -2500,7 +2570,7 @@ TEST(HandlerHttp2, HeadersOnAClosedStreamIsAProtocolError)
     EXPECT_NE(mux.why.find("does not increase"), std::string::npos);
 }
 
-TEST(HandlerHttp2, ASecondHeadersMustEndTheStreamAsTrailers)
+TEST(MultiplexerHttp2, ASecondHeadersMustEndTheStreamAsTrailers)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -2515,9 +2585,9 @@ TEST(HandlerHttp2, ASecondHeadersMustEndTheStreamAsTrailers)
     EXPECT_NE(mux.why.find("second HEADERS"), std::string::npos);
 }
 
-TEST(HandlerHttp2, TrailersEndTheStreamWithoutLookingLikeASecondRequest)
+TEST(MultiplexerHttp2, TrailersEndTheStreamWithoutLookingLikeASecondRequest)
 {
-    class TrailerMux : public HandlerHttp2<Handler>
+    class TrailerMux : public MultiplexerHttp2<Handler>
     {
     public:
         size_t requests = 0;

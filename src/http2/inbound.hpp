@@ -4,8 +4,10 @@
 #include "../handler.hpp"
 #include "../http/common.hpp"
 #include "frame.hpp"
-#include "handler.hpp"
 #include "hpack.hpp"
+#include "multiplexer.hpp"
+#include "parser.hpp"
+#include "serializer.hpp"
 #include <cstdint>
 #include <functional>
 #include <string_view>
@@ -15,79 +17,102 @@
 namespace mynet::handler
 {
 
-/**
- * @brief 普通 HTTP/2 入站服务器处理器。
- *
- * 连接级多路复用实现位于 http2::HandlerHttp2；此类型与 HTTP/1 入站处理器保持一致的入口。
- */
-class HandlerInboundHttp2 : public http2::HandlerHttp2<>
-{
-public:
-    using RequestHandler = http2::HandlerHttp2<>::RequestCallback;
-
-    HandlerInboundHttp2() noexcept = default;
-    explicit HandlerInboundHttp2(RequestHandler requestHandler)
-    {
-        setRequestHandler(std::move(requestHandler));
-    }
-};
-
-/**
-     * @brief HTTP/2 代理协议服务端入站状态机处理器 (HTTP/2 Proxy Inbound)
+    /**
+     * @brief 统一 HTTP/2 入站处理器（复用 http2::MultiplexerHttp2 多路复用器与 Http2Parser/Http2Serializer）。
      *
-     * 接收客户端的 HTTP/2 连接前言与 SETTINGS 帧，并解析 Stream 上的 :method=CONNECT 请求，
-     * 提取目标 ProxyAddress，完成鉴权与 200 响应后进入 STREAMING 状态。
+     * 同时支持：
+     * - 代理 CONNECT 模式（配置 authenticator 或未设置 requestHandler 时，提取目标地址并进入 STREAMING）；
+     * - 普通 HTTP/2 服务端模式（通过 setRequestHandler 派发多路复用请求）。
      */
-    class HandlerInboundHttp2Proxy : public HandlerInbound
+    class HandlerInboundHttp2 : public http2::MultiplexerHttp2<>
     {
     public:
+        using RequestHandler = http2::MultiplexerHttp2<>::RequestCallback;
         using AuthCallback = std::function<bool(std::string_view user, std::string_view pass)>;
+
         [[nodiscard]] bool canSplice() const noexcept override { return false; }
 
     private:
-        enum class Step : uint8_t
+        enum class ProxyStep : uint8_t
         {
             PREFACE,
             FRAMES,
             STREAMING,
             ERROR
         };
-        Step step_{Step::PREFACE};
+
         AuthCallback authCallback_{nullptr};
+        bool serverMode_{false};
+        ProxyStep proxyStep_{ProxyStep::PREFACE};
+        http2::Http2Parser proxyParser_{};
         uint32_t activeStreamId_{1};
 
     public:
-        HandlerInboundHttp2Proxy() noexcept = default;
-        ~HandlerInboundHttp2Proxy() noexcept override = default;
+        HandlerInboundHttp2() noexcept = default;
+        explicit HandlerInboundHttp2(RequestHandler requestHandler)
+            : serverMode_(true)
+        {
+            http2::MultiplexerHttp2<>::setRequestHandler(std::move(requestHandler));
+        }
+
+        void setRequestHandler(RequestHandler requestHandler)
+        {
+            serverMode_ = static_cast<bool>(requestHandler);
+            http2::MultiplexerHttp2<>::setRequestHandler(std::move(requestHandler));
+        }
 
         void setAuthenticator(AuthCallback cb) noexcept { authCallback_ = std::move(cb); }
 
         void reset() noexcept override
         {
-            HandlerInbound::reset();
-            step_ = Step::PREFACE;
+            http2::MultiplexerHttp2<>::reset();
+            proxyStep_ = ProxyStep::PREFACE;
+            proxyParser_.reset();
             activeStreamId_ = 1;
         }
 
         void handle() override
         {
-            switch (step_)
+            if (serverMode_)
             {
-            case Step::PREFACE:
+                http2::MultiplexerHttp2<>::handle();
+                return;
+            }
+            handleProxy();
+        }
+
+    private:
+        void sendProxyResponse(uint32_t streamId, int statusCode,
+                               std::vector<http::Header> extraHeaders = {})
+        {
+            std::string resp;
+            http::Response response;
+            response.statusCode = statusCode;
+            response.headers = std::move(extraHeaders);
+            std::string enc = http2::HpackEncoder::encode(http::responseToHeaderBlock(response));
+            http2::Http2Serializer<http::HTTP_MODE::RESPONSE>::appendHeaderBlock(
+                resp, streamId, enc, false, frame::kDefaultMaxFrameSize);
+            [[maybe_unused]] auto _ = pushResponse(std::move(resp));
+        }
+
+        void handleProxy()
+        {
+            switch (proxyStep_)
             {
-                if (requestBytes() < 24)
+            case ProxyStep::PREFACE:
+            {
+                auto pref = proxyParser_.consumePreface(requestBuffer_);
+                if (!pref)
                 {
-                    return;
-                }
-                std::string_view preface(requestBegin(), 24);
-                if (preface != "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
-                {
-                    onParseError("HandlerInboundHttp2Proxy: invalid client preface");
-                    step_ = Step::ERROR;
+                    onParseError("HandlerInboundHttp2: invalid client preface");
+                    proxyStep_ = ProxyStep::ERROR;
                     setStage(InboundStage::ERROR);
                     return;
                 }
-                requestConsume(24);
+                if (!*pref)
+                {
+                    return;
+                }
 
                 std::string srvSettings;
                 appendFrame(srvSettings, FrameView{.streamId = 0,
@@ -95,19 +120,18 @@ public:
                                                    .flags = 0,
                                                    .payload = ""});
                 [[maybe_unused]] auto _ = pushResponse(std::move(srvSettings));
-                step_ = Step::FRAMES;
+                proxyStep_ = ProxyStep::FRAMES;
                 [[fallthrough]];
             }
-            case Step::FRAMES:
+            case ProxyStep::FRAMES:
             {
-                FrameDecoder parser;
                 while (requestBytes() >= frame::kHeaderBytes)
                 {
-                    auto frameRes = parser.nextView(requestBuffer_);
+                    auto frameRes = proxyParser_.nextFrame(requestBuffer_);
                     if (!frameRes.has_value())
                     {
-                        onParseError("HandlerInboundHttp2Proxy: frame error");
-                        step_ = Step::ERROR;
+                        onParseError("HandlerInboundHttp2: frame error");
+                        proxyStep_ = ProxyStep::ERROR;
                         setStage(InboundStage::ERROR);
                         return;
                     }
@@ -136,8 +160,8 @@ public:
                         auto decRes = decoder.decode(f.payload);
                         if (!decRes.has_value())
                         {
-                            onParseError("HandlerInboundHttp2Proxy: HPACK decode error");
-                            step_ = Step::ERROR;
+                            onParseError("HandlerInboundHttp2: HPACK decode error");
+                            proxyStep_ = ProxyStep::ERROR;
                             setStage(InboundStage::ERROR);
                             return;
                         }
@@ -146,16 +170,8 @@ public:
 
                         if (request.method != "CONNECT" || request.authority.empty())
                         {
-                            std::string resp;
-                            http::Response response;
-                            response.statusCode = 405;
-                            std::string enc = http2::HpackEncoder::encode(http::responseToHeaderBlock(response));
-                            appendFrame(resp, FrameView{.streamId = activeStreamId_,
-                                                        .type = FRAME_TYPE::HEADERS,
-                                                        .flags = FrameFlags::kEndHeaders,
-                                                        .payload = enc});
-                            [[maybe_unused]] auto _ = pushResponse(std::move(resp));
-                            step_ = Step::ERROR;
+                            sendProxyResponse(activeStreamId_, 405);
+                            proxyStep_ = ProxyStep::ERROR;
                             setStage(InboundStage::ERROR);
                             return;
                         }
@@ -179,17 +195,9 @@ public:
                             }
                             if (!authorized)
                             {
-                                std::string resp;
-                                http::Response response;
-                                response.statusCode = 407;
-                                response.headers.push_back({"proxy-authenticate", "Basic realm=\"mynet-h2\""});
-                                std::string enc = http2::HpackEncoder::encode(http::responseToHeaderBlock(response));
-                                appendFrame(resp, FrameView{.streamId = activeStreamId_,
-                                                            .type = FRAME_TYPE::HEADERS,
-                                                            .flags = FrameFlags::kEndHeaders,
-                                                            .payload = enc});
-                                [[maybe_unused]] auto _ = pushResponse(std::move(resp));
-                                step_ = Step::ERROR;
+                                sendProxyResponse(activeStreamId_, 407,
+                                                  {{"proxy-authenticate", "Basic realm=\"mynet-h2\""}});
+                                proxyStep_ = ProxyStep::ERROR;
                                 setStage(InboundStage::ERROR);
                                 return;
                             }
@@ -198,34 +206,24 @@ public:
                         auto parsed = Address::parseHostPort(request.authority, 443);
                         if (!parsed.has_value())
                         {
-                            onParseError("HandlerInboundHttp2Proxy: malformed authority");
-                            step_ = Step::ERROR;
+                            onParseError("HandlerInboundHttp2: malformed authority");
+                            proxyStep_ = ProxyStep::ERROR;
                             setStage(InboundStage::ERROR);
                             return;
                         }
 
                         setTarget(*parsed);
                         setCommand(http::proxy::kCmdConnect);
-
-                        std::string resp;
-                        http::Response response;
-                        response.statusCode = 200;
-                        std::string enc = http2::HpackEncoder::encode(http::responseToHeaderBlock(response));
-                        appendFrame(resp, FrameView{.streamId = activeStreamId_,
-                                                    .type = FRAME_TYPE::HEADERS,
-                                                    .flags = FrameFlags::kEndHeaders,
-                                                    .payload = enc});
-                        [[maybe_unused]] auto _ = pushResponse(std::move(resp));
-
-                        step_ = Step::STREAMING;
+                        sendProxyResponse(activeStreamId_, 200);
+                        proxyStep_ = ProxyStep::STREAMING;
                         setStage(InboundStage::STREAMING);
                         return;
                     }
                 }
                 break;
             }
-            case Step::STREAMING:
-            case Step::ERROR:
+            case ProxyStep::STREAMING:
+            case ProxyStep::ERROR:
                 break;
             }
         }

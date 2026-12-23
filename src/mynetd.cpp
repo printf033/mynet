@@ -84,7 +84,7 @@ namespace
     {
         std::cout << "Usage: " << progName << " [options]\n\n"
                   << "Options:\n"
-                  << "  -c, --config <file>     Path to configuration file (default: config/config.lua)\n"
+                  << "  -c, --config <file>     Path to configuration file (default: config.lua)\n"
                   << "  -t, --test              Test configuration file syntax and core topology validity, then exit\n"
                   << "  -v, --version           Display kernel version, build parameters and capabilities\n"
                   << "  -h, --help              Display this help message\n"
@@ -263,7 +263,7 @@ int main(int argc, char *argv[])
         }
     }
 
-    std::string configPath = "config/config.lua";
+    std::string configPath = "config.lua";
     std::string throneSocket = mynet::throne::ThroneIpcService<>::getSocketPathFromEnv();
     bool testConfigOnly = false;
     bool runDaemon = false;
@@ -346,13 +346,13 @@ int main(int argc, char *argv[])
     // 3. 独立模式运行：加载 Lua 配置文件
     if (::access(configPath.c_str(), R_OK) != 0)
     {
-        if (::access("config/config.lua", R_OK) == 0)
+        if (::access("config.lua", R_OK) == 0)
         {
-            configPath = "config/config.lua";
+            configPath = "config.lua";
         }
-        else if (::access("../config/config.lua", R_OK) == 0)
+        else if (::access("../config.lua", R_OK) == 0)
         {
-            configPath = "../config/config.lua";
+            configPath = "../config.lua";
         }
         else
         {

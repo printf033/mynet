@@ -318,6 +318,44 @@ namespace mynet
                     {
                         openaiAcc->setModels({inCfg.username});
                     }
+                    if (inCfg.transport.alpnProtocols.find("h2") != std::string::npos)
+                    {
+                        openaiAcc->useHttpInbound<handler::HandlerInboundHttp2>();
+                        if (openaiAcc->apiKey().empty() && agentGroup_ != nullptr)
+                        {
+                            if (auto def = agentGroup_->defaultRuntime(); def != nullptr && !def->apiKey.empty())
+                            {
+                                openaiAcc->setApiKey(def->apiKey);
+                            }
+                        }
+                        const std::string tagForCb = inCfg.tag;
+                        openaiAcc->setModelsProvider(
+                            [this]() -> std::vector<std::string>
+                            {
+                                return (agentGroup_ != nullptr && agentGroup_->enabled()) ? agentGroup_->listModelIds()
+                                                                                          : std::vector<std::string>{};
+                            });
+                        openaiAcc->setContextWindowProvider(
+                            [this](std::string_view model) -> size_t
+                            { return (agentGroup_ != nullptr) ? agentGroup_->modelContextWindow(model) : 0; });
+                        openaiAcc->setOnChatRequest(
+                            [this, tagForCb](const openai::ChatCompletionRequest &req, handler::OpenAiResponseSink sink)
+                            {
+                                if (agentGroup_ != nullptr && agentGroup_->canHandleRequest(tagForCb, req.model))
+                                {
+                                    {
+                                        std::lock_guard<std::mutex> lock(mutex_);
+                                        syncAgentBindingsLocked();
+                                    }
+                                    agentGroup_->handleOpenAiRequest(tagForCb, req, std::move(sink));
+                                    return;
+                                }
+                                sink.sendJson(503, "Service Unavailable",
+                                              openai::renderErrorJson("no active agent or route available",
+                                                                      "service_unavailable"),
+                                              true);
+                            });
+                    }
                     acc = std::move(openaiAcc);
                 }
                 else if (inCfg.protocol == "datagram" || inCfg.protocol == "udp")
@@ -1549,6 +1587,52 @@ namespace mynet
                                                               true);
                                             });
                                     }
+                                    else if (auto *openAiAcc = dynamic_cast<AcceptorOpenAi *>(acc.get());
+                                             openAiAcc != nullptr && !openAiAcc->hasChatCallback())
+                                    {
+                                        if (openAiAcc->apiKey().empty() && agentGroup_ != nullptr)
+                                        {
+                                            if (auto def = agentGroup_->defaultRuntime();
+                                                def != nullptr && !def->apiKey.empty())
+                                            {
+                                                openAiAcc->setApiKey(def->apiKey);
+                                            }
+                                        }
+                                        openAiAcc->setModelsProvider(
+                                            [this]() -> std::vector<std::string>
+                                            {
+                                                return (agentGroup_ != nullptr && agentGroup_->enabled())
+                                                           ? agentGroup_->listModelIds()
+                                                           : std::vector<std::string>{};
+                                            });
+                                        openAiAcc->setContextWindowProvider(
+                                            [this](std::string_view model) -> size_t
+                                            {
+                                                return (agentGroup_ != nullptr)
+                                                           ? agentGroup_->modelContextWindow(model)
+                                                           : 0;
+                                            });
+                                        openAiAcc->setOnChatRequest(
+                                            [this, inboundTag](const openai::ChatCompletionRequest &req,
+                                                               handler::OpenAiResponseSink sink)
+                                            {
+                                                if (agentGroup_ != nullptr &&
+                                                    agentGroup_->canHandleRequest(inboundTag, req.model))
+                                                {
+                                                    {
+                                                        std::lock_guard<std::mutex> lock(mutex_);
+                                                        syncAgentBindingsLocked();
+                                                    }
+                                                    agentGroup_->handleOpenAiRequest(inboundTag, req, std::move(sink));
+                                                    return;
+                                                }
+                                                sink.sendJson(503, "Service Unavailable",
+                                                              openai::renderErrorJson(
+                                                                  "no active agent or route available",
+                                                                  "service_unavailable"),
+                                                              true);
+                                            });
+                                    }
                                 }
 
                                 if (!engine_.adoptConnection(conn))
@@ -1573,36 +1657,133 @@ namespace mynet
             }
             handler::HandlerOutboundHttp::ClientLoopHooks hooks =
                 handler::HandlerOutboundHttp::makeClientLoopHooks(engine_);
-            hooks.routeAndDial = [this](const Address &target, int &outFd, sockaddr_in &outPeer,
-                                        std::string &errOut) -> bool
+            hooks.routeAndDialTunnel = [this](const Address &target, std::string_view outboundOverride,
+                                              std::string_view inboundTag,
+                                              handler::HandlerOutboundHttp::RoutedDialResult &outRes,
+                                              std::string &errOut) -> bool
             {
-                if (router_ != nullptr)
+                std::string_view chosenTag = outboundOverride;
+                if (chosenTag.empty() || chosenTag == "router")
                 {
-                    RouteContext ctx;
-                    ctx.network = NetworkType::TCP;
-                    ctx.inboundTag = "agent";
-                    ctx.target = target;
-                    if (target.type == AddressType::DOMAIN)
+                    if (router_ != nullptr)
                     {
-                        ctx.sniffedDomain = target.host;
+                        RouteContext ctx;
+                        ctx.network = NetworkType::TCP;
+                        ctx.inboundTag = inboundTag.empty() ? std::string_view("agent") : inboundTag;
+                        ctx.target = target;
+                        if (target.type == AddressType::DOMAIN)
+                        {
+                            ctx.sniffedDomain = target.host;
+                        }
+                        chosenTag = router_->match(ctx);
                     }
-                    if (router_->match(ctx) == "block")
+                    else
                     {
-                        errOut = "blocked by Core Router policy";
-                        return false;
+                        chosenTag = "direct";
                     }
                 }
-                DialerDirect directDialer("agent-direct");
-                auto res = (target.type == AddressType::IPV4 && target.ipv4_.s_addr != 0)
-                               ? directDialer.dialTcp(*target.toSockAddrIn())
-                               : directDialer.dialTcp(target.host, target.port);
-                if (!res)
+
+                if (chosenTag == "block")
                 {
-                    errOut = "cannot connect to " + target.toString();
+                    errOut = (outboundOverride == "block") ? "blocked by agent outbound policy"
+                                                           : "blocked by Core Router policy";
                     return false;
                 }
-                outFd = res->fd;
-                outPeer = res->peerAddr;
+
+                if (chosenTag.empty() || chosenTag == "direct")
+                {
+                    auto directDl = (dialerManager_ != nullptr) ? dialerManager_->get("direct") : nullptr;
+                    DialerDirect fallbackDirect("agent-direct");
+                    auto res = directDl != nullptr
+                                   ? ((target.type == AddressType::IPV4 && target.ipv4_.s_addr != 0)
+                                          ? directDl->dialTcp(*target.toSockAddrIn())
+                                          : directDl->dialTcp(target.host, target.port))
+                                   : ((target.type == AddressType::IPV4 && target.ipv4_.s_addr != 0)
+                                          ? fallbackDirect.dialTcp(*target.toSockAddrIn())
+                                          : fallbackDirect.dialTcp(target.host, target.port));
+                    if (!res)
+                    {
+                        errOut = "cannot connect to " + target.toString();
+                        return false;
+                    }
+                    outRes.fd = res->fd;
+                    outRes.peerAddr = res->peerAddr;
+                    outRes.outboundTag = "direct";
+                    return true;
+                }
+
+                if (dialerManager_ == nullptr || !dialerManager_->has(chosenTag))
+                {
+                    errOut = "unknown outbound tag: " + std::string(chosenTag);
+                    return false;
+                }
+                if (auto dl = dialerManager_->get(chosenTag); dl != nullptr && dl->type() == "openai")
+                {
+                    errOut = "outbound cannot be an openai dialer: " + std::string(chosenTag);
+                    return false;
+                }
+
+                DialContext dctx;
+                dctx.deferHandshake = true;
+                auto dialRes = dialerManager_->dialForwarder(chosenTag, target, dctx);
+                if (!dialRes)
+                {
+                    errOut = "outbound '" + std::string(chosenTag) + "' dial failed: " +
+                             std::string(toString(dialRes.error()));
+                    return false;
+                }
+                if (dialRes->channel != nullptr)
+                {
+                    if (dialRes->fd >= 0)
+                    {
+                        ::close(dialRes->fd);
+                    }
+                    errOut = "outbound '" + std::string(chosenTag) +
+                             "' uses stream channel (unsupported for stacked tunnel)";
+                    return false;
+                }
+                if (dialRes->fd < 0 || dialRes->handler == nullptr)
+                {
+                    if (dialRes->fd >= 0)
+                    {
+                        ::close(dialRes->fd);
+                    }
+                    errOut = "outbound '" + std::string(chosenTag) + "' returned invalid tunnel";
+                    return false;
+                }
+                if (dialRes->handler->outboundStage() == handler::OutboundStage::ERROR)
+                {
+                    ::close(dialRes->fd);
+                    errOut = "blocked by outbound '" + std::string(chosenTag) + "'";
+                    return false;
+                }
+
+                outRes.fd = dialRes->fd;
+                outRes.peerAddr = dialRes->peerAddr;
+                outRes.proxyHandler = std::move(dialRes->handler);
+                outRes.outboundTag = std::move(dialRes->outboundTag);
+                return true;
+            };
+            hooks.routeAndDial = [tunnelFn = hooks.routeAndDialTunnel](const Address &target, int &outFd,
+                                                                       sockaddr_in &outPeer,
+                                                                       std::string &errOut) -> bool
+            {
+                handler::HandlerOutboundHttp::RoutedDialResult routed;
+                if (!tunnelFn(target, {}, "agent", routed, errOut))
+                {
+                    return false;
+                }
+                if (routed.proxyHandler != nullptr)
+                {
+                    if (routed.fd >= 0)
+                    {
+                        ::close(routed.fd);
+                    }
+                    errOut = "selected outbound requires tunnel stacking";
+                    return false;
+                }
+                outFd = routed.fd;
+                outPeer = routed.peerAddr;
                 return true;
             };
 

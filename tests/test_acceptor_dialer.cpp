@@ -258,8 +258,8 @@ TEST(AcceptorDialerTest, Http2ProxyHandshake)
 {
     Address target = Address::fromDomain("example.com", 443);
 
-    handler::HandlerOutboundHttp2Proxy outboundClient("admin", "secret", target);
-    handler::HandlerInboundHttp2Proxy inboundServer;
+    handler::HandlerOutboundHttp2 outboundClient("admin", "secret", target);
+    handler::HandlerInboundHttp2 inboundServer;
     inboundServer.setAuthenticator([](std::string_view u, std::string_view p)
                                    { return u == "admin" && p == "secret"; });
 

@@ -181,7 +181,9 @@ namespace mynet
             for (const ConfigFieldReload &entry : kConfigReloadMap)
             {
                 if (entry.path == "agent.upstreamUrl" || entry.path == "agent.upstreamApiKey" ||
-                    entry.path == "agent.upstreamModel")
+                    entry.path == "agent.upstreamModel" || entry.path == "agent.upstreamHttp2" ||
+                    entry.path == "agent.outbound" ||
+                    entry.path == "agent.toolOutbound")
                 {
                     continue;
                 }
@@ -1353,13 +1355,16 @@ namespace mynet
             readStringField(L, idx, "upstreamUrl", cfg.upstreamUrl, valid);
             readStringField(L, idx, "upstreamApiKey", cfg.upstreamApiKey, valid);
             readStringField(L, idx, "upstreamModel", cfg.upstreamModel, valid);
+            readBoolField(L, idx, "upstreamHttp2", cfg.upstreamHttp2, valid);
+            readStringField(L, idx, "outbound", cfg.outbound, valid);
+            readStringField(L, idx, "toolOutbound", cfg.toolOutbound, valid);
             readStringField(L, idx, "systemPrompt", cfg.systemPrompt, valid);
 
             lua_Integer v = 0;
             if (readNumberField(L, idx, "maxParallelToolCalls", v, valid))
                 cfg.maxParallelToolCalls = static_cast<size_t>(clampValue<lua_Integer>(v, 1, 64));
             if (readNumberField(L, idx, "maxContextTokens", v, valid))
-                cfg.maxContextTokens = static_cast<size_t>(clampValue<lua_Integer>(v, 1024, 2000000));
+                cfg.maxContextTokens = static_cast<size_t>(clampValue<lua_Integer>(v, 0, 2000000));
             double d = 0.0;
             if (readDoubleField(L, idx, "compactThresholdRatio", d, valid))
                 cfg.compactThresholdRatio = std::clamp(d, 0.1, 0.99);
@@ -1367,10 +1372,6 @@ namespace mynet
                 cfg.keepRecentMessages = static_cast<size_t>(clampValue<lua_Integer>(v, 1, 128));
             if (readNumberField(L, idx, "toolSpilloverLimit", v, valid))
                 cfg.toolSpilloverLimit = static_cast<size_t>(clampValue<lua_Integer>(v, 1024, 1048576));
-            if (readNumberField(L, idx, "bashTimeoutMs", v, valid))
-                cfg.bashTimeoutMs = static_cast<int>(clampValue<lua_Integer>(v, 100, 600000));
-            if (readNumberField(L, idx, "modelTimeoutMs", v, valid))
-                cfg.modelTimeoutMs = static_cast<int>(clampValue<lua_Integer>(v, 100, 600000));
             if (readNumberField(L, idx, "maxTokens", v, valid))
                 cfg.maxTokens = static_cast<uint32_t>(clampValue<lua_Integer>(v, 0, 1048576));
 
@@ -1388,6 +1389,7 @@ namespace mynet
             lua_getfield(L, idx, "members");
             if (lua_istable(L, -1))
             {
+                cfg.members.clear();
                 const int arrIdx = lua_gettop(L);
                 const size_t n = tableLength(L, arrIdx);
                 for (size_t i = 1; i <= n; ++i)
@@ -1406,6 +1408,20 @@ namespace mynet
                         readStringField(L, mIdx, "upstreamUrl", m.upstreamUrl, valid);
                         readStringField(L, mIdx, "upstreamApiKey", m.upstreamApiKey, valid);
                         readStringField(L, mIdx, "upstreamModel", m.upstreamModel, valid);
+                        lua_getfield(L, mIdx, "upstreamHttp2");
+                        if (lua_isboolean(L, -1))
+                        {
+                            m.upstreamHttp2 = lua_toboolean(L, -1) != 0;
+                        }
+                        else if (!lua_isnil(L, -1))
+                        {
+                            printError("field 'upstreamHttp2' expected boolean, got {}",
+                                       lua_typename(L, lua_type(L, -1)));
+                            valid = false;
+                        }
+                        lua_pop(L, 1);
+                        readStringField(L, mIdx, "outbound", m.outbound, valid);
+                        readStringField(L, mIdx, "toolOutbound", m.toolOutbound, valid);
                         readStringField(L, mIdx, "systemPrompt", m.systemPrompt, valid);
                         readStringField(L, mIdx, "effort", m.effort, valid);
                         readStringList(L, mIdx, "inboundTags", m.inboundTags, valid);
@@ -1446,7 +1462,8 @@ namespace mynet
                 std::string apiKey;
                 std::string model;
                 bool enabled;
-                int priority;
+                bool http2{false};
+                int priority{0};
             };
 
             bool valid = true;
@@ -1478,6 +1495,11 @@ namespace mynet
                 readStringField(L, itemIdx, "apiKey", channel.apiKey, valid);
                 readStringField(L, itemIdx, "model", channel.model, valid);
                 readBoolField(L, itemIdx, "enabled", channel.enabled, valid);
+                // Keep legacy channels on HTTP/1.1 unless HTTP/2 is explicitly enabled.
+                if (requireField(L, itemIdx, "http2"))
+                {
+                    readBoolField(L, itemIdx, "http2", channel.http2, valid);
+                }
                 if (readNumberField(L, itemIdx, "priority", priority, valid))
                 {
                     channel.priority = static_cast<int>(clampValue<lua_Integer>(priority, -1000000, 1000000));
@@ -1498,9 +1520,13 @@ namespace mynet
                     }
                 }
 
-                cfg.upstreamUrl = active == nullptr ? std::string{} : active->baseUrl;
-                cfg.upstreamApiKey = active == nullptr ? std::string{} : active->apiKey;
-                cfg.upstreamModel = active == nullptr ? std::string{} : active->model;
+                if (active != nullptr)
+                {
+                    cfg.upstreamUrl = active->baseUrl;
+                    cfg.upstreamApiKey = active->apiKey;
+                    cfg.upstreamModel = active->model;
+                    cfg.upstreamHttp2 = active->http2;
+                }
             }
             return valid;
         }

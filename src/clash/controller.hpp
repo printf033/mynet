@@ -605,7 +605,10 @@ namespace mynet::clash
 
     };
 
-    template <typename CoreT = Core<>>
+    /**
+     * @brief 控制平面接收器（底层 HTTP 协议可替换：默认 HTTP/1，可传入 HandlerInboundHttp2 或未来 HandlerInboundHttp3）
+     */
+    template <typename CoreT = Core<>, http::HttpInboundHandler HttpInboundT = handler::HandlerInboundHttp>
     class AcceptorController final : public Acceptor
     {
     private:
@@ -626,8 +629,16 @@ namespace mynet::clash
                 return false;
             }
             const std::string_view bytes(reinterpret_cast<const char *>(initialBytes.data()), initialBytes.size());
-            return bytes.starts_with("GET /") || bytes.starts_with("POST /") || bytes.starts_with("PUT /") ||
-                   bytes.starts_with("DELETE /") || bytes.starts_with("OPTIONS /");
+            if constexpr (requires { HttpInboundT::kClientPreface; })
+            {
+                const auto preface = HttpInboundT::kClientPreface;
+                return bytes.size() >= preface.size() && bytes.starts_with(preface);
+            }
+            else
+            {
+                return bytes.starts_with("GET /") || bytes.starts_with("POST /") || bytes.starts_with("PUT /") ||
+                       bytes.starts_with("DELETE /") || bytes.starts_with("OPTIONS /");
+            }
         }
 
         [[nodiscard]] std::unique_ptr<Handler> createHandler() override
@@ -637,7 +648,7 @@ namespace mynet::clash
             // lambda 存储于 handler 内部，生命周期与 raw 严格一致，不会悬垂；
             // raw 仅用于填充 OpenAiResponseSink::ControlBlock::handler，让 agent
             // 回合离开 reactor 线程执行（否则 SSE chunk 会排队到回合结束才发出）。
-            auto h = std::make_unique<handler::HandlerInboundHttp>();
+            auto h = std::make_unique<HttpInboundT>();
             h->setRequestHandler(
                 [controller, raw = h.get()](http::Request request, http::ResponseSink response) {
                     if (controller)

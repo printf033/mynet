@@ -1,8 +1,8 @@
 #pragma once
 
 #include "../acceptor.hpp"
-#include "handler.hpp"
 #include "inbound.hpp"
+#include "multiplexer.hpp"
 #include <memory>
 #include <string>
 #include <string_view>
@@ -12,12 +12,20 @@ namespace mynet
 {
     /**
      * @brief HTTP/2 接收器 (AcceptorHttp2)
+     *
+     * 统一承载 HTTP/2 代理与普通 HTTP/2 服务端模式：
+     * - 代理模式：通过 username/password 配置基础鉴权；
+     * - 服务端模式：通过 RequestHandler 回调处理多路复用请求。
      */
     class AcceptorHttp2 : public Acceptor
     {
+    public:
+        using RequestHandler = handler::HandlerInboundHttp2::RequestHandler;
+
     private:
         std::string username_{};
         std::string password_{};
+        RequestHandler requestHandler_{};
 
     public:
         AcceptorHttp2(std::string tag = "http2", std::string host = "0.0.0.0", uint16_t port = 8443,
@@ -28,50 +36,19 @@ namespace mynet
         {
         }
 
-        [[nodiscard]] inline std::string_view username() const noexcept { return username_; }
-        [[nodiscard]] inline std::string_view password() const noexcept { return password_; }
-
-        [[nodiscard]] bool match(std::span<const uint8_t> initialBytes) const noexcept override
-        {
-            if (initialBytes.size() < 24)
-                return false;
-            std::string_view sv(reinterpret_cast<const char *>(initialBytes.data()), 24);
-            return sv.starts_with("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
-        }
-
-        [[nodiscard]] std::unique_ptr<Handler> createHandler() override
-        {
-            auto h = std::make_unique<handler::HandlerInboundHttp2Proxy>();
-            if (!username_.empty() || !password_.empty())
-            {
-                std::string u = username_;
-                std::string p = password_;
-                h->setAuthenticator([u, p](std::string_view user, std::string_view pass)
-                                    { return user == u && (p.empty() || pass == p); });
-            }
-            return h;
-        }
-    };
-
-    class AcceptorHttp2Server final : public Acceptor
-    {
-    public:
-        using RequestHandler = handler::HandlerInboundHttp2::RequestHandler;
-
-    private:
-        RequestHandler requestHandler_{};
-
-    public:
-        AcceptorHttp2Server(std::string tag, std::string host, uint16_t port, RequestHandler requestHandler,
-                            bool enableSniffing = true)
+        AcceptorHttp2(std::string tag, std::string host, uint16_t port, RequestHandler requestHandler,
+                      bool enableSniffing = true)
             : Acceptor(std::move(tag), "http2", std::move(host), port, enableSniffing),
               requestHandler_(std::move(requestHandler))
         {
         }
 
+        [[nodiscard]] inline std::string_view username() const noexcept { return username_; }
+        [[nodiscard]] inline std::string_view password() const noexcept { return password_; }
+
         [[nodiscard]] bool match(std::span<const uint8_t> initialBytes) const noexcept override
         {
-            const auto preface = http2::HandlerHttp2<>::kClientPreface;
+            const auto preface = http2::MultiplexerHttp2<>::kClientPreface;
             if (initialBytes.size() < preface.size())
             {
                 return false;
@@ -81,9 +58,19 @@ namespace mynet
 
         [[nodiscard]] std::unique_ptr<Handler> createHandler() override
         {
-            auto handler = std::make_unique<handler::HandlerInboundHttp2>();
-            handler->setRequestHandler(requestHandler_);
-            return handler;
+            auto h = std::make_unique<handler::HandlerInboundHttp2>();
+            if (requestHandler_)
+            {
+                h->setRequestHandler(requestHandler_);
+            }
+            if (!username_.empty() || !password_.empty())
+            {
+                std::string u = username_;
+                std::string p = password_;
+                h->setAuthenticator([u, p](std::string_view user, std::string_view pass)
+                                    { return user == u && (p.empty() || pass == p); });
+            }
+            return h;
         }
     };
 

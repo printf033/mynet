@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../http/common.hpp"
 #include "frame.hpp"
 #include <algorithm>
 #include <cstdint>
@@ -9,7 +10,11 @@
 namespace mynet::http2
 {
 
-    class ResponseSerializer
+    /**
+     * @brief HTTP/2 帧序列化器（与 http::HttpSerializer<HTTP_MODE> 对称）
+     */
+    template <http::HTTP_MODE Mode>
+    class Http2Serializer
     {
     public:
         static void appendHeaderBlock(std::string &out, uint32_t streamId, std::string_view block, bool endStream,
@@ -41,5 +46,8 @@ namespace mynet::http2
             appendFrame(out, frame);
         }
     };
+
+    using RequestSerializer = Http2Serializer<http::HTTP_MODE::REQUEST>;
+    using ResponseSerializer = Http2Serializer<http::HTTP_MODE::RESPONSE>;
 
 } // namespace mynet::http2

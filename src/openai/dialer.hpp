@@ -35,7 +35,36 @@ namespace mynet
         std::string basePath_{std::string(openai::kDefaultBasePath)};
         std::string apiKey_{};
         std::string defaultModel_{std::string(openai::kDefaultModel)};
+        bool http2Enabled_{false};
         handler::HandlerOutboundHttp::ClientLoopHooks loopHooks_{};
+
+        [[nodiscard]] static std::string withoutHttp2Alpn(std::string_view protocols)
+        {
+            std::string result;
+            while (!protocols.empty())
+            {
+                const size_t comma = protocols.find(',');
+                std::string_view token = protocols.substr(0, comma);
+                protocols = comma == std::string_view::npos ? std::string_view{} : protocols.substr(comma + 1);
+                while (!token.empty() && (token.front() == ' ' || token.front() == '\t'))
+                {
+                    token.remove_prefix(1);
+                }
+                while (!token.empty() && (token.back() == ' ' || token.back() == '\t'))
+                {
+                    token.remove_suffix(1);
+                }
+                if (!token.empty() && token != "h2")
+                {
+                    if (!result.empty())
+                    {
+                        result.push_back(',');
+                    }
+                    result.append(token);
+                }
+            }
+            return result;
+        }
 
     public:
         DialerOpenAi(std::string tag, std::string serverHost, uint16_t serverPort, std::string apiKey = "",
@@ -100,6 +129,21 @@ namespace mynet
 
         inline void setApiKey(std::string apiKey) { apiKey_ = std::move(apiKey); }
         inline void setDefaultModel(std::string model) { defaultModel_ = std::move(model); }
+
+        /**
+         * @brief 设置 OpenAI 上游的 HTTP 版本。
+         *
+         * HTTP/2 通过 TLS ALPN 协商；明文 URL 则使用 HTTP/2 prior knowledge。
+         */
+        inline void setHttp2(bool enabled)
+        {
+            auto cfg = transportConfig_;
+            http2Enabled_ = enabled;
+            cfg.alpnProtocols = enabled ? "h2" : withoutHttp2Alpn(cfg.alpnProtocols);
+            setTransportConfig(std::move(cfg));
+        }
+        [[nodiscard]] inline bool http2Enabled() const noexcept { return http2Enabled_; }
+
         inline void setLoopHooks(handler::HandlerOutboundHttp::ClientLoopHooks hooks)
         {
             loopHooks_ = std::move(hooks);
@@ -135,7 +179,10 @@ namespace mynet
         dialChat(openai::ChatCompletionRequest req,
                  handler::HandlerOutboundOpenAi::DeltaCallback onDelta = nullptr,
                  std::stop_token stopToken = {},
-                 std::chrono::milliseconds timeout = std::chrono::seconds(120))
+                 std::chrono::milliseconds timeout = std::chrono::seconds(120),
+                 const handler::HandlerOutboundHttp::ClientLoopHooks *hooksOverride = nullptr,
+                 std::string_view outboundOverride = {},
+                 std::string_view inboundTag = "agent")
         {
             openai::ChatCompletionOutcome errOut;
             if (serverHost_.empty() || serverPort_ == 0)
@@ -153,12 +200,27 @@ namespace mynet
                 req.model = defaultModel_;
             }
 
+            const handler::HandlerOutboundHttp::ClientLoopHooks &hooks =
+                (hooksOverride != nullptr) ? *hooksOverride : loopHooks_;
+
             const Address target = Address::fromHostPort(serverHost_, serverPort_);
             int dialFd = -1;
             sockaddr_in peerAddr{};
-            if (loopHooks_.routeAndDial)
+            std::unique_ptr<Handler> proxyHandler;
+            if (hooks.routeAndDialTunnel)
             {
-                if (!loopHooks_.routeAndDial(target, dialFd, peerAddr, errOut.error))
+                handler::HandlerOutboundHttp::RoutedDialResult routed;
+                if (!hooks.routeAndDialTunnel(target, outboundOverride, inboundTag, routed, errOut.error))
+                {
+                    return errOut;
+                }
+                dialFd = routed.fd;
+                peerAddr = routed.peerAddr;
+                proxyHandler = std::move(routed.proxyHandler);
+            }
+            else if (hooks.routeAndDial)
+            {
+                if (!hooks.routeAndDial(target, dialFd, peerAddr, errOut.error))
                 {
                     return errOut;
                 }
@@ -177,9 +239,18 @@ namespace mynet
 
             auto state = std::make_shared<handler::HandlerOutboundOpenAi::SharedState>();
             auto wait = std::make_shared<handler::HandlerOutboundHttp::ClientWaitBlock>();
+            wait->touchActivity();
 
             auto h = std::make_unique<handler::HandlerOutboundOpenAi>(
-                serverHost_, serverPort_, basePath_, apiKey_, std::move(req), target, state, std::move(onDelta),
+                serverHost_, serverPort_, basePath_, apiKey_, std::move(req), target, state,
+                [onDelta = std::move(onDelta), wait](const openai::StreamDelta &d)
+                {
+                    wait->touchActivity();
+                    if (onDelta)
+                    {
+                        onDelta(d);
+                    }
+                },
                 [wait](openai::ChatCompletionOutcome)
                 {
                     std::function<void()> notify;
@@ -191,14 +262,19 @@ namespace mynet
                     {
                         notify();
                     }
-                });
+                },
+                transportConfig_.enableTls);
+            if (http2Enabled_)
+            {
+                h->setHttpVersion(http::HTTP_VERSION::HTTP2);
+            }
 
             const bool useTransport =
                 transportConfig_.enableTls || transportConfig_.type != transport::TransportType::TCP;
             handler::HandlerOutboundHttp::runClientHandlerOnEngine(
                 dialFd, peerAddr, std::move(h), state, state->outcome.error,
-                useTransport ? &transportConfig_ : nullptr, serverHost_, loopHooks_, wait, timeout, stopToken,
-                "incomplete OpenAI response");
+                useTransport ? &transportConfig_ : nullptr, serverHost_, hooks, wait, timeout, stopToken,
+                "incomplete OpenAI response", std::move(proxyHandler));
             return std::move(state->outcome);
         }
     };

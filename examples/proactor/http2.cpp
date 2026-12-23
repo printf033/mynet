@@ -3,7 +3,7 @@
 #include "config/log.hpp"
 #include "connection.hpp"
 #include "error.hpp"
-#include "http2/handler.hpp"
+#include "http2/multiplexer.hpp"
 #include "proactor.hpp"
 
 // io_uring 驱动的 HTTP/2 流多路复用服务端。用法：
@@ -11,7 +11,7 @@
 //     ./proactor_http2              # 监听 0.0.0.0:8888
 //     ./proactor_http2 0.0.0.0:9000
 //
-// HandlerHttp2 之下的逻辑不随底层引擎改变：连接前言、HPACK、分帧与流控都在
+// MultiplexerHttp2 之下的逻辑不随底层引擎改变：连接前言、HPACK、分帧与流控都在
 // 协议层完成，因此在 reactor_http2 与本示例中可用同样的标准客户端验证：
 //     curl --http2-prior-knowledge -d hello http://127.0.0.1:8888/
 

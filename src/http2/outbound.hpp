@@ -55,10 +55,25 @@ namespace mynet::handler
         uint32_t receiveWindow_{65535};
         bool responseHeadersReceived_{false};
         bool responseReady_{false};
+        bool proxyMode_{false};
+        std::string username_{};
+        std::string password_{};
 
     public:
         HandlerOutboundHttp2() noexcept = default;
         explicit HandlerOutboundHttp2(http::Request request) : request_(std::move(request)) {}
+        HandlerOutboundHttp2(std::string_view username, std::string_view password, const Address &target)
+            : HandlerOutbound(target),
+              proxyMode_(true),
+              username_(username),
+              password_(password)
+        {
+        }
+        explicit HandlerOutboundHttp2(const Address &target)
+            : HandlerOutbound(target),
+              proxyMode_(true)
+        {
+        }
 
         void setRequest(http::Request request) { request_ = std::move(request); }
         [[nodiscard]] const http::Response &response() const noexcept { return response_; }
@@ -91,6 +106,11 @@ namespace mynet::handler
 
         void handle() override
         {
+            if (proxyMode_)
+            {
+                handleProxy();
+                return;
+            }
             if (step_ == Step::SEND_REQUEST)
             {
                 if (!sendRequest())
@@ -534,65 +554,17 @@ namespace mynet::handler
             }
             onMessageComplete();
         }
-    };
 
-/**
-     * @brief HTTP/2 代理出站客户端协议处理器 (HTTP/2 Proxy Outbound)
-     *
-     * 发送 HTTP/2 客户端连接前言与 SETTINGS 帧，并基于 Stream 1 发送 HEADERS (CONNECT 目标)，
-     * 等待服务端返回 :status = 200 后进入 STREAMING 状态。
-     */
-    class HandlerOutboundHttp2Proxy : public HandlerOutbound
-    {
-    public:
-        [[nodiscard]] bool canSplice() const noexcept override { return false; }
-
-    private:
-        enum class Step : uint8_t
-        {
-            SEND_PREFACE_AND_HEADERS,
-            RECV_SETTINGS_AND_RESPONSE,
-            DONE
-        };
-        Step step_{Step::SEND_PREFACE_AND_HEADERS};
-        std::string username_{};
-        std::string password_{};
-        uint32_t streamId_{1};
-
-    public:
-        HandlerOutboundHttp2Proxy() noexcept = default;
-        HandlerOutboundHttp2Proxy(std::string_view username, std::string_view password, const Address &target)
-            : HandlerOutbound(target),
-              username_(username),
-              password_(password)
-        {
-        }
-        explicit HandlerOutboundHttp2Proxy(const Address &target)
-            : HandlerOutbound(target)
-        {
-        }
-
-        void reset() noexcept override
-        {
-            HandlerOutbound::reset();
-            step_ = Step::SEND_PREFACE_AND_HEADERS;
-            streamId_ = 1;
-        }
-
-        void handle() override
+        void handleProxy()
         {
             switch (step_)
             {
-            case Step::SEND_PREFACE_AND_HEADERS:
+            case Step::SEND_REQUEST:
             {
                 std::string req;
-                // 1. Client connection preface (24 bytes)
                 req.append("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
-
-                // 2. Client SETTINGS frame (Stream 0)
                 appendFrame(req, FrameView{.streamId = 0, .type = FRAME_TYPE::SETTINGS, .flags = 0, .payload = ""});
 
-                // 3. HEADERS frame on Stream 1: CONNECT target
                 http::Request request;
                 request.method = "CONNECT";
                 request.authority = target().toString();
@@ -606,25 +578,22 @@ namespace mynet::handler
                 }
 
                 std::string encodedHeaders = http2::HpackEncoder::encode(http::requestToHeaderBlock(request));
-                appendFrame(req, FrameView{.streamId = streamId_,
-                                           .type = FRAME_TYPE::HEADERS,
-                                           .flags = FrameFlags::kEndHeaders,
-                                           .payload = encodedHeaders});
+                http2::Http2Serializer<http::HTTP_MODE::REQUEST>::appendHeaderBlock(
+                    req, kStreamId, encodedHeaders, false, frame::kDefaultMaxFrameSize);
 
                 [[maybe_unused]] auto _ = pushResponse(std::move(req));
-                step_ = Step::RECV_SETTINGS_AND_RESPONSE;
+                step_ = Step::RECEIVE_RESPONSE;
                 setStage(OutboundStage::CONNECTING);
                 break;
             }
-            case Step::RECV_SETTINGS_AND_RESPONSE:
+            case Step::RECEIVE_RESPONSE:
             {
-                FrameDecoder parser;
                 while (requestBytes() >= frame::kHeaderBytes)
                 {
-                    auto frameRes = parser.nextView(requestBuffer_);
+                    auto frameRes = frameDecoder_.nextView(requestBuffer_);
                     if (!frameRes.has_value())
                     {
-                        onParseError("HandlerOutboundHttp2Proxy: invalid HTTP/2 frame");
+                        onParseError("HandlerOutboundHttp2: invalid HTTP/2 frame");
                         return;
                     }
                     if (!frameRes->has_value())
@@ -645,20 +614,19 @@ namespace mynet::handler
                             [[maybe_unused]] auto _ = pushResponse(std::move(ack));
                         }
                     }
-                    else if (f.type == FRAME_TYPE::HEADERS && f.streamId == streamId_)
+                    else if (f.type == FRAME_TYPE::HEADERS && f.streamId == kStreamId)
                     {
-                        http2::HpackDecoder decoder;
-                        auto decRes = decoder.decode(f.payload);
+                        auto decRes = hpackDecoder_.decode(f.payload);
                         if (!decRes.has_value())
                         {
-                            onParseError("HandlerOutboundHttp2Proxy: HPACK decode error in response");
+                            onParseError("HandlerOutboundHttp2: HPACK decode error in response");
                             return;
                         }
 
                         auto response = http::responseFromHeaderBlock(*decRes);
                         if (!response || response->statusCode != 200)
                         {
-                            onParseError("HandlerOutboundHttp2Proxy: CONNECT rejected by upstream HTTP/2 proxy");
+                            onParseError("HandlerOutboundHttp2: CONNECT rejected by upstream HTTP/2 proxy");
                             return;
                         }
 
@@ -670,6 +638,7 @@ namespace mynet::handler
                 break;
             }
             case Step::DONE:
+            case Step::ERROR:
                 break;
             }
         }

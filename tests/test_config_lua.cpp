@@ -41,8 +41,7 @@ namespace
 
     void writeTestConfigFile(const std::filesystem::path &path, const std::string &content)
     {
-        const std::filesystem::path candidates[] = {"../config/config.lua", "config/config.lua",
-                                                    "../../config/config.lua"};
+        const std::filesystem::path candidates[] = {"../config.lua", "config.lua", "../../config.lua"};
         std::filesystem::path shipped;
         for (const auto &candidate : candidates)
         {
@@ -774,7 +773,7 @@ TEST(ConfigLua, ShippedConfigLoadsExplicitSettings)
     // 一旦有人只在一边改数字，就等于重新引入"双真相源"——同一个参数有两个
     // 默认值，行为取决于程序有没有调用 reloadConfig()。这条测试把这个不变量
     // 变成可检测的，而不是靠评审记得。
-    const std::filesystem::path candidates[] = {"../config/config.lua", "config/config.lua", "../../config/config.lua"};
+    const std::filesystem::path candidates[] = {"../config.lua", "config.lua", "../../config.lua"};
     std::filesystem::path shipped;
     for (const auto &candidate : candidates)
     {
@@ -1178,6 +1177,8 @@ TEST(ConfigLua, LoadsAgentSection)
                               "  upstreamUrl = \"https://api.howtofix.id/v1\",\n"
                               "  upstreamApiKey = \"sk-test\",\n"
                               "  upstreamModel = \"deepseek-v4.1-flash-1017\",\n"
+                              "  outbound = \"ai-proxy\",\n"
+                              "  toolOutbound = \"tool-proxy\",\n"
                               "  maxParallelToolCalls = 4,\n"
                               "  compactThresholdRatio = 0.75,\n"
                               "  effort = \"high\",\n"
@@ -1186,7 +1187,8 @@ TEST(ConfigLua, LoadsAgentSection)
                               "  maxEmptyRetries = 1,\n"
                               "  members = {\n"
                               "    { id = \"router-ops\", role = \"routing\", model = \"router-agent\", upstreamModel "
-                              "= \"deepseek-v4.1-flash-1017\", inboundTags = { \"ai-ops\" } }\n"
+                              "= \"deepseek-v4.1-flash-1017\", outbound = \"member-proxy\", toolOutbound = \"direct\", "
+                              "inboundTags = { \"ai-ops\" } }\n"
                               "  }\n"
                               "}\n");
     ASSERT_TRUE(mynet::reloadConfig(path, false));
@@ -1198,6 +1200,8 @@ TEST(ConfigLua, LoadsAgentSection)
     // upstreamApiKey 由最高优先级启用通道解析填充（bundled 配置可能含个人 key），
     // 其传播行为由 LoadsHighestPriorityEnabledChannelAsAgentUpstream 用受控值断言，此处不固定取值。
     EXPECT_EQ(ac.upstreamModel, "gpt-6-luna");
+    EXPECT_EQ(ac.outbound, "ai-proxy");
+    EXPECT_EQ(ac.toolOutbound, "tool-proxy");
     EXPECT_EQ(ac.maxParallelToolCalls, 4u);
     EXPECT_DOUBLE_EQ(ac.compactThresholdRatio, 0.75);
     EXPECT_EQ(ac.effort, "high");
@@ -1208,6 +1212,8 @@ TEST(ConfigLua, LoadsAgentSection)
     EXPECT_EQ(ac.members[0].id, "router-ops");
     EXPECT_EQ(ac.members[0].role, "routing");
     EXPECT_EQ(ac.members[0].model, "router-agent");
+    EXPECT_EQ(ac.members[0].outbound, "member-proxy");
+    EXPECT_EQ(ac.members[0].toolOutbound, "direct");
     ASSERT_EQ(ac.members[0].inboundTags.size(), 1u);
     EXPECT_EQ(ac.members[0].inboundTags[0], "ai-ops");
     std::error_code ec;
@@ -1222,7 +1228,7 @@ TEST(ConfigLua, LoadsHighestPriorityEnabledChannelAsAgentUpstream)
         "agent = { enabled = true }\n"
         "channels = {\n"
         "  { name = \"active\", provider = \"openai-compatible\", baseUrl = \"https://active.example/v1\", apiKey = "
-        "\"active-key\", model = \"active-model\", enabled = true, priority = 2 },\n"
+        "\"active-key\", model = \"active-model\", enabled = true, priority = 2, http2 = true },\n"
         "  { name = \"disabled\", provider = \"openai-compatible\", baseUrl = \"https://disabled.example/v1\", apiKey "
         "= "
         "\"disabled-key\", model = \"disabled-model\", enabled = false, priority = 9 },\n"
@@ -1233,6 +1239,47 @@ TEST(ConfigLua, LoadsHighestPriorityEnabledChannelAsAgentUpstream)
     EXPECT_EQ(ac.upstreamUrl, "https://active.example/v1");
     EXPECT_EQ(ac.upstreamApiKey, "active-key");
     EXPECT_EQ(ac.upstreamModel, "active-model");
+    EXPECT_TRUE(ac.upstreamHttp2);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+TEST(ConfigLua, LoadsExplicitHttp2SettingsForAgentMembers)
+{
+    const auto path = std::filesystem::temp_directory_path() / "mynet_test_agent_http2_config.lua";
+    writeTestConfigFile(path,
+                        "agent = {\n"
+                        "  enabled = true,\n"
+                        "  upstreamUrl = \"https://agent.example/v1\",\n"
+                        "  upstreamHttp2 = true,\n"
+                        "  members = {\n"
+                        "    { id = \"member\", upstreamUrl = \"http://member.example/v1\", upstreamHttp2 = false }\n"
+                        "  }\n"
+                        "}\n"
+                        "channels = {}\n");
+
+    ASSERT_TRUE(mynet::reloadConfig(path, false));
+    const auto &agent = mynet::getAgentConfig();
+    EXPECT_TRUE(agent.upstreamHttp2);
+    ASSERT_EQ(agent.members.size(), 1u);
+    ASSERT_TRUE(agent.members[0].upstreamHttp2.has_value());
+    EXPECT_FALSE(*agent.members[0].upstreamHttp2);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+TEST(ConfigLua, ChannelsDefaultToHttp1UnlessHttp2IsExplicit)
+{
+    const auto path = std::filesystem::temp_directory_path() / "mynet_test_agent_channels_http1.lua";
+    writeTestConfigFile(path, "agent = { enabled = true }\n"
+                              "channels = {\n"
+                              "  { name = \"active\", provider = \"openai-compatible\", baseUrl = "
+                              "\"http://active.example/v1\", apiKey = \"\", model = \"active-model\", enabled = true, "
+                              "priority = 1 },\n"
+                              "}\n");
+
+    ASSERT_TRUE(mynet::reloadConfig(path, false));
+    EXPECT_FALSE(mynet::getAgentConfig().upstreamHttp2);
     std::error_code ec;
     std::filesystem::remove(path, ec);
 }

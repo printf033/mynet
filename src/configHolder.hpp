@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -569,6 +570,9 @@ namespace mynet
         std::string upstreamUrl;
         std::string upstreamApiKey;
         std::string upstreamModel;
+        std::optional<bool> upstreamHttp2;
+        std::string outbound;     ///< 大模型 API 出站策略（""/"router"=跟随路由, "direct"=直连, "block"=阻断, 其余=指定出站 tag）
+        std::string toolOutbound; ///< 工具网络请求（如 web_fetch）出站策略（""=继承 outbound）
         std::string systemPrompt;
         std::string effort;
         std::vector<std::string> inboundTags;
@@ -587,14 +591,15 @@ namespace mynet
         std::string upstreamUrl;
         std::string upstreamApiKey;
         std::string upstreamModel;
+        bool upstreamHttp2{false};
+        std::string outbound;     ///< 大模型 API 出站策略（""/"router"=跟随路由, "direct"=直连, "block"=阻断, 其余=指定出站 tag）
+        std::string toolOutbound; ///< 工具网络请求（如 web_fetch）出站策略（""=继承 outbound）
         std::string systemPrompt;
         size_t maxParallelToolCalls;
         size_t maxContextTokens;
         double compactThresholdRatio;
         size_t keepRecentMessages;
         size_t toolSpilloverLimit;
-        int bashTimeoutMs;
-        int modelTimeoutMs;
         uint32_t maxTokens;
         std::string effort;
         bool autoApprove;
@@ -775,14 +780,15 @@ namespace mynet
         {"agent.upstreamUrl", ReloadMode::Hot},
         {"agent.upstreamApiKey", ReloadMode::Hot},
         {"agent.upstreamModel", ReloadMode::Hot},
+        {"agent.upstreamHttp2", ReloadMode::Hot},
+        {"agent.outbound", ReloadMode::Hot},
+        {"agent.toolOutbound", ReloadMode::Hot},
         {"agent.systemPrompt", ReloadMode::Hot},
         {"agent.maxParallelToolCalls", ReloadMode::Hot},
         {"agent.maxContextTokens", ReloadMode::Hot},
         {"agent.compactThresholdRatio", ReloadMode::Hot},
         {"agent.keepRecentMessages", ReloadMode::Hot},
         {"agent.toolSpilloverLimit", ReloadMode::Hot},
-        {"agent.bashTimeoutMs", ReloadMode::Hot},
-        {"agent.modelTimeoutMs", ReloadMode::Hot},
         {"agent.maxTokens", ReloadMode::Hot},
         {"agent.effort", ReloadMode::Hot},
         {"agent.autoApprove", ReloadMode::Hot},
@@ -982,7 +988,7 @@ namespace mynet
      */
     [[nodiscard]] inline bool validAgentConfig(const AgentConfig &cfg) noexcept
     {
-        return cfg.maxParallelToolCalls >= 1 && cfg.bashTimeoutMs >= 100 && cfg.modelTimeoutMs >= 100;
+        return cfg.maxParallelToolCalls >= 1;
     }
 
     /**

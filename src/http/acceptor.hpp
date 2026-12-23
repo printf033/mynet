@@ -41,7 +41,7 @@ namespace mynet
 
         [[nodiscard]] std::unique_ptr<Handler> createHandler() override
         {
-            auto h = std::make_unique<handler::HandlerInboundHttpProxy>();
+            auto h = std::make_unique<handler::HandlerInboundHttp>();
             if (!username_.empty() || !password_.empty())
             {
                 std::string u = username_;

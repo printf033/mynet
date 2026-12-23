@@ -13,12 +13,6 @@
 namespace mynet::http
 {
 
-    enum class HTTP_MODE : uint8_t
-    {
-        REQUEST = 0,
-        RESPONSE = 1
-    };
-
     template <HTTP_MODE Mode>
     class HttpParser
     {

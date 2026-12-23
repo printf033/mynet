@@ -171,8 +171,6 @@ namespace
         cfg.compactThresholdRatio = 0.80;
         cfg.keepRecentMessages = 8;
         cfg.toolSpilloverLimit = 32768;
-        cfg.bashTimeoutMs = 30000;
-        cfg.modelTimeoutMs = 120000;
         cfg.effort = "auto";
         cfg.autoApprove = true;
         cfg.enableStreaming = true;
@@ -705,6 +703,103 @@ TEST_F(AgentTest, CompactorBalancedCutsAndOverflowRecovery)
     EXPECT_TRUE(sawCompact);
 }
 
+TEST_F(AgentTest, CompactorFixesAllEdgeCases)
+{
+    // 1. UTF-8 中文估算不应被 chars/4 低估，且不重复计算已在 messages[0] 中的 systemPrompt
+    std::string realCjk;
+    for (int i = 0; i < 100; ++i)
+    {
+        realCjk += "你好世界"; // 400 个汉字 = 1200 字节
+    }
+    EXPECT_GT(Compactor::estimateTextTokens(realCjk), realCjk.size() / 4);
+
+    const std::string sys = "system prompt text";
+    std::vector<Message> sysMsgs;
+    sysMsgs.push_back(Message::system(sys));
+    sysMsgs.push_back(Message::user("hello"));
+    EXPECT_EQ(Compactor::estimateTokens(sysMsgs, sys, ""), Compactor::estimateTokens(sysMsgs, "", ""));
+
+    // UTF-8 截断不能在多字节字符中间断开
+    const std::string utf8 = "你好世界测试";
+    const std::string cut = Compactor::truncateUtf8(utf8, 5); // "你"(3) + "好"(3)=6 -> 应回退到 3 字节
+    EXPECT_EQ(cut, "你");
+
+    // 2. 紧急溢出压缩：消息数量很少（<= keepRecent + 2）但单条工具输出很大，仍应成功压缩
+    std::vector<Message> fewHugeTool;
+    fewHugeTool.push_back(Message::system("sys"));
+    fewHugeTool.push_back(Message::assistant("", {ToolCall{"c1", "read", R"({"path":"big.log"})"}}));
+    fewHugeTool.push_back(Message::toolResult("c1", "read", std::string(10000, 'Z')));
+    const size_t beforeToolTokens = Compactor::estimateTokens(fewHugeTool, "", "");
+    auto outTool = Compactor::compactIfNeeded(fewHugeTool, 100000, 0.8, 4, "", "", nullptr, true, 0);
+    EXPECT_TRUE(outTool.compacted);
+    EXPECT_GT(outTool.prunedToolResults, 0u);
+    EXPECT_GT(outTool.prunedBytes, 0u);
+    EXPECT_LT(outTool.estimatedTokensAfter, beforeToolTokens);
+    EXPECT_EQ(outTool.messagesAfter, fewHugeTool.size());
+
+    // 3. 紧急溢出压缩：只有 2 条消息且 User 消息本身极大，仍应触发首尾保留截断
+    std::vector<Message> fewHugeUser;
+    fewHugeUser.push_back(Message::system("sys"));
+    fewHugeUser.push_back(Message::user("HEAD_MARKER " + std::string(8000, 'A') + " TAIL_MARKER"));
+    auto outUser = Compactor::compactIfNeeded(fewHugeUser, 100000, 0.8, 4, "", "", nullptr, true, 0);
+    EXPECT_TRUE(outUser.compacted);
+    EXPECT_GT(outUser.truncatedMessages, 0u);
+    EXPECT_LT(fewHugeUser[1].content.size(), 4000u);
+    EXPECT_NE(fewHugeUser[1].content.find("HEAD_MARKER"), std::string::npos);
+    EXPECT_NE(fewHugeUser[1].content.find("TAIL_MARKER"), std::string::npos);
+
+    // 4. 真实 usage 校准：本地估算未超阈值，但 observedContextTokens 超阈值时仍应触发压缩
+    std::vector<Message> usageMsgs;
+    usageMsgs.push_back(Message::system("sys"));
+    usageMsgs.push_back(Message::user("goal one: fix parser"));
+    usageMsgs.push_back(Message::assistant("checked parser", {ToolCall{"t1", "read", R"({"path":"p.hpp"})"}}, "thinking"));
+    usageMsgs.push_back(Message::toolResult("t1", "read", "error: syntax failed at line 10"));
+    usageMsgs.push_back(Message::assistant("found missing semicolon in p.hpp"));
+    usageMsgs.push_back(Message::user("goal two: apply fix"));
+    usageMsgs.push_back(Message::assistant("done"));
+    auto outUsage = Compactor::compactIfNeeded(usageMsgs, 1000, 0.8, 2, "", "", nullptr, false, 950);
+    EXPECT_TRUE(outUsage.compacted);
+    // 5. 确定性摘要应保留 user 目标、tool 动作/错误和 assistant 结论
+    EXPECT_NE(outUsage.summary.find("user_request:"), std::string::npos);
+    EXPECT_NE(outUsage.summary.find("tool_action:"), std::string::npos);
+    EXPECT_NE(outUsage.summary.find("read"), std::string::npos);
+    EXPECT_NE(outUsage.summary.find("assistant_note:"), std::string::npos);
+    EXPECT_NE(outUsage.summary.find("found missing semicolon"), std::string::npos);
+
+    // 6. Agent 运行时集成：很少消息但超大 tool 输出遇到 overflow 错误时应能成功恢复
+    class HugeSingleOverflowModel final : public Model
+    {
+    public:
+        int attempts{0};
+        ChatOutcome chat(const std::vector<Message> &m, const std::string &) override
+        {
+            ++attempts;
+            if (attempts == 1)
+            {
+                ChatOutcome err;
+                err.httpStatus = 400;
+                err.error = "maximum context length exceeded";
+                return err;
+            }
+            EXPECT_LT(m.back().content.size(), 4000u);
+            ChatOutcome ok;
+            ok.text = "recovered-from-huge-msg";
+            ok.finishReason = "stop";
+            return ok;
+        }
+    } hugeModel;
+
+    AgentConfig cfg = testAgentConfig();
+    cfg.keepRecentMessages = 6;
+    Agent agent(root_.string(), hugeModel, makeTools(), cfg);
+    std::vector<Message> startMsgs;
+    startMsgs.push_back(Message::system("sys"));
+    startMsgs.push_back(Message::user("HEAD " + std::string(12000, 'B') + " TAIL"));
+    ASSERT_TRUE(agent.run(startMsgs, [](const AgentEvent &) {}));
+    EXPECT_EQ(hugeModel.attempts, 2);
+    EXPECT_EQ(agent.finalText(), "recovered-from-huge-msg");
+}
+
 TEST_F(AgentTest, ParallelToolBatchPreservesOrderAndApprovalGate)
 {
     {
@@ -905,7 +1000,6 @@ TEST_F(AgentTest, EndToEndCoreOpenAiProtocolAndAgentLoopback)
     rt->workspace = root_.string();
     rt->apiKey = "sk-agent";
     rt->modelName = "mynet-agent";
-    rt->agentConfig.modelTimeoutMs = 3000;
     auto upDialerRes = mynet::DialerOpenAi::fromUrl("upstream", "http://127.0.0.1:" + std::to_string(upPort) + "/v1",
                                                     "sk-upstream", "mock-upstream-gpt");
     ASSERT_TRUE(upDialerRes.has_value());
@@ -1068,7 +1162,6 @@ TEST_F(AgentTest, CoreConnectionDirectToAgentAndForwarderOutbound)
     core.agentRuntime()->workspace = root_.string();
     core.agentRuntime()->modelName = "mynet-ai-core";
     core.agentRuntime()->dialer = *upDialer;
-    core.agentRuntime()->agentConfig.modelTimeoutMs = 3000;
 
     // 同时开启 Clash Controller API 校验可视化遥测
     const uint16_t clashPort = controllerAcc->port();
@@ -1426,7 +1519,6 @@ TEST_F(AgentTest, CoreProactorAgentOpenAiReuseIfAvailable)
     ASSERT_TRUE(upDl.has_value());
     core.agentRuntime()->workspace = root_.string();
     core.agentRuntime()->dialer = *upDl;
-    core.agentRuntime()->agentConfig.modelTimeoutMs = 3000;
 
     core.engine().loop().runAfter(std::chrono::milliseconds(5000), [&]() { core.quit(); });
 
@@ -1455,3 +1547,484 @@ TEST_F(AgentTest, CoreProactorAgentOpenAiReuseIfAvailable)
     EXPECT_EQ(out.text, "Proactor Agent OK");
 }
 #endif
+
+TEST_F(AgentTest, AgentApiAndToolUseSeparateProxyOutbounds)
+{
+    using namespace mynet;
+
+    // 1. 准备一个最小化本地 SOCKS5 代理（记录请求目标域名/端口，并转发至真实上游）
+    struct MiniSocks5Proxy
+    {
+        int listenFd{-1};
+        uint16_t port{0};
+        std::atomic<bool> stop{false};
+        std::atomic<int> connections{0};
+        std::mutex mu{};
+        std::vector<std::string> targets{};
+        std::thread th{};
+        std::string mapDomain{};
+        uint16_t mapPort{0};
+
+        bool start()
+        {
+            listenFd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            if (listenFd < 0)
+                return false;
+            int one = 1;
+            ::setsockopt(listenFd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = 0;
+            if (::bind(listenFd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 ||
+                ::listen(listenFd, 16) != 0)
+            {
+                ::close(listenFd);
+                listenFd = -1;
+                return false;
+            }
+            socklen_t len = sizeof(addr);
+            if (::getsockname(listenFd, reinterpret_cast<sockaddr *>(&addr), &len) != 0)
+            {
+                ::close(listenFd);
+                listenFd = -1;
+                return false;
+            }
+            port = ntohs(addr.sin_port);
+            th = std::thread([this]() { serve(); });
+            return true;
+        }
+
+        void shutdown()
+        {
+            stop.store(true);
+            if (listenFd >= 0)
+            {
+                ::shutdown(listenFd, SHUT_RDWR);
+                ::close(listenFd);
+                listenFd = -1;
+            }
+            if (th.joinable())
+                th.join();
+        }
+
+        static bool readExact(int fd, void *buf, size_t n)
+        {
+            auto *p = static_cast<uint8_t *>(buf);
+            size_t got = 0;
+            while (got < n)
+            {
+                ssize_t r = ::recv(fd, p + got, n - got, 0);
+                if (r <= 0)
+                    return false;
+                got += static_cast<size_t>(r);
+            }
+            return true;
+        }
+
+        void serve()
+        {
+            while (!stop.load())
+            {
+                pollfd pfd{};
+                pfd.fd = listenFd;
+                pfd.events = POLLIN;
+                int pr = ::poll(&pfd, 1, 50);
+                if (pr <= 0)
+                    continue;
+                int cfd = ::accept4(listenFd, nullptr, nullptr, SOCK_CLOEXEC);
+                if (cfd < 0)
+                    continue;
+                std::thread([this, cfd]() { handleClient(cfd); }).detach();
+            }
+        }
+
+        void handleClient(int cfd)
+        {
+            auto closeFd = [](int fd)
+            {
+                if (fd >= 0)
+                    ::close(fd);
+            };
+            uint8_t hdr[2]{};
+            if (!readExact(cfd, hdr, 2) || hdr[0] != 0x05)
+            {
+                closeFd(cfd);
+                return;
+            }
+            std::vector<uint8_t> methods(hdr[1]);
+            if (hdr[1] > 0 && !readExact(cfd, methods.data(), methods.size()))
+            {
+                closeFd(cfd);
+                return;
+            }
+            uint8_t greetReply[2]{0x05, 0x00};
+            if (::send(cfd, greetReply, 2, MSG_NOSIGNAL) != 2)
+            {
+                closeFd(cfd);
+                return;
+            }
+
+            uint8_t req[4]{};
+            if (!readExact(cfd, req, 4) || req[0] != 0x05 || req[1] != 0x01)
+            {
+                closeFd(cfd);
+                return;
+            }
+            std::string host;
+            if (req[3] == 0x01)
+            {
+                uint8_t ip[4]{};
+                if (!readExact(cfd, ip, 4))
+                {
+                    closeFd(cfd);
+                    return;
+                }
+                char buf[INET_ADDRSTRLEN]{};
+                ::inet_ntop(AF_INET, ip, buf, sizeof(buf));
+                host = buf;
+            }
+            else if (req[3] == 0x03)
+            {
+                uint8_t dlen = 0;
+                if (!readExact(cfd, &dlen, 1))
+                {
+                    closeFd(cfd);
+                    return;
+                }
+                host.resize(dlen);
+                if (!readExact(cfd, host.data(), dlen))
+                {
+                    closeFd(cfd);
+                    return;
+                }
+            }
+            else
+            {
+                closeFd(cfd);
+                return;
+            }
+            uint8_t portBuf[2]{};
+            if (!readExact(cfd, portBuf, 2))
+            {
+                closeFd(cfd);
+                return;
+            }
+            const uint16_t dstPort = static_cast<uint16_t>((portBuf[0] << 8) | portBuf[1]);
+            connections.fetch_add(1);
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                targets.push_back(host + ":" + std::to_string(dstPort));
+            }
+
+            std::string connectHost = host;
+            uint16_t connectPort = dstPort;
+            if (!mapDomain.empty() && host == mapDomain && mapPort != 0)
+            {
+                connectHost = "127.0.0.1";
+                connectPort = mapPort;
+            }
+
+            int ufd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            sockaddr_in uaddr{};
+            uaddr.sin_family = AF_INET;
+            uaddr.sin_port = htons(connectPort);
+            ::inet_pton(AF_INET, connectHost.c_str(), &uaddr.sin_addr);
+            if (ufd < 0 || ::connect(ufd, reinterpret_cast<sockaddr *>(&uaddr), sizeof(uaddr)) != 0)
+            {
+                uint8_t failReply[10]{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0};
+                [[maybe_unused]] auto _ = ::send(cfd, failReply, sizeof(failReply), MSG_NOSIGNAL);
+                closeFd(ufd);
+                closeFd(cfd);
+                return;
+            }
+
+            uint8_t okReply[10]{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0};
+            if (::send(cfd, okReply, sizeof(okReply), MSG_NOSIGNAL) != sizeof(okReply))
+            {
+                closeFd(ufd);
+                closeFd(cfd);
+                return;
+            }
+
+            pollfd pfds[2]{};
+            pfds[0] = {.fd = cfd, .events = POLLIN, .revents = 0};
+            pfds[1] = {.fd = ufd, .events = POLLIN, .revents = 0};
+            char buf[4096];
+            while (true)
+            {
+                int r = ::poll(pfds, 2, 3000);
+                if (r <= 0)
+                    break;
+                bool done = false;
+                for (int i = 0; i < 2; ++i)
+                {
+                    if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR))
+                    {
+                        ssize_t n = ::recv(pfds[i].fd, buf, sizeof(buf), 0);
+                        if (n <= 0)
+                        {
+                            done = true;
+                            break;
+                        }
+                        int other = pfds[1 - i].fd;
+                        ssize_t sent = 0;
+                        while (sent < n)
+                        {
+                            ssize_t w = ::send(other, buf + sent, static_cast<size_t>(n - sent), MSG_NOSIGNAL);
+                            if (w <= 0)
+                            {
+                                done = true;
+                                break;
+                            }
+                            sent += w;
+                        }
+                        if (done)
+                            break;
+                    }
+                }
+                if (done)
+                    break;
+            }
+            closeFd(ufd);
+            closeFd(cfd);
+        }
+    };
+
+    // 2. 启动一个极简 HTTP 源站（供 web_fetch 经 toolOutbound 域名隧道访问）
+    int webListenFd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    ASSERT_GE(webListenFd, 0);
+    int one = 1;
+    ::setsockopt(webListenFd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    sockaddr_in waddr{};
+    waddr.sin_family = AF_INET;
+    waddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    waddr.sin_port = 0;
+    ASSERT_EQ(::bind(webListenFd, reinterpret_cast<sockaddr *>(&waddr), sizeof(waddr)), 0);
+    ASSERT_EQ(::listen(webListenFd, 8), 0);
+    socklen_t wlen = sizeof(waddr);
+    ASSERT_EQ(::getsockname(webListenFd, reinterpret_cast<sockaddr *>(&waddr), &wlen), 0);
+    const uint16_t webPort = ntohs(waddr.sin_port);
+    std::atomic<bool> webStop{false};
+    std::thread webTh(
+        [&]()
+        {
+            while (!webStop.load())
+            {
+                pollfd pfd{.fd = webListenFd, .events = POLLIN, .revents = 0};
+                if (::poll(&pfd, 1, 50) <= 0)
+                    continue;
+                int cfd = ::accept4(webListenFd, nullptr, nullptr, SOCK_CLOEXEC);
+                if (cfd < 0)
+                    continue;
+                char reqBuf[2048];
+                [[maybe_unused]] ssize_t _ = ::recv(cfd, reqBuf, sizeof(reqBuf), 0);
+                const std::string body = "fetched-via-tool-proxy";
+                const std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: " +
+                                         std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                [[maybe_unused]] ssize_t __ = ::send(cfd, resp.data(), resp.size(), MSG_NOSIGNAL);
+                ::close(cfd);
+            }
+        });
+
+    MiniSocks5Proxy apiProxy;
+    ASSERT_TRUE(apiProxy.start());
+    MiniSocks5Proxy toolProxy;
+    toolProxy.mapDomain = "tool.example.test";
+    toolProxy.mapPort = webPort;
+    ASSERT_TRUE(toolProxy.start());
+
+    // 3. 配置 Core：up-oai 为模拟大模型源站，ag-oai 为 Agent 入口，api-socks / tool-socks 为两个独立代理出站
+    MynetConfig cfg = testMynetConfig();
+    InboundConfig upCfg;
+    upCfg.tag = "up-oai";
+    upCfg.protocol = "openai";
+    upCfg.host = "127.0.0.1";
+    upCfg.port = 0;
+    cfg.inbounds.push_back(upCfg);
+
+    InboundConfig agCfg;
+    agCfg.tag = "ag-oai";
+    agCfg.protocol = "openai";
+    agCfg.host = "127.0.0.1";
+    agCfg.port = 0;
+    cfg.inbounds.push_back(agCfg);
+
+    OutboundConfig apiOb;
+    apiOb.tag = "api-socks";
+    apiOb.type = "socks5";
+    apiOb.host = "127.0.0.1";
+    apiOb.port = apiProxy.port;
+    cfg.outbounds.push_back(apiOb);
+
+    OutboundConfig toolOb;
+    toolOb.tag = "tool-socks";
+    toolOb.type = "socks5";
+    toolOb.host = "127.0.0.1";
+    toolOb.port = toolProxy.port;
+    cfg.outbounds.push_back(toolOb);
+
+    Core<Reactor> core(cfg);
+    ASSERT_TRUE(core.start().has_value());
+
+    std::shared_ptr<AcceptorOpenAi> upAcc;
+    std::shared_ptr<AcceptorOpenAi> agAcc;
+    for (const auto &acc : core.acceptors().acceptors())
+    {
+        if (acc->tag() == "up-oai")
+            upAcc = std::dynamic_pointer_cast<AcceptorOpenAi>(acc);
+        else if (acc->tag() == "ag-oai")
+            agAcc = std::dynamic_pointer_cast<AcceptorOpenAi>(acc);
+    }
+    ASSERT_NE(upAcc, nullptr);
+    ASSERT_NE(agAcc, nullptr);
+    const uint16_t upPort = upAcc->port();
+    const uint16_t agPort = agAcc->port();
+
+    std::atomic<int> upStep{0};
+    upAcc->setOnChatRequest(
+        [&](const openai::ChatCompletionRequest &req, handler::OpenAiResponseSink sink)
+        {
+            const int step = upStep.fetch_add(1);
+            if (step == 0)
+            {
+                // 第一轮：触发 web_fetch 访问域名 http://tool.example.test/hello
+                const std::string body =
+                    R"({"id":"t-1","object":"chat.completion","created":1,"model":")" + req.model +
+                    R"(","choices":[{"index":0,"message":{"role":"assistant","content":"","tool_calls":[{"id":"call_wf","type":"function","function":{"name":"webfetch","arguments":"{\"url\":\"http://tool.example.test/hello\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":10,"total_tokens":20}})";
+                sink.sendJson(200, "OK", body, true);
+                return;
+            }
+            // 第二轮：把 web_fetch 返回的内容原样回传给调用方
+            std::string toolOut;
+            for (const auto &m : req.messages)
+            {
+                if (m.role == openai::Role::Tool)
+                {
+                    toolOut = m.content;
+                }
+            }
+            sink.beginSseStream();
+            sink.sendSseData(openai::renderChunkJson("t-2", req.model, "1",
+                                                     R"({"content":)" + json::quote(toolOut) + "}", "stop"));
+            sink.endSseStream();
+        });
+
+    auto upDl = DialerOpenAi::fromUrl("up-direct", "http://127.0.0.1:" + std::to_string(upPort) + "/v1", "", "m");
+    ASSERT_TRUE(upDl.has_value());
+    auto rt = core.agentRuntime();
+    rt->workspace = root_.string();
+    rt->dialer = *upDl;
+    rt->outbound = "api-socks";
+    rt->toolOutbound = "tool-socks";
+    rt->agentConfig.autoApprove = true;
+
+    // 再注册一个成员：独立覆盖 outbound = "missing-tag"，验证 fail-closed 不会回落直连
+    auto badRt = std::make_shared<agent::AgentRuntime>();
+    badRt->id = "bad-proxy";
+    badRt->modelName = "bad-proxy";
+    badRt->enabled = true;
+    badRt->workspace = root_.string();
+    badRt->dialer = *upDl;
+    badRt->outbound = "missing-tag";
+    badRt->agentConfig = testAgentConfig();
+    core.agentGroup()->registerAgent(badRt);
+
+    // 再注册一个成员：独立覆盖 outbound = "block"
+    auto blkRt = std::make_shared<agent::AgentRuntime>();
+    blkRt->id = "blk-proxy";
+    blkRt->modelName = "blk-proxy";
+    blkRt->enabled = true;
+    blkRt->workspace = root_.string();
+    blkRt->dialer = *upDl;
+    blkRt->outbound = "block";
+    blkRt->agentConfig = testAgentConfig();
+    core.agentGroup()->registerAgent(blkRt);
+
+    // 验证 member 继承与覆盖语义
+    AgentConfig gCfg = testAgentConfig();
+    gCfg.outbound = "api-socks";
+    gCfg.toolOutbound = "tool-socks";
+    AgentMemberConfig mInherit;
+    mInherit.id = "inherit-m";
+    mInherit.enabled = true;
+    AgentMemberConfig mOverride;
+    mOverride.id = "override-m";
+    mOverride.enabled = true;
+    mOverride.outbound = "direct";
+    mOverride.toolOutbound = "block";
+    gCfg.members = {mInherit, mOverride};
+    agent::AgentGroup checkGroup;
+    checkGroup.applyConfig(gCfg);
+    ASSERT_NE(checkGroup.get("inherit-m"), nullptr);
+    EXPECT_EQ(checkGroup.get("inherit-m")->outbound, "api-socks");
+    EXPECT_EQ(checkGroup.get("inherit-m")->toolOutbound, "tool-socks");
+    EXPECT_EQ(checkGroup.get("inherit-m")->effectiveToolOutbound(), "tool-socks");
+    ASSERT_NE(checkGroup.get("override-m"), nullptr);
+    EXPECT_EQ(checkGroup.get("override-m")->outbound, "direct");
+    EXPECT_EQ(checkGroup.get("override-m")->toolOutbound, "block");
+    EXPECT_EQ(checkGroup.get("override-m")->effectiveToolOutbound(), "block");
+
+    core.engine().loop().runAfter(std::chrono::milliseconds(8000), [&]() { core.quit(); });
+
+    openai::ChatCompletionOutcome okOut;
+    openai::ChatCompletionOutcome badOut;
+    openai::ChatCompletionOutcome blkOut;
+    std::thread cli(
+        [&]()
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            auto c = DialerOpenAi::fromUrl("c", "http://127.0.0.1:" + std::to_string(agPort) + "/v1", "", "mynet");
+            if (c)
+            {
+                openai::ChatCompletionRequest req;
+                req.stream = true;
+                req.model = "mynet";
+                req.messages = {openai::ChatMessage::user("fetch")};
+                okOut = (*c)->dialChat(req, nullptr, {}, std::chrono::seconds(5));
+
+                openai::ChatCompletionRequest badReq;
+                badReq.stream = false;
+                badReq.model = "bad-proxy";
+                badReq.messages = {openai::ChatMessage::user("hi")};
+                badOut = (*c)->dialChat(badReq, nullptr, {}, std::chrono::seconds(3));
+
+                openai::ChatCompletionRequest blkReq;
+                blkReq.stream = false;
+                blkReq.model = "blk-proxy";
+                blkReq.messages = {openai::ChatMessage::user("hi")};
+                blkOut = (*c)->dialChat(blkReq, nullptr, {}, std::chrono::seconds(3));
+            }
+            core.quit();
+        });
+
+    ASSERT_TRUE(core.run().has_value());
+    cli.join();
+    core.stop();
+
+    webStop.store(true);
+    ::shutdown(webListenFd, SHUT_RDWR);
+    ::close(webListenFd);
+    if (webTh.joinable())
+        webTh.join();
+    apiProxy.shutdown();
+    toolProxy.shutdown();
+
+    EXPECT_TRUE(okOut.ok()) << okOut.error;
+    EXPECT_NE(okOut.text.find("fetched-via-tool-proxy"), std::string::npos) << okOut.text;
+
+    // 两次 API 请求走 api-socks，一次 web_fetch 请求走 tool-socks
+    EXPECT_GE(apiProxy.connections.load(), 2);
+    EXPECT_EQ(toolProxy.connections.load(), 1);
+    {
+        std::lock_guard<std::mutex> lk(toolProxy.mu);
+        ASSERT_EQ(toolProxy.targets.size(), 1u);
+        EXPECT_EQ(toolProxy.targets[0], "tool.example.test:80");
+    }
+
+    // 未知 outbound 必须 fail-closed 报错，阻断策略必须报错
+    EXPECT_FALSE(badOut.ok());
+    EXPECT_NE(badOut.error.find("unknown outbound tag"), std::string::npos) << badOut.error;
+    EXPECT_FALSE(blkOut.ok());
+    EXPECT_NE(blkOut.error.find("blocked"), std::string::npos) << blkOut.error;
+}

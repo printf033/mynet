@@ -10,9 +10,11 @@
 #include "../connector.hpp"
 #include "../error.hpp"
 #include "../handler.hpp"
+#include "../proxyTunnelTransport.hpp"
 #include "../reactor.hpp"
 #include "../transportStack.hpp"
 #include "parser.hpp"
+#include "serializer.hpp"
 #include <arpa/inet.h>
 #include <chrono>
 #include <condition_variable>
@@ -33,12 +35,7 @@
 namespace mynet::handler
 {
 
-    /**
-     * @brief HTTP 代理出站客户端协议处理器 (HTTP Proxy Outbound)
-     *
-     * 自动向上游 HTTP 代理服务器发送 CONNECT 隧道建连指令，并等待 HTTP/1.x 200 响应。
-     */
-    class HandlerOutboundHttpProxy : public HandlerOutbound, public http::HttpParser<http::HTTP_MODE::RESPONSE>
+    class HandlerOutboundHttp : public HandlerOutbound, public http::HttpParser<http::HTTP_MODE::RESPONSE>
     {
     private:
         enum class Step : uint8_t
@@ -53,15 +50,15 @@ namespace mynet::handler
         size_t parserBytes_{0};
 
     public:
-        HandlerOutboundHttpProxy() noexcept { pauseAfterHeadersComplete(); }
-        HandlerOutboundHttpProxy(std::string_view username, std::string_view password, const Address &target)
+        HandlerOutboundHttp() noexcept { pauseAfterHeadersComplete(); }
+        HandlerOutboundHttp(std::string_view username, std::string_view password, const Address &target)
             : HandlerOutbound(target),
               username_(username),
               password_(password)
         {
             pauseAfterHeadersComplete();
         }
-        explicit HandlerOutboundHttpProxy(const Address &target)
+        explicit HandlerOutboundHttp(const Address &target)
             : HandlerOutbound(target)
         {
             pauseAfterHeadersComplete();
@@ -81,7 +78,7 @@ namespace mynet::handler
             step_ = Step::DONE;
             if (statusCode() != 200)
             {
-                HandlerOutbound::onParseError("HandlerOutboundHttpProxy: CONNECT rejected by upstream HTTP proxy");
+                HandlerOutbound::onParseError("HandlerOutboundHttp: CONNECT rejected by upstream HTTP proxy");
                 setCloseAfterResponse(true);
                 return;
             }
@@ -103,21 +100,22 @@ namespace mynet::handler
             {
             case Step::SEND_CONNECT:
             {
-                std::string req;
-                std::string endpoint = target().toString();
-                req.reserve(128 + endpoint.size() * 2);
-                req.append("CONNECT ").append(endpoint).append(" HTTP/1.1\r\n");
-                req.append("Host: ").append(endpoint).append("\r\n");
-                req.append("User-Agent: mynet/1.0\r\n");
-                req.append("Proxy-Connection: Keep-Alive\r\n");
+                const std::string endpoint = target().toString();
+                http::Request connectReq;
+                connectReq.method = "CONNECT";
+                connectReq.target = endpoint;
+                connectReq.authority = endpoint;
+                connectReq.headers.push_back({"User-Agent", "mynet/1.0"});
+                connectReq.headers.push_back({"Proxy-Connection", "Keep-Alive"});
                 if (!username_.empty())
                 {
                     std::string cred = username_ + ":" + password_;
                     std::span<const uint8_t> credSpan(reinterpret_cast<const uint8_t *>(cred.data()), cred.size());
-                    req.append("Proxy-Authorization: Basic ").append(encoding::base64Encode(credSpan)).append("\r\n");
+                    connectReq.headers.push_back(
+                        {"Proxy-Authorization", "Basic " + encoding::base64Encode(credSpan)});
                 }
-                req.append("\r\n");
-                [[maybe_unused]] auto _ = pushResponse(std::move(req));
+                [[maybe_unused]] auto _ =
+                    pushResponse(http::HttpSerializer<http::HTTP_MODE::REQUEST>::serializeHead(connectReq));
                 step_ = Step::RECV_CONNECT;
                 setStage(OutboundStage::CONNECTING);
                 break;
@@ -142,15 +140,6 @@ namespace mynet::handler
                 break;
             }
         }
-    };
-
-} // namespace mynet::handler
-
-namespace mynet::handler
-{
-
-    class HandlerOutboundHttp
-    {
     public:
         struct ParsedUrl
         {
@@ -248,6 +237,27 @@ namespace mynet::handler
             int fd{-1};
             std::string asyncError{};
             std::function<void()> onDoneNotify{};
+            std::atomic<int64_t> lastActivityMs{0};
+
+            static inline int64_t nowSteadyMs() noexcept
+            {
+                return std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now().time_since_epoch())
+                    .count();
+            }
+
+            inline void touchActivity() noexcept
+            {
+                lastActivityMs.store(nowSteadyMs(), std::memory_order_release);
+            }
+        };
+
+        struct RoutedDialResult
+        {
+            int fd{-1};
+            sockaddr_in peerAddr{};
+            std::unique_ptr<Handler> proxyHandler{}; ///< 非空表示通过 ProxyTunnelTransport 叠层到客户端 Handler 之下
+            std::string outboundTag{};
         };
 
         /**
@@ -257,12 +267,16 @@ namespace mynet::handler
         {
             using RoutedDialFn =
                 std::function<bool(const Address &target, int &outFd, sockaddr_in &outPeer, std::string &errOut)>;
+            using RoutedTunnelDialFn =
+                std::function<bool(const Address &target, std::string_view outboundOverride,
+                                   std::string_view inboundTag, RoutedDialResult &outRes, std::string &errOut)>;
 
             std::function<void(std::function<void()>)> postTask{};
             std::function<bool(Connection *)> adoptConn{};
             std::function<void(int)> flushConn{};
             std::function<bool()> isInLoopThread{};
             RoutedDialFn routeAndDial{};
+            RoutedTunnelDialFn routeAndDialTunnel{};
 
             [[nodiscard]] inline bool active() const noexcept
             {
@@ -292,7 +306,8 @@ namespace mynet::handler
                                                     std::string_view sniFallback, const ClientLoopHooks &loopHooks,
                                                     std::shared_ptr<ClientWaitBlock> wait,
                                                     std::chrono::milliseconds timeout, std::stop_token stopToken,
-                                                    std::string_view incompleteMsg)
+                                                    std::string_view incompleteMsg,
+                                                    std::unique_ptr<Handler> proxyHandler = nullptr)
         {
             if (handler == nullptr || fd < 0)
             {
@@ -305,8 +320,22 @@ namespace mynet::handler
             }
             handler->onConnect(fd);
 
-            if (transportCfg != nullptr &&
-                (transportCfg->enableTls || transportCfg->type != transport::TransportType::TCP))
+            const bool hasProxy = (proxyHandler != nullptr);
+            if (hasProxy)
+            {
+                auto proxyLayers = proxyHandler->transportPipeline().takeLayers();
+                for (auto &layer : proxyLayers)
+                {
+                    handler->addTransportLayer(std::move(layer));
+                }
+                handler->addTransportLayer(
+                    std::make_unique<transport::ProxyTunnelTransport>(std::move(proxyHandler)));
+            }
+
+            const bool hasTargetTransport =
+                (transportCfg != nullptr &&
+                 (transportCfg->enableTls || transportCfg->type != transport::TransportType::TCP));
+            if (hasTargetTransport)
             {
                 transport::TransportConfig tCfg = *transportCfg;
                 if (tCfg.sni.empty() && tCfg.host.empty() && !sniFallback.empty())
@@ -320,11 +349,21 @@ namespace mynet::handler
                     errOut += toString(tr.error());
                     return;
                 }
+            }
+
+            if (hasProxy || hasTargetTransport)
+            {
                 if (auto hs = handler->startTransportHandshake(); !hs)
                 {
                     ::close(fd);
-                    errOut = "TLS handshake init failed: ";
+                    errOut = hasProxy ? "proxy/TLS handshake init failed: " : "TLS handshake init failed: ";
                     errOut += toString(hs.error());
+                    return;
+                }
+                if (handler->transportPipeline().hasFailed())
+                {
+                    ::close(fd);
+                    errOut = hasProxy ? "proxy handshake init failed" : "TLS handshake init failed";
                     return;
                 }
             }
@@ -465,19 +504,31 @@ namespace mynet::handler
                     std::unique_lock<std::mutex> lk(wait->mu);
                     if (timeout.count() > 0)
                     {
-                        if (!wait->cv.wait_for(lk, timeout,
-                                               [&]() { return wait->finished || stopToken.stop_requested(); }))
+                        if (wait->lastActivityMs.load(std::memory_order_acquire) == 0)
                         {
-                            if (!state->completed)
+                            wait->touchActivity();
+                        }
+                        while (!wait->finished && !stopToken.stop_requested())
+                        {
+                            const int64_t lastMs = wait->lastActivityMs.load(std::memory_order_acquire);
+                            const int64_t idleMs = ClientWaitBlock::nowSteadyMs() - lastMs;
+                            const auto remaining = timeout - std::chrono::milliseconds(std::max<int64_t>(0, idleMs));
+                            if (remaining.count() <= 0)
                             {
-                                state->timedOut = true;
-                                wait->asyncError = "request timed out";
+                                if (!state->completed)
+                                {
+                                    state->timedOut = true;
+                                    wait->asyncError = "request idle timed out";
+                                }
+                                wait->cancelRequested = true;
+                                wait->finished = true;
+                                lk.unlock();
+                                closeOnHost();
+                                lk.lock();
+                                break;
                             }
-                            wait->cancelRequested = true;
-                            wait->finished = true;
-                            lk.unlock();
-                            closeOnHost();
-                            lk.lock();
+                            wait->cv.wait_for(lk, remaining,
+                                              [&]() { return wait->finished || stopToken.stop_requested(); });
                         }
                     }
                     else

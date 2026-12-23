@@ -706,7 +706,7 @@ TEST(SingBoxInteropTest, SingBoxOutboundHttpToMynetInbound)
                 return;
             int clientFd = acc->first;
 
-            HandlerInboundHttpProxy h;
+            HandlerInboundHttp h;
             if (!driveTestHandshake(clientFd, h, 2000))
             {
                 ::close(clientFd);

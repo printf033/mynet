@@ -67,13 +67,13 @@ static_assert(HandlerConstraint<HandlerInboundSocks>, "HandlerInboundSocks must 
 static_assert(MandatoryMethodConnection<HandlerInboundSocks>,
               "HandlerInboundSocks must satisfy MandatoryMethodConnection");
 
-static_assert(HandlerConstraint<HandlerInboundHttpProxy>, "HandlerInboundHttpProxy must satisfy HandlerConstraint");
-static_assert(MandatoryMethodConnection<HandlerInboundHttpProxy>,
-              "HandlerInboundHttpProxy must satisfy MandatoryMethodConnection");
+static_assert(HandlerConstraint<HandlerInboundHttp>, "HandlerInboundHttp must satisfy HandlerConstraint");
+static_assert(MandatoryMethodConnection<HandlerInboundHttp>,
+              "HandlerInboundHttp must satisfy MandatoryMethodConnection");
 
-static_assert(HandlerConstraint<HandlerOutboundHttpProxy>, "HandlerOutboundHttpProxy must satisfy HandlerConstraint");
-static_assert(MandatoryMethodConnection<HandlerOutboundHttpProxy>,
-              "HandlerOutboundHttpProxy must satisfy MandatoryMethodConnection");
+static_assert(HandlerConstraint<HandlerOutboundHttp>, "HandlerOutboundHttp must satisfy HandlerConstraint");
+static_assert(MandatoryMethodConnection<HandlerOutboundHttp>,
+              "HandlerOutboundHttp must satisfy MandatoryMethodConnection");
 
 static_assert(HandlerConstraint<HandlerInboundTrojan>, "HandlerInboundTrojan must satisfy HandlerConstraint");
 static_assert(MandatoryMethodConnection<HandlerInboundTrojan>,
@@ -273,7 +273,7 @@ TEST(HttpAuthorityTest, ParsesHostPortAndBracketedIpv6)
 
 TEST(HandlerHttpProxyTest, ConnectTunneling)
 {
-    HandlerInboundHttpProxy handler;
+    HandlerInboundHttp handler;
     bool requestCalled = false;
     handler.setOnRequest(
         [&](uint8_t cmd, const Address &target)
@@ -300,7 +300,7 @@ TEST(HandlerHttpProxyTest, ConnectTunneling)
 
 TEST(HandlerHttpProxyTest, PlainHttpForwardProxy)
 {
-    HandlerInboundHttpProxy handler;
+    HandlerInboundHttp handler;
     handler.setOnRequest(
         [](uint8_t cmd, const Address &target)
         {
@@ -322,7 +322,7 @@ TEST(HandlerHttpProxyTest, PlainHttpForwardProxy)
 
 TEST(HandlerHttpProxyTest, BasicAuthCheck)
 {
-    HandlerInboundHttpProxy handler;
+    HandlerInboundHttp handler;
     handler.setAuthenticator([](std::string_view user, std::string_view pass)
                              { return user == "admin" && pass == "secret"; });
 
@@ -350,7 +350,7 @@ TEST(HandlerHttpProxyTest, BasicAuthCheck)
 
 TEST(HandlerHttpProxyTest, OutboundConnectUsesLlhttpAndPreservesTunnelBytes)
 {
-    HandlerOutboundHttpProxy handler(Address::fromHostPort("example.com", 443));
+    HandlerOutboundHttp handler(Address::fromHostPort("example.com", 443));
 
     handler.handle();
     ASSERT_TRUE(handler.hasResponse());

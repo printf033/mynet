@@ -4,7 +4,7 @@
 #include "config/tls.hpp"
 #include "connection.hpp"
 #include "error.hpp"
-#include "http2/handler.hpp"
+#include "http2/multiplexer.hpp"
 #include "http3/handler.hpp"
 #include "proactor.hpp"
 #include "reactor.hpp"
@@ -629,7 +629,7 @@ namespace
         public:
             void handle() noexcept {}
         };
-        class BenchHttp2Mux : public http2::HandlerHttp2<QuietEchoStream>
+        class BenchHttp2Mux : public http2::MultiplexerHttp2<QuietEchoStream>
         {
         public:
             void onStreamEnd(uint32_t id) noexcept override

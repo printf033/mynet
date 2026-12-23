@@ -9,33 +9,63 @@
 namespace mynet::handler
 {
 
-    class HandlerInboundHttpProxy : public HandlerInbound, public http::HttpParser<http::HTTP_MODE::REQUEST>
+    class HandlerInboundHttp : public HandlerInbound, public http::HttpParser<http::HTTP_MODE::REQUEST>
     {
     public:
+        using RequestHandler = std::function<void(http::Request, http::ResponseSink)>;
         using AuthCallback = std::function<bool(std::string_view user, std::string_view pass)>;
 
     private:
-        enum class ProxyState : uint8_t
+        enum class StreamState : uint8_t
         {
-            REQUEST,
+            PARSING,
             STREAMING,
             ERROR
         };
-        ProxyState proxyState_{ProxyState::REQUEST};
+
+        struct ResponseContext
+        {
+            std::atomic<HandlerInboundHttp *> owner{nullptr};
+            std::atomic<bool> active{true};
+            uint64_t detachToken{0};
+            std::function<void(std::function<void()>)> postTask{};
+            bool requestKeepAlive{false};
+            bool headRequest{false};
+            bool suppressBody{false};
+            bool chunked{false};
+            bool started{false};
+        };
+
+        RequestHandler requestHandler_{};
         AuthCallback authCallback_{nullptr};
+        StreamState streamState_{StreamState::PARSING};
         size_t parserBytes_{0};
         bool headersProcessed_{false};
         bool isConnectMethod_{false};
+        bool closeAfterCurrentResponse_{false};
+        bool responsePending_{false};
+        bool handling_{false};
+        bool resumePending_{false};
         std::string uri_{};
+        std::shared_ptr<ResponseContext> activeResponse_{};
 
     public:
-        HandlerInboundHttpProxy() noexcept { pauseAfterHeadersComplete(); }
-        ~HandlerInboundHttpProxy() noexcept override = default;
+        HandlerInboundHttp() noexcept = default;
+        explicit HandlerInboundHttp(RequestHandler requestHandler) noexcept
+            : requestHandler_(std::move(requestHandler))
+        {
+        }
+        ~HandlerInboundHttp() noexcept override = default;
 
-        HandlerInboundHttpProxy(const HandlerInboundHttpProxy &) = delete;
-        HandlerInboundHttpProxy &operator=(const HandlerInboundHttpProxy &) = delete;
-        HandlerInboundHttpProxy(HandlerInboundHttpProxy &&) = delete;
-        HandlerInboundHttpProxy &operator=(HandlerInboundHttpProxy &&) = delete;
+        HandlerInboundHttp(const HandlerInboundHttp &) = delete;
+        HandlerInboundHttp &operator=(const HandlerInboundHttp &) = delete;
+        HandlerInboundHttp(HandlerInboundHttp &&) = delete;
+        HandlerInboundHttp &operator=(HandlerInboundHttp &&) = delete;
+
+        void setRequestHandler(RequestHandler requestHandler) noexcept
+        {
+            requestHandler_ = std::move(requestHandler);
+        }
 
         void setAuthenticator(AuthCallback cb) noexcept { authCallback_ = std::move(cb); }
 
@@ -43,13 +73,23 @@ namespace mynet::handler
 
         void reset() noexcept override
         {
+            if (activeResponse_)
+            {
+                activeResponse_->active.store(false, std::memory_order_release);
+                activeResponse_->owner.store(nullptr, std::memory_order_release);
+                removeExternalDetachHook(activeResponse_->detachToken);
+                activeResponse_.reset();
+            }
             HandlerInbound::reset();
             resetParser();
-            pauseAfterHeadersComplete();
-            proxyState_ = ProxyState::REQUEST;
+            streamState_ = StreamState::PARSING;
             parserBytes_ = 0;
             headersProcessed_ = false;
             isConnectMethod_ = false;
+            closeAfterCurrentResponse_ = false;
+            responsePending_ = false;
+            handling_ = false;
+            resumePending_ = false;
             uri_.clear();
         }
 
@@ -61,6 +101,7 @@ namespace mynet::handler
             }
             headersProcessed_ = true;
             uri_ = url();
+            isConnectMethod_ = (method() == HTTP_CONNECT);
 
             if (authCallback_ && !checkAuth())
             {
@@ -68,9 +109,22 @@ namespace mynet::handler
                 return;
             }
 
-            if (method() == HTTP_CONNECT)
+            if (requestHandler_)
             {
-                isConnectMethod_ = true;
+                if (isConnectMethod_)
+                {
+                    dispatchRequest();
+                }
+                return;
+            }
+
+            if (!requestCallback_ && !authCallback_ && !isConnectMethod_)
+            {
+                return;
+            }
+
+            if (isConnectMethod_)
+            {
                 command_ = http::proxy::kCmdConnect;
                 targetAddress_ = parseTargetAddress(uri_, 443);
                 if (!targetAddress_)
@@ -81,7 +135,7 @@ namespace mynet::handler
 
                 static constexpr std::string_view established = "HTTP/1.1 200 Connection Established\r\n\r\n";
                 [[maybe_unused]] auto result = pushResponse(established);
-                proxyState_ = ProxyState::STREAMING;
+                streamState_ = StreamState::STREAMING;
                 setStage(InboundStage::STREAMING);
                 if (requestCallback_)
                 {
@@ -102,7 +156,7 @@ namespace mynet::handler
                 return;
             }
 
-            proxyState_ = ProxyState::STREAMING;
+            streamState_ = StreamState::STREAMING;
             setStage(InboundStage::STREAMING);
             if (requestCallback_)
             {
@@ -110,31 +164,78 @@ namespace mynet::handler
             }
         }
 
-        void onParseError([[maybe_unused]] const char *reason) noexcept override { sendError(400); }
+        void onMessageComplete() noexcept override
+        {
+            if (streamState_ != StreamState::PARSING)
+            {
+                HandlerInbound::onMessageComplete();
+                return;
+            }
+            dispatchRequest();
+        }
 
-        void onMessageComplete() noexcept override { HandlerInbound::onMessageComplete(); }
+        void onParseError([[maybe_unused]] const char *reason) noexcept override
+        {
+            sendError(400);
+        }
+
         void onUpgrade() noexcept override { HandlerInbound::onUpgrade(); }
 
         void handle() override
         {
-            if (proxyState_ != ProxyState::REQUEST || requestBytes() <= parserBytes_)
+            if (streamState_ != StreamState::PARSING)
             {
                 return;
             }
 
-            const std::string_view pending(requestBegin() + parserBytes_, requestBytes() - parserBytes_);
-            const auto result = http::HttpParser<http::HTTP_MODE::REQUEST>::parse(pending);
-            parserBytes_ += result.consumed;
-
-            if (result.failed || proxyState_ == ProxyState::ERROR)
+            if (!requestHandler_ && (requestCallback_ || authCallback_ || isConnectMethod_))
             {
+                if (requestBytes() <= parserBytes_)
+                {
+                    return;
+                }
+                const std::string_view pending(requestBegin() + parserBytes_, requestBytes() - parserBytes_);
+                const auto result = http::HttpParser<http::HTTP_MODE::REQUEST>::parse(pending);
+                parserBytes_ += result.consumed;
+
+                if (result.failed || streamState_ == StreamState::ERROR)
+                {
+                    return;
+                }
+                if (isConnectMethod_ && headersProcessed_)
+                {
+                    requestConsume(parserBytes_);
+                    parserBytes_ = 0;
+                }
                 return;
             }
-            if (isConnectMethod_ && headersProcessed_)
+
+            if (handling_)
             {
-                requestConsume(parserBytes_);
-                parserBytes_ = 0;
+                resumePending_ = true;
+                return;
             }
+            handling_ = true;
+            do
+            {
+                resumePending_ = false;
+                while (requestBytes() > 0 && !closeAfterCurrentResponse_ && !responsePending_ &&
+                       streamState_ == StreamState::PARSING)
+                {
+                    const auto result =
+                        http::HttpParser<http::HTTP_MODE::REQUEST>::parse({requestBegin(), requestBytes()});
+                    if (result.consumed > 0)
+                    {
+                        requestConsume(result.consumed);
+                    }
+                    if (result.failed || result.consumed == 0)
+                    {
+                        break;
+                    }
+                }
+            } while (resumePending_ && !responsePending_ && !closeAfterCurrentResponse_ &&
+                     streamState_ == StreamState::PARSING);
+            handling_ = false;
         }
 
         static std::optional<Address> parseUriAddress(std::string_view uri)
@@ -223,98 +324,7 @@ namespace mynet::handler
             return std::nullopt;
         }
 
-        void sendError(int statusCode, std::string_view extraHeader = {}) noexcept
-        {
-            if (proxyState_ == ProxyState::ERROR)
-            {
-                return;
-            }
-            http::Response responseMessage;
-            responseMessage.statusCode = statusCode;
-            responseMessage.keepAlive = false;
-            if (!extraHeader.empty())
-            {
-                const size_t colon = extraHeader.find(':');
-                if (colon != std::string_view::npos)
-                {
-                    auto value = extraHeader.substr(colon + 1);
-                    while (!value.empty() && value.front() == ' ')
-                    {
-                        value.remove_prefix(1);
-                    }
-                    responseMessage.headers.push_back({std::string(extraHeader.substr(0, colon)), std::string(value)});
-                }
-            }
-            const std::string response = http::v1::serializeResponse(responseMessage);
-            [[maybe_unused]] auto result = pushResponse(response);
-            proxyState_ = ProxyState::ERROR;
-            setStage(InboundStage::ERROR);
-            setCloseAfterResponse(true);
-        }
-    };
-
-    class HandlerInboundHttp : public HandlerInbound, public http::HttpParser<http::HTTP_MODE::REQUEST>
-    {
-    public:
-        using RequestHandler = std::function<void(http::Request, http::ResponseSink)>;
-
-    private:
-        struct ResponseContext
-        {
-            std::atomic<HandlerInboundHttp *> owner{nullptr};
-            std::atomic<bool> active{true};
-            uint64_t detachToken{0};
-            std::function<void(std::function<void()>)> postTask{};
-            bool requestKeepAlive{false};
-            bool headRequest{false};
-            bool suppressBody{false};
-            bool chunked{false};
-            bool started{false};
-        };
-
-        RequestHandler requestHandler_{};
-        bool closeAfterCurrentResponse_{false};
-        bool responsePending_{false};
-        bool handling_{false};
-        bool resumePending_{false};
-        std::shared_ptr<ResponseContext> activeResponse_{};
-
-    public:
-        HandlerInboundHttp() noexcept = default;
-        explicit HandlerInboundHttp(RequestHandler requestHandler) noexcept
-            : requestHandler_(std::move(requestHandler))
-        {
-        }
-        ~HandlerInboundHttp() noexcept override = default;
-
-        HandlerInboundHttp(const HandlerInboundHttp &) = delete;
-        HandlerInboundHttp &operator=(const HandlerInboundHttp &) = delete;
-        HandlerInboundHttp(HandlerInboundHttp &&) = delete;
-        HandlerInboundHttp &operator=(HandlerInboundHttp &&) = delete;
-
-        void setRequestHandler(RequestHandler requestHandler) noexcept
-        {
-            requestHandler_ = std::move(requestHandler);
-        }
-
-        void reset() noexcept override
-        {
-            if (activeResponse_)
-            {
-                activeResponse_->active.store(false, std::memory_order_release);
-                activeResponse_->owner.store(nullptr, std::memory_order_release);
-                removeExternalDetachHook(activeResponse_->detachToken);
-                activeResponse_.reset();
-            }
-            HandlerInbound::reset();
-            resetParser();
-            closeAfterCurrentResponse_ = false;
-            responsePending_ = false;
-            handling_ = false;
-            resumePending_ = false;
-        }
-
-        void onMessageComplete() noexcept override
+        void dispatchRequest() noexcept
         {
             http::Request request;
             request.method = methodName() == nullptr ? std::string{} : std::string(methodName());
@@ -377,6 +387,8 @@ namespace mynet::handler
                     });
                 });
 
+            streamState_ = StreamState::STREAMING;
+            setStage(InboundStage::STREAMING);
             if (requestHandler_)
             {
                 requestHandler_(std::move(request), sink);
@@ -390,52 +402,38 @@ namespace mynet::handler
                 (void)sink.begin(std::move(head));
                 (void)sink.finish();
             }
-            setStage(InboundStage::STREAMING);
         }
 
-        void onParseError([[maybe_unused]] const char *reason) noexcept override
+        void sendError(int statusCode, std::string_view extraHeader = {}) noexcept
         {
-            http::Response response;
-            response.statusCode = 400;
-            response.keepAlive = false;
-            const std::string raw = http::v1::serializeResponse(response);
-            [[maybe_unused]] auto result = pushResponse(raw);
-            closeAfterCurrentResponse_ = true;
-            setCloseAfterResponse(true);
-            setStage(InboundStage::ERROR);
-        }
-
-        void onUpgrade() noexcept override { HandlerInbound::onUpgrade(); }
-
-        void handle() override
-        {
-            if (handling_)
+            if (streamState_ == StreamState::ERROR)
             {
-                resumePending_ = true;
                 return;
             }
-            handling_ = true;
-            do
+            http::Response responseMessage;
+            responseMessage.statusCode = statusCode;
+            responseMessage.keepAlive = false;
+            if (!extraHeader.empty())
             {
-                resumePending_ = false;
-                while (requestBytes() > 0 && !closeAfterCurrentResponse_ && !responsePending_)
+                const size_t colon = extraHeader.find(':');
+                if (colon != std::string_view::npos)
                 {
-                    const auto result =
-                        http::HttpParser<http::HTTP_MODE::REQUEST>::parse({requestBegin(), requestBytes()});
-                    if (result.consumed > 0)
+                    auto value = extraHeader.substr(colon + 1);
+                    while (!value.empty() && value.front() == ' ')
                     {
-                        requestConsume(result.consumed);
+                        value.remove_prefix(1);
                     }
-                    if (result.failed || result.consumed == 0)
-                    {
-                        break;
-                    }
+                    responseMessage.headers.push_back({std::string(extraHeader.substr(0, colon)), std::string(value)});
                 }
-            } while (resumePending_ && !responsePending_ && !closeAfterCurrentResponse_);
-            handling_ = false;
+            }
+            const std::string response = http::HttpSerializer<http::HTTP_MODE::RESPONSE>::serialize(responseMessage);
+            [[maybe_unused]] auto result = pushResponse(response);
+            streamState_ = StreamState::ERROR;
+            closeAfterCurrentResponse_ = true;
+            setStage(InboundStage::ERROR);
+            setCloseAfterResponse(true);
         }
 
-    private:
         template <typename F>
         static bool dispatchResponse(const std::weak_ptr<ResponseContext> &weakContext, F &&fn)
         {
@@ -485,7 +483,9 @@ namespace mynet::handler
                                    (head.statusCode >= 100 && head.statusCode < 200) || head.statusCode == 204 ||
                                    head.statusCode == 304;
             context.chunked = !context.suppressBody && context.requestKeepAlive;
-            const std::string raw = http::v1::serializeResponseHead(head, context.requestKeepAlive, context.chunked);
+            const std::string raw =
+                http::HttpSerializer<http::HTTP_MODE::RESPONSE>::serializeHead(head, context.requestKeepAlive,
+                                                                               context.chunked);
             if (!pushResponse(raw))
             {
                 failResponse(context, "failed to queue response headers");
@@ -507,7 +507,8 @@ namespace mynet::handler
                 return;
             }
             const std::string encoded =
-                context.chunked ? http::v1::serializeChunk(chunk) : std::move(chunk);
+                context.chunked ? http::HttpSerializer<http::HTTP_MODE::RESPONSE>::serializeChunk(chunk)
+                                : std::move(chunk);
             if (encoded.empty() || !pushResponse(encoded))
             {
                 failResponse(context, "failed to queue response body");
@@ -523,7 +524,8 @@ namespace mynet::handler
                 failResponse(context, "response finished before begin");
                 return;
             }
-            if (context.chunked && !pushResponse(http::v1::serializeChunkTerminator()))
+            if (context.chunked &&
+                !pushResponse(http::HttpSerializer<http::HTTP_MODE::RESPONSE>::serializeChunkTerminator()))
             {
                 failResponse(context, "failed to queue response terminator");
                 return;
@@ -544,7 +546,7 @@ namespace mynet::handler
                 http::Response response;
                 response.statusCode = 500;
                 response.keepAlive = false;
-                const std::string raw = http::v1::serializeResponse(response);
+                const std::string raw = http::HttpSerializer<http::HTTP_MODE::RESPONSE>::serialize(response);
                 [[maybe_unused]] auto queued = pushResponse(raw);
             }
             closeAfterCurrentResponse_ = true;
@@ -579,11 +581,15 @@ namespace mynet::handler
             removeExternalDetachHook(context.detachToken);
             activeResponse_.reset();
             responsePending_ = false;
+            headersProcessed_ = false;
+            isConnectMethod_ = false;
+            uri_.clear();
             if (closeAfterCurrentResponse_)
             {
                 setCloseAfterResponse(true);
                 return;
             }
+            streamState_ = StreamState::PARSING;
             if (handling_)
             {
                 resumePending_ = true;

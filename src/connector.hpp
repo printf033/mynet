@@ -134,7 +134,8 @@ namespace mynet
      */
     struct DialContext
     {
-        bool deferConnect{false}; ///< 为 true 时由异步引擎（如 io_uring Proactor）接管 ::connect()
+        bool deferConnect{false};   ///< 为 true 时由异步引擎（如 io_uring Proactor）接管 ::connect()
+        bool deferHandshake{false}; ///< 为 true 时仅建连并装配传输层，不提前启动传输层或代理协议握手（供叠层复用）
     };
 
     /**

@@ -88,7 +88,6 @@ namespace mynet::agent
               session_(root_, std::string(model_.name()))
         {
             ctx_.root = root_;
-            ctx_.bashTimeoutMs = cfg_.bashTimeoutMs;
             ctx_.toolSpilloverLimit = cfg_.toolSpilloverLimit;
         }
 
@@ -103,6 +102,7 @@ namespace mynet::agent
         {
             ctx_.loopHooks = std::move(hooks);
         }
+        inline void setToolOutbound(std::string outbound) { ctx_.toolOutbound = std::move(outbound); }
         inline void steer(Message msg) { session_.steer(std::move(msg)); }
         inline void followup(Message msg) { session_.followup(std::move(msg)); }
 
@@ -187,7 +187,6 @@ namespace mynet::agent
         {
             finalText_.clear();
             ctx_.root = root_;
-            ctx_.bashTimeoutMs = cfg_.bashTimeoutMs;
             ctx_.toolSpilloverLimit = cfg_.toolSpilloverLimit;
             ctx_.stopToken = stopToken;
 
@@ -230,19 +229,37 @@ namespace mynet::agent
                     return false;
                 }
 
-                // 1. 工具配对平衡压缩检查
+                // 1. 工具配对平衡压缩检查（结合上次服务端真实 usage 与 UTF-8 估算）
                 if (cfg_.enableCompaction)
                 {
-                    auto comp =
-                        Compactor::compactIfNeeded(session_.messages, cfg_.maxContextTokens, cfg_.compactThresholdRatio,
-                                                   cfg_.keepRecentMessages, pinnedSystem, schemaJson);
-                    if (comp.compacted && emit)
+                    size_t observedTokens = 0;
+                    if (session_.lastReportedContextTokens > 0)
                     {
-                        AgentEvent cev;
-                        cev.kind = EventKind::Compaction;
-                        cev.output = "compacted messages " + std::to_string(comp.messagesBefore) + " -> " +
-                                     std::to_string(comp.messagesAfter);
-                        emit(cev);
+                        const size_t curEst = Compactor::estimateTokens(session_.messages, "", schemaJson);
+                        observedTokens = (curEst >= session_.lastEstimateAtUsage)
+                                             ? (session_.lastReportedContextTokens +
+                                                (curEst - session_.lastEstimateAtUsage))
+                                             : curEst;
+                    }
+                    auto comp = Compactor::compactIfNeeded(session_.messages, cfg_.maxContextTokens,
+                                                           cfg_.compactThresholdRatio, cfg_.keepRecentMessages, "",
+                                                           schemaJson, nullptr, false, observedTokens);
+                    if (comp.compacted)
+                    {
+                        session_.resetContextEstimate();
+                        if (emit)
+                        {
+                            AgentEvent cev;
+                            cev.kind = EventKind::Compaction;
+                            cev.output = "compacted messages " + std::to_string(comp.messagesBefore) + " -> " +
+                                         std::to_string(comp.messagesAfter) +
+                                         " (pruned_tools=" + std::to_string(comp.prunedToolResults) +
+                                         ", truncated=" + std::to_string(comp.truncatedMessages) +
+                                         ", freed_bytes=" + std::to_string(comp.prunedBytes) +
+                                         ", est_tokens=" + std::to_string(comp.estimatedTokensBefore) + "->" +
+                                         std::to_string(comp.estimatedTokensAfter) + ")";
+                            emit(cev);
+                        }
                     }
                 }
 
@@ -276,9 +293,11 @@ namespace mynet::agent
 
                 bool overflowRecovered = false;
                 ChatOutcome outcome;
+                size_t lastReqEstimate = 0;
                 for (int attempt = 0; attempt < 2; ++attempt)
                 {
                     const auto reqMsgs = buildRequestMessages();
+                    lastReqEstimate = Compactor::estimateTokens(reqMsgs, "", schemaJson);
                     auto deltaCb = [&](const openai::StreamDelta &d)
                     {
                         if (!emit)
@@ -308,16 +327,22 @@ namespace mynet::agent
                     {
                         overflowRecovered = true;
                         const size_t tightKeep = std::max<size_t>(2, cfg_.keepRecentMessages / 2);
-                        auto comp =
-                            Compactor::compactIfNeeded(session_.messages, 1, 0.5, tightKeep, pinnedSystem, schemaJson);
+                        auto comp = Compactor::compactIfNeeded(session_.messages, cfg_.maxContextTokens, 0.5, tightKeep,
+                                                               "", schemaJson, nullptr, true, 0);
                         if (comp.compacted)
                         {
+                            session_.resetContextEstimate();
                             if (emit)
                             {
                                 AgentEvent cev;
                                 cev.kind = EventKind::Compaction;
                                 cev.output = "emergency overflow compaction: " + std::to_string(comp.messagesBefore) +
-                                             " -> " + std::to_string(comp.messagesAfter);
+                                             " -> " + std::to_string(comp.messagesAfter) +
+                                             " (pruned_tools=" + std::to_string(comp.prunedToolResults) +
+                                             ", truncated=" + std::to_string(comp.truncatedMessages) +
+                                             ", freed_bytes=" + std::to_string(comp.prunedBytes) +
+                                             ", est_tokens=" + std::to_string(comp.estimatedTokensBefore) + "->" +
+                                             std::to_string(comp.estimatedTokensAfter) + ")";
                                 emit(cev);
                             }
                             continue;
@@ -339,6 +364,19 @@ namespace mynet::agent
                 }
 
                 session_.totals.add(outcome.usage);
+                if (outcome.usage.input > 0)
+                {
+                    size_t replyEst = Compactor::estimateTextTokens(outcome.text) +
+                                      Compactor::estimateTextTokens(outcome.reasoning);
+                    for (const auto &tc : outcome.tool_calls)
+                    {
+                        replyEst += Compactor::estimateTextTokens(tc.name) +
+                                    Compactor::estimateTextTokens(tc.arguments) + 4;
+                    }
+                    session_.lastReportedContextTokens =
+                        static_cast<size_t>(outcome.usage.input + outcome.usage.output);
+                    session_.lastEstimateAtUsage = lastReqEstimate + replyEst;
+                }
                 if (emit && (outcome.usage.input > 0 || outcome.usage.output > 0 || outcome.usage.cachedInput > 0 ||
                              outcome.usage.reasoning > 0))
                 {

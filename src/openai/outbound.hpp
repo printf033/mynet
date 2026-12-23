@@ -2,6 +2,11 @@
 
 #include "../handler.hpp"
 #include "../http/parser.hpp"
+#include "../http/serializer.hpp"
+#include "../http2/frame.hpp"
+#include "../http2/hpack.hpp"
+#include "../http2/parser.hpp"
+#include "../http2/serializer.hpp"
 #include "protocol.hpp"
 
 namespace mynet::handler
@@ -37,6 +42,7 @@ namespace mynet::handler
         std::string basePath_{std::string(openai::kDefaultBasePath)};
         std::string apiKey_{};
         openai::ChatCompletionRequest request_{};
+        bool secureTransport_{false};
         bool clientMode_{false};
         bool requestSent_{false};
 
@@ -46,6 +52,11 @@ namespace mynet::handler
         std::string jsonBodyBuf_{};
         DeltaCallback onDelta_{nullptr};
         CompleteCallback onComplete_{nullptr};
+        http::HTTP_VERSION httpVersion_{http::HTTP_VERSION::HTTP1};
+        FrameDecoder h2FrameDecoder_{};
+        http2::HpackDecoder h2HpackDecoder_{};
+        int h2StatusCode_{0};
+        bool h2IsSse_{false};
 
     public:
         explicit HandlerOutboundOpenAi(const Address &target)
@@ -57,13 +68,14 @@ namespace mynet::handler
         HandlerOutboundOpenAi(std::string host, uint16_t port, std::string basePath, std::string apiKey,
                               openai::ChatCompletionRequest req, const Address &target,
                               std::shared_ptr<SharedState> state = nullptr, DeltaCallback onDelta = nullptr,
-                              CompleteCallback onComplete = nullptr)
+                              CompleteCallback onComplete = nullptr, bool secureTransport = false)
             : HandlerOutbound(target),
               host_(std::move(host)),
               port_(port),
               basePath_(basePath.empty() ? std::string(openai::kDefaultBasePath) : std::move(basePath)),
               apiKey_(std::move(apiKey)),
               request_(std::move(req)),
+              secureTransport_(secureTransport),
               clientMode_(true),
               state_(state != nullptr ? std::move(state) : std::make_shared<SharedState>()),
               onDelta_(std::move(onDelta)),
@@ -77,6 +89,8 @@ namespace mynet::handler
         }
 
         [[nodiscard]] const std::shared_ptr<SharedState> &sharedState() const noexcept { return state_; }
+        void setHttpVersion(http::HTTP_VERSION version) noexcept { httpVersion_ = version; }
+        [[nodiscard]] http::HTTP_VERSION httpVersion() const noexcept { return httpVersion_; }
 
         void reset() noexcept override
         {
@@ -86,6 +100,10 @@ namespace mynet::handler
             sse_.reset();
             acc_.reset();
             jsonBodyBuf_.clear();
+            h2FrameDecoder_ = {};
+            h2HpackDecoder_.reset();
+            h2StatusCode_ = 0;
+            h2IsSse_ = false;
         }
 
         void handle() override
@@ -108,6 +126,11 @@ namespace mynet::handler
             }
             if (requestBytes() == 0)
             {
+                return;
+            }
+            if (httpVersion_ == http::HTTP_VERSION::HTTP2)
+            {
+                handleHttp2Response();
                 return;
             }
             const std::string input(requestBegin(), requestBytes());
@@ -255,34 +278,123 @@ namespace mynet::handler
         }
 
     private:
+        void handleHttp2Response()
+        {
+            constexpr uint32_t kStreamId = 1;
+            while (requestBytes() >= frame::kHeaderBytes)
+            {
+                auto frameRes = h2FrameDecoder_.nextView(requestBuffer_);
+                if (!frameRes.has_value())
+                {
+                    onParseError("OpenAI HTTP/2 invalid frame");
+                    return;
+                }
+                if (!frameRes->has_value())
+                {
+                    return;
+                }
+                const auto &f = **frameRes;
+                if (f.type == FRAME_TYPE::SETTINGS)
+                {
+                    if (!f.hasFlag(FrameFlags::kAck))
+                    {
+                        std::string ack;
+                        appendFrame(ack, FrameView{.streamId = 0,
+                                                   .type = FRAME_TYPE::SETTINGS,
+                                                   .flags = FrameFlags::kAck,
+                                                   .payload = ""});
+                        [[maybe_unused]] auto _ = pushResponse(std::move(ack));
+                    }
+                }
+                else if (f.type == FRAME_TYPE::HEADERS && f.streamId == kStreamId)
+                {
+                    auto decRes = h2HpackDecoder_.decode(f.payload);
+                    if (!decRes.has_value())
+                    {
+                        onParseError("OpenAI HTTP/2 HPACK decode error");
+                        return;
+                    }
+                    auto resp = http::responseFromHeaderBlock(*decRes);
+                    if (!resp)
+                    {
+                        onParseError("OpenAI HTTP/2 malformed response headers");
+                        return;
+                    }
+                    h2StatusCode_ = resp->statusCode;
+                    const std::string_view ct = http::findHeader(resp->headers, "content-type").value_or("");
+                    h2IsSse_ = (h2StatusCode_ >= 200 && h2StatusCode_ < 300) &&
+                               (http::istartsWith(ct, "text/event-stream") ||
+                                ct.find("text/event-stream") != std::string_view::npos);
+                    if (state_ != nullptr)
+                    {
+                        state_->outcome.httpStatus = h2StatusCode_;
+                        state_->isSse = h2IsSse_;
+                    }
+                    if (f.hasFlag(FrameFlags::kEndStream))
+                    {
+                        onMessageComplete();
+                        return;
+                    }
+                }
+                else if (f.type == FRAME_TYPE::DATA && f.streamId == kStreamId)
+                {
+                    if (!f.payload.empty())
+                    {
+                        onBodyChunk(f.payload);
+                    }
+                    if (f.hasFlag(FrameFlags::kEndStream))
+                    {
+                        onMessageComplete();
+                        return;
+                    }
+                }
+            }
+        }
+
         void sendChatHttpRequest()
         {
-            const std::string body = openai::buildChatRequestJson(request_);
-            const std::string path = (basePath_ == "/" ? "" : basePath_) + "/chat/completions";
-
-            std::string req;
-            req.reserve(256 + path.size() + body.size());
-            req.append("POST ").append(path).append(" HTTP/1.1\r\nHost: ").append(host_);
-            if (port_ != 80 && port_ != 443)
+            http::Request req;
+            req.method = "POST";
+            req.target = (basePath_ == "/" ? "" : basePath_) + "/chat/completions";
+            req.authority = host_;
+            const uint16_t defaultPort = secureTransport_ ? 443 : 80;
+            if (port_ != defaultPort)
             {
-                req.push_back(':');
-                req.append(std::to_string(port_));
+                req.authority.push_back(':');
+                req.authority.append(std::to_string(port_));
             }
-            req.append("\r\nUser-Agent: codex_cli_rs/0.1.0\r\nContent-Type: application/json\r\nAccept: ");
-            req.append(request_.stream ? "text/event-stream" : "application/json");
-            req.append("\r\nConnection: close\r\n");
+            req.headers.push_back({"User-Agent", "codex_cli_rs/0.1.0"});
+            req.headers.push_back({"Content-Type", "application/json"});
+            req.headers.push_back({"Accept", request_.stream ? "text/event-stream" : "application/json"});
             if (!apiKey_.empty())
             {
-                req.append("Authorization: Bearer ").append(apiKey_).append("\r\n");
+                req.headers.push_back({"Authorization", "Bearer " + apiKey_});
             }
             for (const auto &[k, v] : request_.extraHeaders)
             {
-                req.append(k).append(": ").append(v).append("\r\n");
+                req.headers.push_back({k, v});
             }
-            req.append("Content-Length: ").append(std::to_string(body.size())).append("\r\n\r\n");
-            req.append(body);
+            req.body = openai::buildChatRequestJson(request_);
 
-            [[maybe_unused]] auto _ = pushResponse(std::move(req));
+            if (httpVersion_ == http::HTTP_VERSION::HTTP2)
+            {
+                req.majorVersion = 2;
+                req.scheme = secureTransport_ ? "https" : "http";
+                std::string wire;
+                wire.append("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+                appendFrame(wire, FrameView{.streamId = 0, .type = FRAME_TYPE::SETTINGS, .flags = 0, .payload = ""});
+                const std::string encodedHeaders = http2::HpackEncoder::encode(http::requestToHeaderBlock(req));
+                http2::Http2Serializer<http::HTTP_MODE::REQUEST>::appendHeaderBlock(
+                    wire, 1, encodedHeaders, req.body.empty(), frame::kDefaultMaxFrameSize);
+                if (!req.body.empty())
+                {
+                    http2::Http2Serializer<http::HTTP_MODE::REQUEST>::appendData(wire, 1, req.body, true);
+                }
+                [[maybe_unused]] auto _ = pushResponse(std::move(wire));
+                return;
+            }
+            req.headers.push_back({"Connection", "close"});
+            [[maybe_unused]] auto _ = pushResponse(http::HttpSerializer<http::HTTP_MODE::REQUEST>::serialize(req));
         }
     };
 } // namespace mynet::handler

@@ -103,9 +103,13 @@ if(CLANG_BPF_EXE AND MYNET_BPF_HELPER_HEADER)
     set(MYNET_BPF_SRC "${CMAKE_CURRENT_SOURCE_DIR}/ebpf.bpf.c")
     set(MYNET_BPF_OBJ "${CMAKE_CURRENT_BINARY_DIR}/ebpf.bpf.o")
     set(MYNET_BPF_EMBED "${CMAKE_CURRENT_SOURCE_DIR}/ebpfEmbedded.hpp")
+    set(MYNET_BPF_COMPILER "${CLANG_BPF_EXE}")
+    if(MYNET_USE_CCACHE AND MYNET_CCACHE_PROGRAM)
+        set(MYNET_BPF_COMPILER "${MYNET_CCACHE_PROGRAM}" "${CLANG_BPF_EXE}")
+    endif()
     add_custom_command(
         OUTPUT "${MYNET_BPF_OBJ}" "${MYNET_BPF_EMBED}"
-        COMMAND ${CLANG_BPF_EXE} -O2 -g -target bpf -I${MYNET_BPF_HELPER_HEADER}/.. -c "${MYNET_BPF_SRC}" -o "${MYNET_BPF_OBJ}"
+        COMMAND ${MYNET_BPF_COMPILER} -O2 -g -target bpf -I${MYNET_BPF_HELPER_HEADER}/.. -c "${MYNET_BPF_SRC}" -o "${MYNET_BPF_OBJ}"
         COMMAND ${CMAKE_COMMAND} -E echo "eBPF kernel bytecode compiled: ${MYNET_BPF_OBJ}"
         DEPENDS "${MYNET_BPF_SRC}"
         COMMENT "Compiling eBPF kernel program ${MYNET_BPF_SRC}"

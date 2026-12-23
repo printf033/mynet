@@ -130,10 +130,13 @@ namespace mynet::agent
 
         inline void setLoopHooks(handler::HandlerOutboundHttp::ClientLoopHooks hooks)
         {
-            if (dialer_ != nullptr)
-            {
-                dialer_->setLoopHooks(std::move(hooks));
-            }
+            hooksOverride_ = std::move(hooks);
+        }
+
+        inline void setOutboundPolicy(std::string outboundTag, std::string inboundTag = "agent")
+        {
+            outboundOverride_ = std::move(outboundTag);
+            inboundTag_ = inboundTag.empty() ? std::string("agent") : std::move(inboundTag);
         }
 
         [[nodiscard]] static inline std::string buildRequestBody(const std::vector<Message> &messages,
@@ -244,7 +247,8 @@ namespace mynet::agent
                 };
 
                 lastOut = dialer_->dialChat(req, onDelta ? deltaWrap : handler::HandlerOutboundOpenAi::DeltaCallback{},
-                                            stopToken, timeout_);
+                                            stopToken, timeout_, hooksOverride_ ? &(*hooksOverride_) : nullptr,
+                                            outboundOverride_, inboundTag_);
 
                 if (lastOut.ok())
                 {
@@ -281,6 +285,9 @@ namespace mynet::agent
         std::string initError_{};
         std::chrono::milliseconds timeout_{std::chrono::seconds(120)};
         size_t maxRetries_{2};
+        std::optional<handler::HandlerOutboundHttp::ClientLoopHooks> hooksOverride_{std::nullopt};
+        std::string outboundOverride_{};
+        std::string inboundTag_{"agent"};
     };
 
 } // namespace mynet::agent

@@ -653,7 +653,7 @@ namespace mynet::handler
 /**
          * @brief 混合代理入站状态机 (自动自适应 SOCKS4 / SOCKS5 与 HTTP Proxy)
          */
-        class HandlerInboundMixed : public MuxInboundHandler<HandlerInboundSocks, HandlerInboundHttpProxy>
+        class HandlerInboundMixed : public MuxInboundHandler<HandlerInboundSocks, HandlerInboundHttp>
         {
         public:
             using AuthCallback = std::function<bool(std::string_view user, std::string_view pass)>;
@@ -678,7 +678,7 @@ namespace mynet::handler
                 {
                     s->setAuthenticator(authCallback_);
                 }
-                else if (auto *h = std::get_if<HandlerInboundHttpProxy>(&activeVariant_); h != nullptr)
+                else if (auto *h = std::get_if<HandlerInboundHttp>(&activeVariant_); h != nullptr)
                 {
                     h->setAuthenticator(authCallback_);
                 }
@@ -707,7 +707,7 @@ namespace mynet::handler
                     else
                     {
                         mode_ = Mode::HTTP;
-                        auto &h = emplaceChild<HandlerInboundHttpProxy>();
+                        auto &h = emplaceChild<HandlerInboundHttp>();
                         if (authCallback_)
                             h.setAuthenticator(authCallback_);
                     }

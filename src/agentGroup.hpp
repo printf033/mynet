@@ -448,6 +448,7 @@ namespace mynet::agent
         std::string agentId{"default"};
         EventKind kind{EventKind::Text};
         std::string name{};
+        std::string args{};
         std::string output{};
         bool ok{true};
         Usage usage{};
@@ -509,7 +510,8 @@ namespace mynet::agent
             er.agentId = agentId.empty() ? "default" : std::string(agentId);
             er.kind = e.kind;
             er.name = e.name;
-            er.output = e.output.size() > 512 ? e.output.substr(0, 512) : e.output;
+            er.args = e.args;
+            er.output = e.output.size() > 8192 ? e.output.substr(0, 8192) : e.output;
             er.ok = e.ok;
             er.usage = e.usage;
             if (events_.size() >= 256)
@@ -619,10 +621,24 @@ namespace mynet::agent
                 out += json::quote(eventKindName(ev.kind));
                 out += ",\"name\":";
                 out += json::quote(ev.name);
+                if (!ev.args.empty())
+                {
+                    out += ",\"args\":";
+                    out += json::quote(ev.args);
+                }
                 out += ",\"output\":";
                 out += json::quote(ev.output);
                 out += ",\"ok\":";
                 out += (ev.ok ? "true" : "false");
+                if (ev.kind == EventKind::Usage)
+                {
+                    const uint64_t ctxTokens = ev.usage.input + ev.usage.output;
+                    if (ctxTokens > 0)
+                    {
+                        out += ",\"contextTokens\":";
+                        out += std::to_string(ctxTokens);
+                    }
+                }
                 out += "}";
             }
             out += "]}";
@@ -729,6 +745,9 @@ namespace mynet::agent
         std::string upstreamUrl;
         std::string upstreamApiKey;
         std::string upstreamModel;
+        bool upstreamHttp2{false};
+        std::string outbound;
+        std::string toolOutbound;
         AgentConfig agentConfig{};
 
         std::vector<std::string> inboundTags{};
@@ -755,10 +774,13 @@ namespace mynet::agent
             modelName = c.model;
 
             const bool upstreamChanged = (upstreamUrl != c.upstreamUrl || upstreamApiKey != c.upstreamApiKey ||
-                                          upstreamModel != c.upstreamModel);
+                                          upstreamModel != c.upstreamModel || upstreamHttp2 != c.upstreamHttp2);
             upstreamUrl = c.upstreamUrl;
             upstreamApiKey = c.upstreamApiKey;
             upstreamModel = c.upstreamModel;
+            upstreamHttp2 = c.upstreamHttp2;
+            outbound = c.outbound;
+            toolOutbound = c.toolOutbound;
             agentConfig = c;
 
             if (upstreamChanged && configManagedDialer_)
@@ -771,6 +793,7 @@ namespace mynet::agent
                 if (auto dl = DialerOpenAi::fromUrl("agent-" + id, upstreamUrl, upstreamApiKey, upstreamModel); dl)
                 {
                     dialer = *dl;
+                    dialer->setHttp2(upstreamHttp2);
                     configManagedDialer_ = true;
                 }
             }
@@ -808,6 +831,11 @@ namespace mynet::agent
                 rt->upstreamModel = upModel;
             }
             return rt;
+        }
+
+        [[nodiscard]] inline const std::string &effectiveToolOutbound() const noexcept
+        {
+            return !toolOutbound.empty() ? toolOutbound : outbound;
         }
 
         [[nodiscard]] inline bool matchesInbound(std::string_view inboundTag) const noexcept
@@ -948,14 +976,10 @@ namespace mynet::agent
             }
             else
             {
-                const auto mTimeout = std::chrono::milliseconds(rt->agentConfig.modelTimeoutMs);
+                constexpr auto mIdleTimeout = std::chrono::seconds(120);
                 if (rt->dialer != nullptr)
                 {
-                    if (rt->loopHooks.active() && !rt->dialer->loopHooks().active())
-                    {
-                        rt->dialer->setLoopHooks(rt->loopHooks);
-                    }
-                    ownedOpenAi = std::make_unique<OpenAiModel>(rt->dialer, mTimeout);
+                    ownedOpenAi = std::make_unique<OpenAiModel>(rt->dialer, mIdleTimeout);
                 }
                 else if (!rt->upstreamUrl.empty())
                 {
@@ -964,14 +988,21 @@ namespace mynet::agent
                             ? rt->upstreamModel
                             : (!modelOverride.empty() ? std::string(modelOverride) : rt->modelName);
                     ownedOpenAi = std::make_unique<OpenAiModel>(rt->upstreamUrl, rt->upstreamApiKey, chosenModel,
-                                                                DialerOptions{}, mTimeout);
-                    ownedOpenAi->setLoopHooks(rt->loopHooks);
+                                                                DialerOptions{}, mIdleTimeout);
+                    if (ownedOpenAi->dialer() != nullptr)
+                    {
+                        ownedOpenAi->dialer()->setHttp2(rt->upstreamHttp2);
+                    }
                 }
                 else
                 {
                     ownedOpenAi = std::make_unique<OpenAiModel>(OpenAiModel::fromEnv());
+                }
+                if (rt->loopHooks.active() || rt->loopHooks.routeAndDial || rt->loopHooks.routeAndDialTunnel)
+                {
                     ownedOpenAi->setLoopHooks(rt->loopHooks);
                 }
+                ownedOpenAi->setOutboundPolicy(rt->outbound, "agent");
                 modelPtr = ownedOpenAi.get();
             }
 
@@ -1001,6 +1032,7 @@ namespace mynet::agent
             (void)parentRunId;
             Agent agent(rt->workspace, *modelPtr, std::move(tools), cfg, rt->approveFn);
             agent.setLoopHooks(rt->loopHooks);
+            agent.setToolOutbound(rt->effectiveToolOutbound());
 
             std::string errorMsg;
             Usage totalUsage{};
@@ -1409,6 +1441,12 @@ namespace mynet::agent
                     effective.upstreamApiKey = mc.upstreamApiKey;
                 if (!mc.upstreamModel.empty())
                     effective.upstreamModel = mc.upstreamModel;
+                if (mc.upstreamHttp2.has_value())
+                    effective.upstreamHttp2 = *mc.upstreamHttp2;
+                if (!mc.outbound.empty())
+                    effective.outbound = mc.outbound;
+                if (!mc.toolOutbound.empty())
+                    effective.toolOutbound = mc.toolOutbound;
                 if (!mc.systemPrompt.empty())
                     effective.systemPrompt = mc.systemPrompt;
                 if (!mc.effort.empty())
@@ -1675,6 +1713,10 @@ namespace mynet::agent
                 out += json::quote(rt.workspace);
                 out += ",\"upstreamModel\":";
                 out += json::quote(rt.upstreamModel);
+                out += ",\"outbound\":";
+                out += json::quote(rt.outbound);
+                out += ",\"toolOutbound\":";
+                out += json::quote(rt.toolOutbound);
                 out += ",\"inboundTags\":[";
                 for (size_t i = 0; i < rt.inboundTags.size(); ++i)
                 {

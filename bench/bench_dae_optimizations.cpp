@@ -790,8 +790,8 @@ void benchHttp1ThroughputComparison()
                 ::setsockopt(inFd, SOL_SOCKET, SO_RCVBUF, &bufSize, sizeof(bufSize));
                 ::setsockopt(inFd, SOL_SOCKET, SO_SNDBUF, &bufSize, sizeof(bufSize));
 
-                // 1. 真实 HTTP/1.1 协议首部解析 (使用 HandlerInboundHttpProxy 状态机)
-                HandlerInboundHttpProxy httpHandler;
+                // 1. 真实 HTTP/1.1 协议首部解析 (使用 HandlerInboundHttp 状态机)
+                HandlerInboundHttp httpHandler;
                 char handshakeBuf[1024];
                 ssize_t n = ::read(inFd, handshakeBuf, sizeof(handshakeBuf));
                 if (n > 0)
@@ -898,8 +898,8 @@ void benchHttp1ThroughputComparison()
                 ::setsockopt(inFd, SOL_SOCKET, SO_RCVBUF, &bufSize, sizeof(bufSize));
                 ::setsockopt(inFd, SOL_SOCKET, SO_SNDBUF, &bufSize, sizeof(bufSize));
 
-                // 1. 真实 HTTP/1.1 协议首部解析 (使用 HandlerInboundHttpProxy 状态机)
-                HandlerInboundHttpProxy httpHandler;
+                // 1. 真实 HTTP/1.1 协议首部解析 (使用 HandlerInboundHttp 状态机)
+                HandlerInboundHttp httpHandler;
                 char handshakeBuf[1024];
                 ssize_t n = ::read(inFd, handshakeBuf, sizeof(handshakeBuf));
                 if (n > 0)

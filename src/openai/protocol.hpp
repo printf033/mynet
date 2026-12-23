@@ -1395,7 +1395,7 @@ namespace mynet::handler
                         message.headers.push_back({"Content-Type", "application/json"});
                         message.body = body;
                         message.keepAlive = ctrl->keepAlive && !closeAfter;
-                        const std::string response = http::v1::serializeResponse(message);
+                        const std::string response = http::HttpSerializer<http::HTTP_MODE::RESPONSE>::serialize(message);
                         [[maybe_unused]] auto _ = ctrl->handler->pushResponse(response);
                         if (closeAfter)
                         {

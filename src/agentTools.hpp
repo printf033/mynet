@@ -215,10 +215,10 @@ namespace mynet::agent
     {
         std::string root{"."};
         std::vector<TodoItem> todos{};
-        int bashTimeoutMs{30000};
         size_t toolSpilloverLimit{32768};
         std::stop_token stopToken{};
         handler::HandlerOutboundHttp::ClientLoopHooks loopHooks{};
+        std::string toolOutbound{};
     };
 
     struct Tool
@@ -843,25 +843,322 @@ namespace mynet::agent
         }
     };
 
+    namespace detail
+    {
+        /// @brief 长耗时 Bash 命令后台巡检表：到达检查窗口不强杀进程，转入后台供模型巡检/继续等待/主动终止
+        class BashJobManager
+        {
+        public:
+            static constexpr int kDefaultCheckIntervalMs = 30000;
+            static constexpr size_t kMaxCaptureBytes = 64 * 1024;
+
+            struct Job
+            {
+                std::string id{};
+                std::string command{};
+                pid_t pid{-1};
+                int readFd{-1};
+                std::chrono::steady_clock::time_point startTime{};
+                std::chrono::steady_clock::time_point lastOutputTime{};
+                std::string output{};
+                bool truncated{false};
+                bool exited{false};
+                int exitCode{-1};
+                bool killed{false};
+                std::mutex mu{};
+
+                ~Job() { closeFd(); }
+
+                void closeFd() noexcept
+                {
+                    if (readFd >= 0)
+                    {
+                        ::close(readFd);
+                        readFd = -1;
+                    }
+                }
+
+                void drainNonBlocking()
+                {
+                    if (readFd < 0)
+                        return;
+                    char buf[4096];
+                    while (true)
+                    {
+                        const ssize_t n = ::read(readFd, buf, sizeof(buf));
+                        if (n > 0)
+                        {
+                            lastOutputTime = std::chrono::steady_clock::now();
+                            if (output.size() < kMaxCaptureBytes)
+                            {
+                                const size_t avail = kMaxCaptureBytes - output.size();
+                                if (static_cast<size_t>(n) <= avail)
+                                {
+                                    output.append(buf, static_cast<size_t>(n));
+                                }
+                                else
+                                {
+                                    output.append(buf, avail);
+                                    truncated = true;
+                                }
+                            }
+                            else
+                            {
+                                truncated = true;
+                            }
+                        }
+                        else if (n == 0)
+                        {
+                            closeFd();
+                            break;
+                        }
+                        else
+                        {
+                            if (errno == EINTR)
+                                continue;
+                            break;
+                        }
+                    }
+                }
+
+                void reapNonBlocking()
+                {
+                    if (exited || pid <= 0)
+                        return;
+                    int status = 0;
+                    const pid_t r = ::waitpid(pid, &status, WNOHANG);
+                    if (r == pid)
+                    {
+                        drainNonBlocking();
+                        closeFd();
+                        exited = true;
+                        exitCode = WIFEXITED(status) ? WEXITSTATUS(status)
+                                                     : (WIFSIGNALED(status) ? (128 + WTERMSIG(status)) : -1);
+                    }
+                }
+
+                void terminate()
+                {
+                    if (!exited && pid > 0)
+                    {
+                        killed = true;
+                        ::kill(-pid, SIGTERM);
+                        for (int i = 0; i < 10; ++i)
+                        {
+                            reapNonBlocking();
+                            if (exited)
+                                return;
+                            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                        }
+                        ::kill(-pid, SIGKILL);
+                        int status = 0;
+                        ::waitpid(pid, &status, 0);
+                        drainNonBlocking();
+                        closeFd();
+                        exited = true;
+                        exitCode = WIFEXITED(status) ? WEXITSTATUS(status)
+                                                     : (WIFSIGNALED(status) ? (128 + WTERMSIG(status)) : -1);
+                    }
+                }
+
+                [[nodiscard]] std::string formatSnapshot() const
+                {
+                    const auto now = std::chrono::steady_clock::now();
+                    const auto elapsedS =
+                        std::chrono::duration_cast<std::chrono::seconds>(now - startTime).count();
+                    const auto idleS =
+                        std::chrono::duration_cast<std::chrono::seconds>(now - lastOutputTime).count();
+                    std::string out;
+                    if (exited)
+                    {
+                        out = "[exit " + std::to_string(exitCode) + "] job_id=" + id +
+                              " elapsed=" + std::to_string(elapsedS) + "s\n";
+                    }
+                    else
+                    {
+                        out = "[running] job_id=" + id + " elapsed=" + std::to_string(elapsedS) +
+                              "s idle=" + std::to_string(idleS) +
+                              "s (still running; call bash with action=\"wait\"/\"status\" to inspect or "
+                              "action=\"kill\" to stop)\n";
+                    }
+                    if (!output.empty())
+                    {
+                        out += output;
+                        if (truncated)
+                            out += "\n...[truncated]";
+                    }
+                    return out;
+                }
+            };
+
+            static BashJobManager &instance() noexcept
+            {
+                static BashJobManager inst;
+                return inst;
+            }
+
+            [[nodiscard]] std::expected<std::shared_ptr<Job>, std::string>
+            spawn(std::string_view command, std::string_view cwd)
+            {
+                auto scrubbedEnv = safety::buildScrubbedEnv();
+                std::vector<char *> envp;
+                envp.reserve(scrubbedEnv.size() + 1);
+                for (auto &e : scrubbedEnv)
+                {
+                    envp.push_back(e.data());
+                }
+                envp.push_back(nullptr);
+
+                int pipeFd[2]{-1, -1};
+                if (::pipe2(pipeFd, O_CLOEXEC) != 0)
+                {
+                    return std::unexpected("failed to create pipe");
+                }
+                const pid_t pid = ::fork();
+                if (pid < 0)
+                {
+                    ::close(pipeFd[0]);
+                    ::close(pipeFd[1]);
+                    return std::unexpected("failed to fork");
+                }
+                if (pid == 0)
+                {
+                    ::setpgid(0, 0);
+                    ::close(pipeFd[0]);
+                    ::dup2(pipeFd[1], STDOUT_FILENO);
+                    ::dup2(pipeFd[1], STDERR_FILENO);
+                    ::close(pipeFd[1]);
+                    if (!cwd.empty())
+                    {
+                        std::string dir(cwd);
+                        [[maybe_unused]] int ch = ::chdir(dir.c_str());
+                    }
+                    std::string cmdStr(command);
+                    ::execle("/bin/sh", "sh", "-c", cmdStr.c_str(), static_cast<char *>(nullptr), envp.data());
+                    _exit(127);
+                }
+
+                ::setpgid(pid, pid);
+                ::close(pipeFd[1]);
+                const int flags = ::fcntl(pipeFd[0], F_GETFL, 0);
+                if (flags >= 0)
+                {
+                    ::fcntl(pipeFd[0], F_SETFL, flags | O_NONBLOCK);
+                }
+
+                auto job = std::make_shared<Job>();
+                const auto now = std::chrono::steady_clock::now();
+                job->command = std::string(command);
+                job->pid = pid;
+                job->readFd = pipeFd[0];
+                job->startTime = now;
+                job->lastOutputTime = now;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    job->id = "j" + std::to_string(++nextId_);
+                    jobs_[job->id] = job;
+                }
+                return job;
+            }
+
+            [[nodiscard]] std::shared_ptr<Job> find(std::string_view id)
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                auto it = jobs_.find(std::string(id));
+                return (it != jobs_.end()) ? it->second : nullptr;
+            }
+
+            void erase(std::string_view id)
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                jobs_.erase(std::string(id));
+            }
+
+            [[nodiscard]] std::string waitFor(const std::shared_ptr<Job> &job, int waitMs,
+                                              std::stop_token stopToken)
+            {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(waitMs);
+                while (true)
+                {
+                    {
+                        std::lock_guard<std::mutex> lk(job->mu);
+                        job->drainNonBlocking();
+                        job->reapNonBlocking();
+                        if (job->exited)
+                        {
+                            std::string out = job->formatSnapshot();
+                            erase(job->id);
+                            return out;
+                        }
+                        if (stopToken.stop_requested())
+                        {
+                            job->terminate();
+                            std::string out = job->formatSnapshot();
+                            erase(job->id);
+                            return out;
+                        }
+                    }
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now >= deadline)
+                    {
+                        std::lock_guard<std::mutex> lk(job->mu);
+                        return job->formatSnapshot();
+                    }
+                    const auto slice = std::min<int64_t>(
+                        100, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+                    int rfd = -1;
+                    {
+                        std::lock_guard<std::mutex> lk(job->mu);
+                        rfd = job->readFd;
+                    }
+                    if (rfd >= 0)
+                    {
+                        pollfd pfd{.fd = rfd, .events = POLLIN, .revents = 0};
+                        ::poll(&pfd, 1, static_cast<int>(std::max<int64_t>(1, slice)));
+                    }
+                    else
+                    {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(std::max<int64_t>(1, slice)));
+                    }
+                }
+            }
+
+        private:
+            std::mutex mu_{};
+            uint64_t nextId_{0};
+            std::unordered_map<std::string, std::shared_ptr<Job>> jobs_{};
+        };
+    } // namespace detail
+
     class BashTool final : public Tool
     {
     public:
         [[nodiscard]] std::string_view name() const noexcept override { return "bash"; }
         [[nodiscard]] std::string_view description() const noexcept override
         {
-            return "Run a shell command in workspace root with scrubbed environment and timeout.";
+            return "Run a shell command in workspace root with scrubbed environment. Long-running commands are NOT "
+                   "killed automatically; after check_interval_ms they continue in the background and return a job_id "
+                   "so you can inspect/wait/kill with action=\"status\"|\"wait\"|\"kill\".";
         }
         [[nodiscard]] std::string_view parametersSchema() const noexcept override
         {
-            return R"({"type":"object","properties":{"command":{"type":"string"},"timeout_ms":{"type":"integer"}},"required":["command"]})";
+            return R"({"type":"object","properties":{"action":{"type":"string","enum":["run","status","wait","kill"]},"command":{"type":"string"},"job_id":{"type":"string"},"check_interval_ms":{"type":"integer"}}})";
         }
         [[nodiscard]] bool isReadOnly(const json::Value &args) const noexcept override
         {
+            const std::string_view act = args["action"].asString("run");
+            if (act == "status" || act == "wait")
+                return true;
             return safety::commandIsReadOnly(args["command"].asString(""));
         }
         [[nodiscard]] bool supportsParallel(const json::Value &) const noexcept override { return false; }
         [[nodiscard]] Risk risk(const json::Value &args) const noexcept override
         {
+            const std::string_view act = args["action"].asString("run");
+            if (act == "status" || act == "wait")
+                return Risk::Low;
+            if (act == "kill")
+                return Risk::Medium;
             const std::string_view cmd = args["command"].asString("");
             if (safety::commandIsHighRisk(cmd))
             {
@@ -871,6 +1168,11 @@ namespace mynet::agent
         }
         [[nodiscard]] std::string summarize(const json::Value &args) const override
         {
+            const std::string_view act = args["action"].asString("run");
+            if (act != "run")
+            {
+                return "bash " + std::string(act) + " " + std::string(args["job_id"].asString(""));
+            }
             const std::string_view cmd = args["command"].asString("");
             return "bash: " + safety::canonicalCommandPrefix(cmd) +
                    (cmd.size() > 64 ? " (...)" : "");
@@ -878,6 +1180,47 @@ namespace mynet::agent
 
         [[nodiscard]] std::expected<std::string, std::string> run(const json::Value &args, ToolCtx &ctx) override
         {
+            const std::string_view action = args["action"].asString("run");
+            const int64_t reqCheck = args["check_interval_ms"].asInt(detail::BashJobManager::kDefaultCheckIntervalMs);
+            const int checkMs = static_cast<int>(std::clamp<int64_t>(reqCheck, 100, 300000));
+
+            if (action == "status" || action == "wait" || action == "kill")
+            {
+                const std::string_view jid = args["job_id"].asString("");
+                if (jid.empty())
+                {
+                    return std::unexpected("missing `job_id`");
+                }
+                auto job = detail::BashJobManager::instance().find(jid);
+                if (!job)
+                {
+                    return std::unexpected("unknown job_id: " + std::string(jid));
+                }
+                if (action == "status")
+                {
+                    std::lock_guard<std::mutex> lk(job->mu);
+                    job->drainNonBlocking();
+                    job->reapNonBlocking();
+                    std::string out = job->formatSnapshot();
+                    if (job->exited)
+                        detail::BashJobManager::instance().erase(jid);
+                    return detail::truncateSpillover(out, ctx.toolSpilloverLimit);
+                }
+                if (action == "kill")
+                {
+                    std::string out;
+                    {
+                        std::lock_guard<std::mutex> lk(job->mu);
+                        job->terminate();
+                        out = job->formatSnapshot();
+                    }
+                    detail::BashJobManager::instance().erase(jid);
+                    return detail::truncateSpillover(out, ctx.toolSpilloverLimit);
+                }
+                return detail::truncateSpillover(
+                    detail::BashJobManager::instance().waitFor(job, checkMs, ctx.stopToken), ctx.toolSpilloverLimit);
+            }
+
             const std::string_view command = args["command"].asString("");
             if (command.empty())
             {
@@ -887,16 +1230,14 @@ namespace mynet::agent
             {
                 return std::unexpected("privilege escalation commands are refused");
             }
-            const int defaultTimeout = ctx.bashTimeoutMs > 0 ? ctx.bashTimeoutMs : 30000;
-            const int64_t reqTimeout = args["timeout_ms"].asInt(defaultTimeout);
-            const int timeoutMs = static_cast<int>(std::clamp<int64_t>(reqTimeout, 100, 300000));
 
-            auto res = safety::runShellCommand(command, ctx.root, timeoutMs, 64 * 1024, ctx.stopToken);
-            if (!res)
+            auto spawned = detail::BashJobManager::instance().spawn(command, ctx.root);
+            if (!spawned)
             {
-                return std::unexpected(res.error());
+                return std::unexpected(spawned.error());
             }
-            return detail::truncateSpillover(*res, ctx.toolSpilloverLimit);
+            return detail::truncateSpillover(
+                detail::BashJobManager::instance().waitFor(*spawned, checkMs, ctx.stopToken), ctx.toolSpilloverLimit);
         }
     };
 
@@ -1014,10 +1355,12 @@ namespace mynet::agent
             const std::string method(args["method"].asString("GET"));
             const int64_t timeoutMs = std::clamp<int64_t>(args["timeout_ms"].asInt(15000), 500, 60000);
 
+            const bool explicitProxy = !ctx.toolOutbound.empty() && ctx.toolOutbound != "router" &&
+                                       ctx.toolOutbound != "direct" && ctx.toolOutbound != "block";
             std::string curUrl(rawUrl);
             for (int hop = 0; hop < 4; ++hop)
             {
-                if (auto ssrf = detail::ssrfCheckUrl(curUrl); !ssrf)
+                if (auto ssrf = detail::ssrfCheckUrl(curUrl, !explicitProxy); !ssrf)
                 {
                     return std::unexpected(ssrf.error());
                 }
@@ -1029,6 +1372,8 @@ namespace mynet::agent
                 opts.maxResponseBytes = 512 * 1024;
                 opts.headers = {{"Accept", "text/plain, text/markdown, application/json;q=0.9, */*;q=0.8"}};
                 opts.loopHooks = ctx.loopHooks;
+                opts.outbound = ctx.toolOutbound;
+                opts.inboundTag = "agent-tool";
 
                 auto resp = detail::WebFetchClient::request(opts, nullptr, ctx.stopToken);
                 if (!resp.error.empty())
@@ -1270,10 +1615,10 @@ namespace mynet::agent
             }
             ToolCtx workerCtx;
             workerCtx.root = ctx.root;
-            workerCtx.bashTimeoutMs = ctx.bashTimeoutMs;
             workerCtx.toolSpilloverLimit = ctx.toolSpilloverLimit;
             workerCtx.stopToken = stopToken;
             workerCtx.loopHooks = ctx.loopHooks;
+            workerCtx.toolOutbound = ctx.toolOutbound;
             // 非并发屏障直接共享 ctx（允许 TodoTool 更新 todos）
             ToolCtx &targetCtx = pc.canParallel ? workerCtx : ctx;
 

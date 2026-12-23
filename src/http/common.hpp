@@ -19,6 +19,30 @@
 
 namespace mynet::http
 {
+    enum class HTTP_MODE : uint8_t
+    {
+        REQUEST = 0,
+        RESPONSE = 1
+    };
+
+    enum class HTTP_VERSION : uint8_t
+    {
+        HTTP1 = 1,
+        HTTP2 = 2,
+        HTTP3 = 3
+    };
+
+    struct Request;
+    class ResponseSink;
+
+    /**
+     * @brief 可替换 HTTP 入站底层契约（HTTP/1、HTTP/2、未来 HTTP/3 通用）
+     */
+    template <typename T>
+    concept HttpInboundHandler = requires(T &h, std::function<void(Request, ResponseSink)> cb) {
+        h.setRequestHandler(std::move(cb));
+    };
+
     /**
      * @brief HTTP 统一首部字段键值对结构体 (Single Source of Truth)
      */
@@ -502,7 +526,80 @@ namespace mynet::http
         {
             headers.push_back({std::string(pseudo::kProtocol), request.protocol});
         }
-        headers.insert(headers.end(), request.headers.begin(), request.headers.end());
+        std::vector<std::string_view> connectionTokens;
+        for (const Header &header : request.headers)
+        {
+            if (!iequals(header.name, "connection"))
+            {
+                continue;
+            }
+            std::string_view value = header.value;
+            while (!value.empty())
+            {
+                const size_t comma = value.find(',');
+                std::string_view token = value.substr(0, comma);
+                value = comma == std::string_view::npos ? std::string_view{} : value.substr(comma + 1);
+                while (!token.empty() && (token.front() == ' ' || token.front() == '\t'))
+                {
+                    token.remove_prefix(1);
+                }
+                while (!token.empty() && (token.back() == ' ' || token.back() == '\t'))
+                {
+                    token.remove_suffix(1);
+                }
+                if (!token.empty())
+                {
+                    connectionTokens.push_back(token);
+                }
+            }
+        }
+        for (const Header &header : request.headers)
+        {
+            const std::string_view name = header.name;
+            if (iequals(name, "connection") || iequals(name, "proxy-connection") || iequals(name, "keep-alive") ||
+                iequals(name, "transfer-encoding") || iequals(name, "upgrade"))
+            {
+                continue;
+            }
+            bool connectionSpecific = false;
+            for (std::string_view token : connectionTokens)
+            {
+                if (iequals(name, token))
+                {
+                    connectionSpecific = true;
+                    break;
+                }
+            }
+            if (connectionSpecific)
+            {
+                continue;
+            }
+            if (iequals(name, "te"))
+            {
+                std::string_view value = header.value;
+                while (!value.empty() && (value.front() == ' ' || value.front() == '\t'))
+                {
+                    value.remove_prefix(1);
+                }
+                while (!value.empty() && (value.back() == ' ' || value.back() == '\t'))
+                {
+                    value.remove_suffix(1);
+                }
+                if (!iequals(value, "trailers"))
+                {
+                    continue;
+                }
+            }
+            Header normalized = header;
+            for (char &character : normalized.name)
+            {
+                if (character >= 'A' && character <= 'Z')
+                {
+                    character = static_cast<char>(character - 'A' + 'a');
+                }
+            }
+            headers.push_back(std::move(normalized));
+        }
         return headers;
     }
 

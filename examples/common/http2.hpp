@@ -4,7 +4,7 @@
  * @file common/http2.hpp
  * @brief HTTP/2 示例共用的流处理器：把每条流的请求体原样作为 200 响应返回。
  *
- * HandlerHttp2 只负责分帧、流控与 HPACK；HTTP 语义（这里是"回显请求体"）
+ * MultiplexerHttp2 只负责分帧、流控与 HPACK；HTTP 语义（这里是"回显请求体"）
  * 属于应用层。该处理器因此：
  * - 保留请求体在其 per-stream 的 RequestBuffer 中，不在 DATA 帧到达时回显；
  * - 在 END_STREAM（请求体完整）后用 sendResponse 发出 :status 200 与请求体。
@@ -15,7 +15,7 @@
 
 #include "config/log.hpp"
 #include "connection.hpp"
-#include "http2/handler.hpp"
+#include "http2/multiplexer.hpp"
 #include <cstdint>
 #include <string_view>
 #include <vector>
@@ -35,7 +35,7 @@ namespace mynet::example
     /**
      * @brief HTTP/2 回显服务：200 + 请求体
      */
-    class Http2EchoHandler : public http2::HandlerHttp2<Http2BufferedHandler>
+    class Http2EchoHandler : public http2::MultiplexerHttp2<Http2BufferedHandler>
     {
     public:
         Http2EchoHandler()
@@ -51,7 +51,7 @@ namespace mynet::example
 
         void onHttpRequestHeaders(uint32_t id, const http::Request &request) noexcept override
         {
-            LOG_DEBUG("HandlerHttp2: stream {} requested {}", id, request.target);
+            LOG_DEBUG("MultiplexerHttp2: stream {} requested {}", id, request.target);
         }
     };
 } // namespace mynet::example

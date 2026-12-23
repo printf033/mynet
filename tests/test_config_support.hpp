@@ -88,8 +88,6 @@ namespace mynet::test
         cfg.agent.compactThresholdRatio = 0.80;
         cfg.agent.keepRecentMessages = 8;
         cfg.agent.toolSpilloverLimit = 32768;
-        cfg.agent.bashTimeoutMs = 30000;
-        cfg.agent.modelTimeoutMs = 120000;
         cfg.agent.effort = "auto";
         cfg.agent.autoApprove = true;
         cfg.agent.enableStreaming = true;

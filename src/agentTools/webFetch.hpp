@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../http/outbound.hpp"
+#include "../http/serializer.hpp"
 #include <arpa/inet.h>
 #include <cstring>
 #include <netdb.h>
@@ -98,12 +99,39 @@ namespace mynet::agent::detail
         return true;
     }
 
-    [[nodiscard]] inline std::expected<void, std::string> ssrfCheckUrl(std::string_view url)
+    [[nodiscard]] inline std::expected<void, std::string> ssrfCheckUrl(std::string_view url, bool resolveDns = true)
     {
         auto parsed = handler::HandlerOutboundHttp::parseUrl(url);
         if (!parsed)
         {
             return std::unexpected(parsed.error());
+        }
+
+        // 先检查字面量 IP（无论是否走代理都拦截明显的内网/回环字面量地址）
+        sockaddr_in sin4{};
+        if (::inet_pton(AF_INET, parsed->host.c_str(), &sin4.sin_addr) == 1)
+        {
+            sin4.sin_family = AF_INET;
+            if (isPrivateAddress(reinterpret_cast<const sockaddr *>(&sin4)))
+            {
+                return std::unexpected("refused: private/reserved network address");
+            }
+            return {};
+        }
+        sockaddr_in6 sin6{};
+        if (::inet_pton(AF_INET6, parsed->host.c_str(), &sin6.sin6_addr) == 1)
+        {
+            sin6.sin6_family = AF_INET6;
+            if (isPrivateAddress(reinterpret_cast<const sockaddr *>(&sin6)))
+            {
+                return std::unexpected("refused: private/reserved network address");
+            }
+            return {};
+        }
+
+        if (!resolveDns)
+        {
+            return {};
         }
 
         struct addrinfo hints{};
@@ -135,6 +163,8 @@ namespace mynet::agent::detail
         size_t maxResponseBytes{1u << 20};
         std::chrono::milliseconds timeout{std::chrono::seconds(30)};
         handler::HandlerOutboundHttp::ClientLoopHooks loopHooks{};
+        std::string outbound{};
+        std::string inboundTag{"agent-tool"};
     };
 
     struct WebFetchResponse
@@ -148,8 +178,8 @@ namespace mynet::agent::detail
         [[nodiscard]] inline bool ok() const noexcept { return error.empty() && status >= 200 && status < 300; }
     };
 
-    class HandlerWebFetchClient final : public handler::HandlerOutbound,
-                                        public http::HttpParser<http::HTTP_MODE::RESPONSE>
+    class HandlerWebFetchClient final : public http::HttpParser<http::HTTP_MODE::RESPONSE>,
+                                        public handler::HandlerOutbound
     {
     public:
         using ChunkCallback = std::function<void(
@@ -302,44 +332,33 @@ namespace mynet::agent::detail
                          bool https, const std::vector<std::pair<std::string, std::string>> &headers,
                          std::string_view body)
     {
-        std::string request;
-        request.reserve(256 + path.size() + body.size());
-        request.append(method);
-        request.push_back(' ');
-        request.append(path.empty() ? "/" : path);
-        request.append(" HTTP/1.1\r\nHost: ");
-        request.append(host);
+        http::Request req;
+        req.method = std::string(method);
+        req.target = path.empty() ? "/" : std::string(path);
+        req.authority = std::string(host);
         if ((https && port != 443) || (!https && port != 80))
         {
-            request.push_back(':');
-            request.append(std::to_string(port));
+            req.authority.push_back(':');
+            req.authority.append(std::to_string(port));
         }
-        request.append("\r\nUser-Agent: mynet/1.0\r\nConnection: close\r\n");
+        req.headers.push_back({"User-Agent", "mynet/1.0"});
+        req.headers.push_back({"Connection", "close"});
 
         bool hasAccept = false;
-        bool hasContentLength = false;
         for (const auto &[name, value] : headers)
         {
             if (http::iequals(name, "accept"))
             {
                 hasAccept = true;
             }
-            if (http::iequals(name, "content-length"))
-            {
-                hasContentLength = true;
-            }
-            request.append(name).append(": ").append(value).append("\r\n");
+            req.headers.push_back({name, value});
         }
         if (!hasAccept)
         {
-            request.append("Accept: */*\r\n");
+            req.headers.push_back({"Accept", "*/*"});
         }
-        if (!body.empty() && !hasContentLength)
-        {
-            request.append("Content-Length: ").append(std::to_string(body.size())).append("\r\n");
-        }
-        request.append("\r\n").append(body);
-        return request;
+        req.body = std::string(body);
+        return http::HttpSerializer<http::HTTP_MODE::REQUEST>::serialize(req);
     }
 
     class WebFetchClient
@@ -365,8 +384,21 @@ namespace mynet::agent::detail
 
             int dialFd = -1;
             sockaddr_in peerAddr{};
+            std::unique_ptr<Handler> proxyHandler;
             const Address target = Address::fromHostPort(parsed->host, parsed->port);
-            if (options.loopHooks.routeAndDial)
+            if (options.loopHooks.routeAndDialTunnel)
+            {
+                handler::HandlerOutboundHttp::RoutedDialResult routed;
+                if (!options.loopHooks.routeAndDialTunnel(target, options.outbound, options.inboundTag, routed,
+                                                          errorResponse.error))
+                {
+                    return errorResponse;
+                }
+                dialFd = routed.fd;
+                peerAddr = routed.peerAddr;
+                proxyHandler = std::move(routed.proxyHandler);
+            }
+            else if (options.loopHooks.routeAndDial)
             {
                 if (!options.loopHooks.routeAndDial(target, dialFd, peerAddr, errorResponse.error))
                 {
@@ -416,7 +448,7 @@ namespace mynet::agent::detail
             handler::HandlerOutboundHttp::runClientHandlerOnEngine(
                 dialFd, peerAddr, std::move(handler), state, state->response.error,
                 useTransport ? &transportConfig : nullptr, parsed->host, options.loopHooks, wait, options.timeout,
-                stopToken, "incomplete HTTP response");
+                stopToken, "incomplete HTTP response", std::move(proxyHandler));
             return std::move(state->response);
         }
     };

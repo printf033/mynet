@@ -231,6 +231,10 @@ namespace mynet::agent
         size_t messagesBefore{0};
         size_t messagesAfter{0};
         size_t prunedToolResults{0};
+        size_t truncatedMessages{0};
+        size_t prunedBytes{0};
+        size_t estimatedTokensBefore{0};
+        size_t estimatedTokensAfter{0};
         std::string summary{};
     };
 
@@ -240,22 +244,72 @@ namespace mynet::agent
         using SummarizerFn = std::function<std::string(const std::vector<Message> &span)>;
 
         /**
-         * @brief 估算消息序列 + 前缀的近似 Token 数（约 4 字节/token）
+         * @brief 在不截断 UTF-8 多字节字符边界的前提下截断字符串
+         */
+        [[nodiscard]] static inline std::string truncateUtf8(std::string_view s, size_t maxBytes)
+        {
+            if (s.size() <= maxBytes)
+            {
+                return std::string(s);
+            }
+            size_t end = maxBytes;
+            while (end > 0 && (static_cast<unsigned char>(s[end]) & 0xC0) == 0x80)
+            {
+                --end;
+            }
+            return std::string(s.substr(0, end));
+        }
+
+        /**
+         * @brief 估算单段文本的近似 Token 数（兼顾 ASCII ~4 bytes/token 与 UTF-8 多字节字符 ~2 bytes/token）
+         */
+        [[nodiscard]] static inline size_t estimateTextTokens(std::string_view text) noexcept
+        {
+            if (text.empty())
+            {
+                return 0;
+            }
+            size_t asciiBytes = 0;
+            size_t nonAsciiBytes = 0;
+            for (unsigned char c : text)
+            {
+                if (c < 0x80)
+                {
+                    ++asciiBytes;
+                }
+                else
+                {
+                    ++nonAsciiBytes;
+                }
+            }
+            return (asciiBytes / 4) + ((nonAsciiBytes + 1) / 2);
+        }
+
+        /**
+         * @brief 估算消息序列 + 前缀的近似 Token 数（避免重复计算已在 messages[0] 中的 systemPrompt）
          */
         [[nodiscard]] static inline size_t estimateTokens(const std::vector<Message> &messages,
                                                           std::string_view systemPrompt = "",
                                                           std::string_view toolsSchema = "") noexcept
         {
-            size_t chars = systemPrompt.size() + toolsSchema.size();
+            size_t tokens = estimateTextTokens(toolsSchema);
+            const bool systemAlreadyInMessages =
+                !systemPrompt.empty() && !messages.empty() && messages[0].role == Role::System &&
+                messages[0].content == systemPrompt;
+            if (!systemAlreadyInMessages)
+            {
+                tokens += estimateTextTokens(systemPrompt);
+            }
             for (const auto &m : messages)
             {
-                chars += m.content.size() + m.reasoning.size() + m.name.size() + 24;
+                tokens += estimateTextTokens(m.content) + estimateTextTokens(m.reasoning) +
+                          estimateTextTokens(m.name) + 6;
                 for (const auto &tc : m.tool_calls)
                 {
-                    chars += tc.name.size() + tc.arguments.size() + 16;
+                    tokens += estimateTextTokens(tc.name) + estimateTextTokens(tc.arguments) + 4;
                 }
             }
-            return (chars / 4) + 1;
+            return tokens + 1;
         }
 
         /**
@@ -286,7 +340,8 @@ namespace mynet::agent
          * @brief 剪枝旧窗口中过大的 Tool 输出，保留最近 keepRecent 个消息不变，不破坏配对结构
          */
         static inline size_t pruneStaleToolResults(std::vector<Message> &messages, size_t keepRecent = 8,
-                                                   size_t staleThresholdBytes = 2048)
+                                                   size_t staleThresholdBytes = 2048,
+                                                   size_t *bytesFreedOut = nullptr)
         {
             if (messages.size() <= keepRecent)
             {
@@ -294,129 +349,372 @@ namespace mynet::agent
             }
             const size_t staleEnd = messages.size() - keepRecent;
             size_t pruned = 0;
+            size_t bytesFreed = 0;
             for (size_t i = 0; i < staleEnd; ++i)
             {
                 if (messages[i].role == Role::Tool && messages[i].content.size() > staleThresholdBytes)
                 {
                     const size_t origSize = messages[i].content.size();
-                    std::string head = messages[i].content.substr(0, 256);
-                    messages[i].content = head + "\n...[pruned " + std::to_string(origSize - 256) +
+                    std::string head = truncateUtf8(messages[i].content, 256);
+                    messages[i].content = head + "\n...[pruned " + std::to_string(origSize - head.size()) +
                                           " bytes of stale tool output]";
+                    if (origSize > messages[i].content.size())
+                    {
+                        bytesFreed += (origSize - messages[i].content.size());
+                    }
                     ++pruned;
                 }
+            }
+            if (bytesFreedOut != nullptr)
+            {
+                *bytesFreedOut += bytesFreed;
             }
             return pruned;
         }
 
         /**
-         * @brief 当预估 token 超过预算阈值时，执行配对平衡的历史折叠压缩
+         * @brief 对指定文本做首尾保留的截断（UTF-8 安全），用于紧急溢出或超大单条消息兜底
+         */
+        [[nodiscard]] static inline bool truncateMessageContent(std::string &content, size_t maxBytes,
+                                                                std::string_view label, size_t &bytesFreedOut)
+        {
+            if (content.size() <= maxBytes)
+            {
+                return false;
+            }
+            const size_t origSize = content.size();
+            const size_t headCap = (maxBytes * 2) / 3;
+            const size_t tailCap = maxBytes - headCap;
+            const std::string head = truncateUtf8(content, headCap);
+            std::string tail;
+            if (tailCap > 0 && content.size() > head.size() + tailCap)
+            {
+                size_t start = content.size() - tailCap;
+                while (start < content.size() && (static_cast<unsigned char>(content[start]) & 0xC0) == 0x80)
+                {
+                    ++start;
+                }
+                tail = content.substr(start);
+            }
+            std::string replacement = head + "\n...[truncated " + std::to_string(origSize - head.size() - tail.size()) +
+                                      " bytes of " + std::string(label) + "]";
+            if (!tail.empty())
+            {
+                replacement += "\n" + tail;
+            }
+            if (replacement.size() >= origSize)
+            {
+                return false;
+            }
+            bytesFreedOut += (origSize - replacement.size());
+            content = std::move(replacement);
+            return true;
+        }
+
+        /**
+         * @brief 当预估 token 超过预算阈值（或处于紧急溢出恢复模式）时，执行配对平衡的剪枝/折叠/兜底截断
          */
         static inline CompactionOutcome compactIfNeeded(std::vector<Message> &messages, size_t maxContextTokens,
                                                           double thresholdRatio, size_t keepRecent,
                                                           std::string_view systemPrompt, std::string_view toolsSchema,
-                                                          const SummarizerFn &summarizer = nullptr)
+                                                          const SummarizerFn &summarizer = nullptr,
+                                                          bool emergency = false,
+                                                          size_t observedContextTokens = 0)
         {
             CompactionOutcome out;
             out.messagesBefore = messages.size();
             out.messagesAfter = messages.size();
+            out.estimatedTokensBefore = estimateTokens(messages, systemPrompt, toolsSchema);
+            out.estimatedTokensAfter = out.estimatedTokensBefore;
 
-            if (maxContextTokens == 0 || messages.size() <= keepRecent + 2)
+            if (messages.empty() || (!emergency && maxContextTokens == 0))
             {
                 return out;
             }
 
             const size_t triggerTokens =
-                static_cast<size_t>(static_cast<double>(maxContextTokens) * thresholdRatio);
-            size_t curTokens = estimateTokens(messages, systemPrompt, toolsSchema);
-            if (curTokens <= triggerTokens)
+                emergency ? 0 : static_cast<size_t>(static_cast<double>(maxContextTokens) * thresholdRatio);
+            size_t curTokens = std::max(out.estimatedTokensBefore, observedContextTokens);
+            if (!emergency && curTokens <= triggerTokens)
             {
                 return out;
             }
 
-            // 第一阶段：温和剪枝旧工具输出
-            out.prunedToolResults = pruneStaleToolResults(messages, keepRecent);
-            curTokens = estimateTokens(messages, systemPrompt, toolsSchema);
-            if (curTokens <= triggerTokens)
-            {
-                out.compacted = out.prunedToolResults > 0;
-                return out;
-            }
-
-            // 第二阶段：寻找保留最近 keepRecent 条消息的最安全配对平衡切分点
-            const auto balanced = computeBalancedCuts(messages);
             const size_t startIdx = (!messages.empty() && messages[0].role == Role::System) ? 1 : 0;
-            const size_t targetCut = (messages.size() > keepRecent) ? (messages.size() - keepRecent) : startIdx;
 
-            size_t cutIdx = 0;
-            for (size_t i = targetCut; i > startIdx; --i)
+            // 第一阶段：温和剪枝旧工具输出（保留最近 keepRecent 条消息）
+            out.prunedToolResults += pruneStaleToolResults(messages, keepRecent, 2048, &out.prunedBytes);
+            out.estimatedTokensAfter = estimateTokens(messages, systemPrompt, toolsSchema);
+            const size_t prunedEst = (out.estimatedTokensBefore > out.estimatedTokensAfter)
+                                         ? (out.estimatedTokensBefore - out.estimatedTokensAfter)
+                                         : 0;
+            const size_t effectiveTokensAfterPrune =
+                (observedContextTokens > prunedEst)
+                    ? std::max(out.estimatedTokensAfter, observedContextTokens - prunedEst)
+                    : out.estimatedTokensAfter;
+            if (!emergency && effectiveTokensAfterPrune <= triggerTokens)
             {
-                if (balanced[i])
+                out.compacted = (out.prunedToolResults > 0 || out.prunedBytes > 0);
+                out.messagesAfter = messages.size();
+                return out;
+            }
+
+            // 第二阶段：寻找保留最近 keepRecent 条消息的最安全配对平衡切分点进行折叠
+            size_t cutIdx = 0;
+            if (messages.size() > startIdx + 1)
+            {
+                const auto balanced = computeBalancedCuts(messages);
+                const size_t targetCut = (messages.size() > keepRecent) ? (messages.size() - keepRecent) : startIdx;
+                for (size_t i = targetCut; i > startIdx; --i)
                 {
-                    cutIdx = i;
-                    break;
+                    if (balanced[i])
+                    {
+                        cutIdx = i;
+                        break;
+                    }
+                }
+                // 紧急模式下如果默认窗口内找不到切分点，放宽到任意非空平衡切分点
+                if (emergency && cutIdx <= startIdx)
+                {
+                    for (size_t i = messages.size() - 1; i > startIdx; --i)
+                    {
+                        if (balanced[i])
+                        {
+                            cutIdx = i;
+                            break;
+                        }
+                    }
                 }
             }
-            if (cutIdx <= startIdx + 1)
+
+            const bool canFold = emergency ? (cutIdx > startIdx) : (cutIdx > startIdx + 1);
+            if (canFold)
             {
-                out.compacted = out.prunedToolResults > 0;
-                return out;
+                std::vector<Message> span(messages.begin() + static_cast<std::ptrdiff_t>(startIdx),
+                                          messages.begin() + static_cast<std::ptrdiff_t>(cutIdx));
+                // 避免在紧急模式下把唯一一条已压缩的 checkpoint 再包一层导致无限膨胀
+                const bool singleCheckpoint = (span.size() == 1 && span[0].source == MessageSource::CompactCheckpoint);
+                if (!singleCheckpoint)
+                {
+                    std::string summary = summarizer ? summarizer(span) : buildDeterministicSummary(span);
+
+                    std::vector<Message> next;
+                    next.reserve(startIdx + 1 + (messages.size() - cutIdx));
+                    if (startIdx == 1)
+                    {
+                        next.push_back(std::move(messages[0]));
+                    }
+                    next.push_back(Message::user("[Compacted Conversation Checkpoint]\n" + summary,
+                                                 MessageSource::CompactCheckpoint));
+                    for (size_t i = cutIdx; i < messages.size(); ++i)
+                    {
+                        next.push_back(std::move(messages[i]));
+                    }
+
+                    messages = std::move(next);
+                    out.compacted = true;
+                    out.messagesAfter = messages.size();
+                    out.estimatedTokensAfter = estimateTokens(messages, systemPrompt, toolsSchema);
+                    out.summary = std::move(summary);
+                }
             }
 
-            std::vector<Message> span(messages.begin() + static_cast<std::ptrdiff_t>(startIdx),
-                                      messages.begin() + static_cast<std::ptrdiff_t>(cutIdx));
-            std::string summary = summarizer ? summarizer(span) : buildDeterministicSummary(span);
-
-            std::vector<Message> next;
-            next.reserve(startIdx + 1 + (messages.size() - cutIdx));
-            if (startIdx == 1)
+            // 第三阶段（兜底）：仍然超预算，或处于紧急溢出且尚未腾出足够空间时：
+            // 1) 清理非最后一条消息的 reasoning 推理过程
+            // 2) 截断最近窗口内也过大的 Tool 输出
+            // 3) 紧急模式下若仍未压下体积，对超大单条非 System 消息做首尾保留截断
+            const bool needMoreReduction =
+                emergency ? (!out.compacted || out.estimatedTokensAfter >= out.estimatedTokensBefore)
+                          : (out.estimatedTokensAfter > triggerTokens ||
+                             (!out.compacted && effectiveTokensAfterPrune > triggerTokens));
+            if (needMoreReduction)
             {
-                next.push_back(std::move(messages[0]));
-            }
-            next.push_back(Message::user("[Compacted Conversation Checkpoint]\n" + summary,
-                                         MessageSource::CompactCheckpoint));
-            for (size_t i = cutIdx; i < messages.size(); ++i)
-            {
-                next.push_back(std::move(messages[i]));
+                for (size_t i = startIdx; i + 1 < messages.size(); ++i)
+                {
+                    if (!messages[i].reasoning.empty())
+                    {
+                        out.prunedBytes += messages[i].reasoning.size();
+                        messages[i].reasoning.clear();
+                        ++out.truncatedMessages;
+                    }
+                }
+
+                const size_t toolCap = emergency ? 1024 : 4096;
+                for (size_t i = startIdx; i < messages.size(); ++i)
+                {
+                    if (messages[i].role == Role::Tool && messages[i].content.size() > toolCap)
+                    {
+                        if (truncateMessageContent(messages[i].content, toolCap, "tool output", out.prunedBytes))
+                        {
+                            ++out.prunedToolResults;
+                        }
+                    }
+                }
+
+                if (emergency)
+                {
+                    const size_t msgCap = 2048;
+                    for (size_t i = startIdx; i < messages.size(); ++i)
+                    {
+                        if (messages[i].role == Role::Tool)
+                        {
+                            continue;
+                        }
+                        size_t targetCap = msgCap;
+                        if (messages[i].content.size() > targetCap)
+                        {
+                            if (truncateMessageContent(messages[i].content, targetCap, "message content",
+                                                       out.prunedBytes))
+                            {
+                                ++out.truncatedMessages;
+                            }
+                        }
+                        else if (out.prunedBytes == 0 && !out.compacted && messages[i].content.size() > 512)
+                        {
+                            // 单条消息本身并不超过 2048 但确实触发了溢出时，按一半进一步压缩
+                            targetCap = messages[i].content.size() / 2;
+                            if (truncateMessageContent(messages[i].content, targetCap, "message content",
+                                                       out.prunedBytes))
+                            {
+                                ++out.truncatedMessages;
+                            }
+                        }
+                    }
+                }
+
+                out.estimatedTokensAfter = estimateTokens(messages, systemPrompt, toolsSchema);
+                out.messagesAfter = messages.size();
+                if (out.prunedToolResults > 0 || out.truncatedMessages > 0 || out.prunedBytes > 0)
+                {
+                    out.compacted = true;
+                }
             }
 
-            messages = std::move(next);
-            out.compacted = true;
-            out.messagesAfter = messages.size();
-            out.summary = std::move(summary);
             return out;
         }
 
     private:
         [[nodiscard]] static inline std::string buildDeterministicSummary(const std::vector<Message> &span)
         {
-            std::string summary;
-            summary += "Folded " + std::to_string(span.size()) + " earlier messages:\n";
+            static constexpr size_t kMaxSummaryBytes = 4096;
             size_t userCount = 0;
+            size_t assistantCount = 0;
             size_t toolCount = 0;
+            size_t priorCheckpoints = 0;
+
             std::vector<std::string> recentUserGoals;
+            std::vector<std::string> recentAssistantNotes;
+            std::vector<std::string> recentToolActions;
+
+            auto normalizeSnippet = [](std::string_view text, size_t maxBytes)
+            {
+                std::string snippet = truncateUtf8(text, maxBytes);
+                std::replace(snippet.begin(), snippet.end(), '\n', ' ');
+                std::replace(snippet.begin(), snippet.end(), '\r', ' ');
+                return snippet;
+            };
+
             for (const auto &m : span)
             {
+                if (m.source == MessageSource::CompactCheckpoint)
+                {
+                    ++priorCheckpoints;
+                    std::string prev = normalizeSnippet(m.content, 480);
+                    if (!prev.empty())
+                    {
+                        recentAssistantNotes.push_back("[prev_checkpoint] " + std::move(prev));
+                        if (recentAssistantNotes.size() > 4)
+                        {
+                            recentAssistantNotes.erase(recentAssistantNotes.begin());
+                        }
+                    }
+                    continue;
+                }
+
                 if (m.role == Role::User && m.source == MessageSource::User)
                 {
                     ++userCount;
-                    std::string snippet = m.content.substr(0, std::min<size_t>(m.content.size(), 120));
-                    std::replace(snippet.begin(), snippet.end(), '\n', ' ');
-                    recentUserGoals.push_back(std::move(snippet));
-                    if (recentUserGoals.size() > 4)
+                    recentUserGoals.push_back(normalizeSnippet(m.content, 160));
+                    if (recentUserGoals.size() > 6)
                     {
                         recentUserGoals.erase(recentUserGoals.begin());
+                    }
+                }
+                else if (m.role == Role::Assistant)
+                {
+                    ++assistantCount;
+                    for (const auto &tc : m.tool_calls)
+                    {
+                        std::string action = tc.name;
+                        if (!tc.arguments.empty())
+                        {
+                            action += "(" + normalizeSnippet(tc.arguments, 80) + ")";
+                        }
+                        recentToolActions.push_back(std::move(action));
+                        if (recentToolActions.size() > 12)
+                        {
+                            recentToolActions.erase(recentToolActions.begin());
+                        }
+                    }
+                    if (!m.content.empty())
+                    {
+                        recentAssistantNotes.push_back(normalizeSnippet(m.content, 200));
+                        if (recentAssistantNotes.size() > 4)
+                        {
+                            recentAssistantNotes.erase(recentAssistantNotes.begin());
+                        }
                     }
                 }
                 else if (m.role == Role::Tool)
                 {
                     ++toolCount;
+                    const bool looksError =
+                        (m.content.find("error") != std::string::npos || m.content.find("Error") != std::string::npos ||
+                         m.content.find("failed") != std::string::npos || m.content.find("EXIT:") != std::string::npos);
+                    if (looksError && !m.name.empty())
+                    {
+                        std::string errNote = m.name + " -> " + normalizeSnippet(m.content, 100);
+                        recentToolActions.push_back(std::move(errNote));
+                        if (recentToolActions.size() > 12)
+                        {
+                            recentToolActions.erase(recentToolActions.begin());
+                        }
+                    }
                 }
             }
-            summary += "- user_turns: " + std::to_string(userCount) + ", tool_results: " + std::to_string(toolCount) +
-                       "\n";
+
+            std::string summary;
+            summary += "Folded " + std::to_string(span.size()) + " earlier messages:\n";
+            summary += "- counts: user=" + std::to_string(userCount) +
+                       ", assistant=" + std::to_string(assistantCount) +
+                       ", tool_results=" + std::to_string(toolCount);
+            if (priorCheckpoints > 0)
+            {
+                summary += ", prior_checkpoints=" + std::to_string(priorCheckpoints);
+            }
+            summary += "\n";
+
             for (const auto &g : recentUserGoals)
             {
+                if (summary.size() >= kMaxSummaryBytes)
+                    break;
                 summary += "- user_request: " + g + "\n";
+            }
+            for (const auto &a : recentToolActions)
+            {
+                if (summary.size() >= kMaxSummaryBytes)
+                    break;
+                summary += "- tool_action: " + a + "\n";
+            }
+            for (const auto &n : recentAssistantNotes)
+            {
+                if (summary.size() >= kMaxSummaryBytes)
+                    break;
+                summary += "- assistant_note: " + n + "\n";
+            }
+            if (summary.size() > kMaxSummaryBytes)
+            {
+                summary = truncateUtf8(summary, kMaxSummaryBytes);
             }
             return summary;
         }
@@ -443,6 +741,14 @@ namespace mynet::agent
         std::vector<Message> messages{};
         std::unordered_set<std::string> approvedTools{};
         PrefixStabilityManager prefixStability{};
+        size_t lastReportedContextTokens{0};
+        size_t lastEstimateAtUsage{0};
+
+        inline void resetContextEstimate() noexcept
+        {
+            lastReportedContextTokens = 0;
+            lastEstimateAtUsage = 0;
+        }
 
         Session() { meta.created = static_cast<int64_t>(std::time(nullptr)); }
         explicit Session(std::string cwd, std::string model = "", std::string id = "")
@@ -458,6 +764,8 @@ namespace mynet::agent
               messages(std::move(o.messages)),
               approvedTools(std::move(o.approvedTools)),
               prefixStability(std::move(o.prefixStability)),
+              lastReportedContextTokens(o.lastReportedContextTokens),
+              lastEstimateAtUsage(o.lastEstimateAtUsage),
               nextStepInbox_(std::move(o.nextStepInbox_)),
               nextTurnInbox_(std::move(o.nextTurnInbox_))
         {
@@ -471,6 +779,8 @@ namespace mynet::agent
                 messages = std::move(o.messages);
                 approvedTools = std::move(o.approvedTools);
                 prefixStability = std::move(o.prefixStability);
+                lastReportedContextTokens = o.lastReportedContextTokens;
+                lastEstimateAtUsage = o.lastEstimateAtUsage;
                 nextStepInbox_ = std::move(o.nextStepInbox_);
                 nextTurnInbox_ = std::move(o.nextTurnInbox_);
             }

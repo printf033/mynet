@@ -38,7 +38,7 @@ namespace mynet
 
         Result<OutboundDialResult> dialForwarder(const Address &target, DialContext ctx = {}) override
         {
-            return dialForwarderHelper<handler::HandlerOutboundHttp2Proxy>(
+            return dialForwarderHelper<handler::HandlerOutboundHttp2>(
                 serverHost_, serverPort_, target, ctx, username_, password_);
         }
 

@@ -129,16 +129,22 @@ namespace mynet
                     }
                     return std::unexpected(tr.error());
                 }
-                if (auto hs = h->startTransportHandshake(); !hs)
+                if (!ctx.deferHandshake)
                 {
-                    if (dialRes->fd >= 0)
+                    if (auto hs = h->startTransportHandshake(); !hs)
                     {
-                        ::close(dialRes->fd);
+                        if (dialRes->fd >= 0)
+                        {
+                            ::close(dialRes->fd);
+                        }
+                        return std::unexpected(hs.error());
                     }
-                    return std::unexpected(hs.error());
                 }
             }
-            h->handle();
+            if (!ctx.deferHandshake)
+            {
+                h->handle();
+            }
 
             OutboundDialResult res;
             res.fd = dialRes->fd;
