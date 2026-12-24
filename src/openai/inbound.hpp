@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../config/log.hpp"
 #include "../handler.hpp"
 #include "../http/parser.hpp"
 #include "../http/serializer.hpp"
@@ -234,6 +235,10 @@ namespace mynet::handler
 
         void onMessageComplete() noexcept override
         {
+            const char *method = methodName();
+            LOG_TRACE("OpenAI inbound request method={} url={}", method != nullptr ? method : "", url());
+            mynet::log::tracePayload("OpenAI inbound request body", body());
+
             if (sinkCtrl_ != nullptr)
             {
                 sinkCtrl_->keepAlive = keepAlive();
@@ -409,7 +414,9 @@ namespace mynet::handler
             response.headers = headers;
             response.body = body;
             response.keepAlive = responseKeepAlive && keepAlive();
-            return pushResponse(http::HttpSerializer<http::HTTP_MODE::RESPONSE>::serialize(response));
+            std::string wire = http::HttpSerializer<http::HTTP_MODE::RESPONSE>::serialize(response);
+            mynet::log::tracePayload("OpenAI inbound response", wire);
+            return pushResponse(std::move(wire));
         }
     };
 } // namespace mynet::handler

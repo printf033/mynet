@@ -142,6 +142,15 @@ namespace mynet
 
     namespace detail
     {
+        inline void logTraceTraffic(uint64_t sessionId, std::string_view direction, std::string_view payload)
+        {
+            if (mylog::getCurrentSuppressLevel() != mylog::LEVEL::TRACE)
+            {
+                return;
+            }
+            log::tracePayload(std::format("traffic session={} direction={}", sessionId, direction), payload);
+        }
+
         [[nodiscard]] inline SpliceResult splicePipes(int srcFd, int dstFd, int pipeWriteFd, int pipeReadFd,
                                                       size_t maxBytes, size_t *pipePending,
                                                       size_t batchSize = (4u << 20)) noexcept
@@ -354,6 +363,7 @@ namespace mynet
         bool outboundClosed_{false};
         bool inboundEofNotified_{false};
         bool sockmapPaused_{false};
+        bool traceBufferPump_{false};
         size_t pipeUpPending_{0};
         size_t pipeDownPending_{0};
         bool disableOffloadForSession_{false};
@@ -956,6 +966,7 @@ namespace mynet
                 std::string_view payload(inbound_->requestBegin(), n);
                 if (auto res = outbound_->sendPayload(payload); res)
                 {
+                    detail::logTraceTraffic(id_, "up", payload);
                     inbound_->requestConsume(n);
                     if (!hasOutboundSink())
                     {
@@ -974,6 +985,7 @@ namespace mynet
                 std::string_view payload(outbound_->requestBegin(), n);
                 if (auto res = inbound_->sendPayload(payload); res)
                 {
+                    detail::logTraceTraffic(id_, "down", payload);
                     outbound_->requestConsume(n);
                     if (!hasInboundSink())
                     {
@@ -1138,7 +1150,7 @@ namespace mynet
             }
 
             auto drainPipeToHandler = [&](int pipeRdFd, Handler *dstHandler, uint64_t &bytesStat, uint64_t &pktsStat,
-                                          bool hasSink, bool closedFlag) noexcept
+                                          bool hasSink, bool closedFlag, std::string_view direction) noexcept
             {
                 if (pipeRdFd < 0 || dstHandler == nullptr || closedFlag)
                 {
@@ -1153,6 +1165,7 @@ namespace mynet
                         const size_t sz = static_cast<size_t>(n);
                         if (auto res = dstHandler->sendPayload(std::string_view(buf, sz)); res)
                         {
+                            detail::logTraceTraffic(id_, direction, std::string_view(buf, sz));
                             if (!hasSink)
                             {
                                 bytesStat += sz;
@@ -1171,9 +1184,9 @@ namespace mynet
             };
 
             drainPipeToHandler(pipeUp_[0], outbound_, stats_.bytesUp, stats_.packetsUp, hasOutboundSink(),
-                               outboundClosed_);
+                               outboundClosed_, "up");
             drainPipeToHandler(pipeDown_[0], inbound_, stats_.bytesDown, stats_.packetsDown, hasInboundSink(),
-                               inboundClosed_);
+                               inboundClosed_, "down");
 
             closePipes();
             flushOutboundResponses();
@@ -1372,6 +1385,13 @@ namespace mynet
          */
         void activateAdaptiveMode(bool userSslActive = false) noexcept
         {
+            if (mylog::getCurrentSuppressLevel() == mylog::LEVEL::TRACE)
+            {
+                traceBufferPump_ = true;
+                activateBufferPump();
+                return;
+            }
+
             const bool readyForBypass =
                 !outboundConnecting_ && !outboundConnectDeferred_ &&
                 (inbound_ == nullptr || inbound_->requestBytes() == 0) &&
@@ -1460,6 +1480,7 @@ namespace mynet
                 std::string_view chunk(inbound_->requestBegin(), toPump);
                 if (auto res = outbound_->sendPayload(chunk); res)
                 {
+                    detail::logTraceTraffic(id_, "up", chunk);
                     inbound_->requestConsume(toPump);
                     if (!hasOutboundSink())
                     {
@@ -1488,6 +1509,7 @@ namespace mynet
                 std::string_view chunk(outbound_->requestBegin(), toPump);
                 if (auto res = inbound_->sendPayload(chunk); res)
                 {
+                    detail::logTraceTraffic(id_, "down", chunk);
                     outbound_->requestConsume(toPump);
                     if (!hasInboundSink())
                     {
@@ -1720,6 +1742,20 @@ namespace mynet
             if (state_ == ForwardSessionState::CLOSED || state_ == ForwardSessionState::ERROR)
             {
                 return {};
+            }
+
+            const bool traceEnabled = mylog::getCurrentSuppressLevel() == mylog::LEVEL::TRACE;
+            if (traceEnabled && activeMode_ != ForwardMode::BUFFER_PUMP)
+            {
+                downgradeSpliceToBufferPump();
+                traceBufferPump_ = true;
+            }
+            else if (!traceEnabled && traceBufferPump_)
+            {
+                traceBufferPump_ = false;
+                disableOffloadForSession_ = false;
+                disableSpliceForSession_ = false;
+                activateAdaptiveMode();
             }
 
             if (proactorManaged_)
@@ -2828,6 +2864,7 @@ namespace mynet
             const size_t n = *sentRes;
             if (n > 0)
             {
+                detail::logTraceTraffic(session != nullptr ? session->id() : 0, "up", payload);
                 if (session != nullptr)
                 {
                     session->recordUp(n);
@@ -2858,6 +2895,7 @@ namespace mynet
 
             inbound.sendTo(client, payload.data(), payload.size());
             const size_t n = payload.size();
+            detail::logTraceTraffic(session != nullptr ? session->id() : 0, "down", payload);
             if (session != nullptr)
             {
                 session->recordDown(n);

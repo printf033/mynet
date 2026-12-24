@@ -487,6 +487,12 @@ TEST_F(AgentTest, OpenAiParseResponseErrorAndEmpty)
     EXPECT_FALSE(err.error.empty());
     EXPECT_NE(err.error.find("bad key"), std::string::npos);
 
+    auto providerErr = mynet::openai::parseChatResponseJson(
+        R"({"code":"API_KEY_REQUIRED","message":"API key is required in Authorization header"})", 401);
+    EXPECT_EQ(providerErr.httpStatus, 401);
+    EXPECT_NE(providerErr.error.find("API_KEY_REQUIRED"), std::string::npos);
+    EXPECT_NE(providerErr.error.find("API key is required"), std::string::npos);
+
     auto none = OpenAiModel::parseResponse(R"({"choices":[]})");
     EXPECT_FALSE(none.error.empty());
 

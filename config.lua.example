@@ -422,6 +422,7 @@ controller = {
 -- -----------------------------------------------------------------------------
 logger = {
     -- 最低日志输出级别："trace" | "debug" | "info" | "warn" | "error" | "fatal"
+    -- TRACE 会输出转发载荷内容（包含敏感数据），并关闭 splice/eBPF 零拷贝旁路；仅建议临时诊断时启用
     suppressLevel = "trace",
 
     -- 终端是否输出鲜艳 ANSI 彩色
@@ -480,9 +481,6 @@ agent = {
     -- 工具输出溢出落盘阈值（字节）[热]
     toolSpilloverLimit = 32768,
 
-    -- 最大生成 Token 数（0 表示由上游默认控制）[热]
-    maxTokens = 0,
-
     -- 推理力度：auto / low / medium / high / xhigh [热]
     effort = "auto",
 
@@ -521,19 +519,21 @@ channels = {
         baseUrl = "http://localhost:20128/v1",
         apiKey = "",
         model = "gemini/gemini-3.8-flash",
+        maxTokens = 0,
         http2 = false,
         enabled = true,
         priority = 1,
     },
     {
-        name = "hiyo-luna",
+        name = "hiyo",
         provider = "openai-compatible",
         baseUrl = "https://free.hiyo.top/v1",
         apiKey = "",
         model = "gpt-6-luna",
+        maxTokens = 0,
         http2 = false,
         enabled = true,
-        priority = 13,
+        priority = 2,
     },
     {
         name = "3090",
@@ -541,8 +541,9 @@ channels = {
         baseUrl = "http://127.0.0.1:11434/v1",
         apiKey = "",
         model = "qwen3.8:27b-q4_K_M",
+        maxTokens = 65536,
         http2 = false,
         enabled = true,
-        priority = 12,
+        priority = 3,
     },
 }

@@ -789,7 +789,6 @@ namespace mynet
         {"agent.compactThresholdRatio", ReloadMode::Hot},
         {"agent.keepRecentMessages", ReloadMode::Hot},
         {"agent.toolSpilloverLimit", ReloadMode::Hot},
-        {"agent.maxTokens", ReloadMode::Hot},
         {"agent.effort", ReloadMode::Hot},
         {"agent.autoApprove", ReloadMode::Hot},
         {"agent.enableStreaming", ReloadMode::Hot},

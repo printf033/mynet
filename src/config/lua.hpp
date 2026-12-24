@@ -1372,8 +1372,6 @@ namespace mynet
                 cfg.keepRecentMessages = static_cast<size_t>(clampValue<lua_Integer>(v, 1, 128));
             if (readNumberField(L, idx, "toolSpilloverLimit", v, valid))
                 cfg.toolSpilloverLimit = static_cast<size_t>(clampValue<lua_Integer>(v, 1024, 1048576));
-            if (readNumberField(L, idx, "maxTokens", v, valid))
-                cfg.maxTokens = static_cast<uint32_t>(clampValue<lua_Integer>(v, 0, 1048576));
 
             readStringField(L, idx, "effort", cfg.effort, valid);
             readBoolField(L, idx, "autoApprove", cfg.autoApprove, valid);
@@ -1461,6 +1459,7 @@ namespace mynet
                 std::string baseUrl;
                 std::string apiKey;
                 std::string model;
+                uint32_t maxTokens{0};
                 bool enabled;
                 bool http2{false};
                 int priority{0};
@@ -1494,6 +1493,12 @@ namespace mynet
                 readStringField(L, itemIdx, "baseUrl", channel.baseUrl, valid);
                 readStringField(L, itemIdx, "apiKey", channel.apiKey, valid);
                 readStringField(L, itemIdx, "model", channel.model, valid);
+                lua_Integer maxTokens = 0;
+                if (requireField(L, itemIdx, "maxTokens") &&
+                    readNumberField(L, itemIdx, "maxTokens", maxTokens, valid))
+                {
+                    channel.maxTokens = static_cast<uint32_t>(clampValue<lua_Integer>(maxTokens, 0, 1048576));
+                }
                 readBoolField(L, itemIdx, "enabled", channel.enabled, valid);
                 // Keep legacy channels on HTTP/1.1 unless HTTP/2 is explicitly enabled.
                 if (requireField(L, itemIdx, "http2"))
@@ -1525,6 +1530,7 @@ namespace mynet
                     cfg.upstreamUrl = active->baseUrl;
                     cfg.upstreamApiKey = active->apiKey;
                     cfg.upstreamModel = active->model;
+                    cfg.maxTokens = active->maxTokens;
                     cfg.upstreamHttp2 = active->http2;
                 }
             }

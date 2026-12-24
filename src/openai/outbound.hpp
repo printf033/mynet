@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../config/log.hpp"
 #include "../handler.hpp"
 #include "../http/parser.hpp"
 #include "../http/serializer.hpp"
@@ -160,6 +161,7 @@ namespace mynet::handler
         {
             if (!clientMode_ || state_ == nullptr || chunk.empty())
                 return;
+            mynet::log::tracePayload("OpenAI upstream response body", chunk);
             if (state_->isSse)
             {
                 std::string sseErr;
@@ -375,6 +377,7 @@ namespace mynet::handler
                 req.headers.push_back({k, v});
             }
             req.body = openai::buildChatRequestJson(request_);
+            mynet::log::tracePayload("OpenAI upstream request body", req.body);
 
             if (httpVersion_ == http::HTTP_VERSION::HTTP2)
             {

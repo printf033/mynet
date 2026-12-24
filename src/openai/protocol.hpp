@@ -923,6 +923,21 @@ namespace mynet::openai
             out.error = msg.empty() ? std::string("upstream returned an error") : std::string(msg);
             return out;
         }
+        if (httpStatus >= 400)
+        {
+            const mynet::json::Value *msg = root.get("message");
+            if (msg != nullptr && msg->isString() && !msg->asString("").empty())
+            {
+                out.error = "upstream HTTP " + std::to_string(httpStatus);
+                if (const mynet::json::Value *code = root.get("code");
+                    code != nullptr && code->isString() && !code->asString("").empty())
+                {
+                    out.error += " (" + std::string(code->asString("")) + ")";
+                }
+                out.error += ": " + std::string(msg->asString(""));
+                return out;
+            }
+        }
 
         const mynet::json::Value *choices = root.get("choices");
         if (choices == nullptr || !choices->isArray() || choices->asArray().empty())
@@ -1351,6 +1366,7 @@ namespace mynet::handler
 
         inline void sendJson(int statusCode, std::string_view statusText, std::string jsonBody, bool closeAfter = false)
         {
+            mynet::log::tracePayload(std::format("OpenAI response status={}", statusCode), jsonBody);
             if (ctrl_ != nullptr && ctrl_->responseSink)
             {
                 http::ResponseHead head;
@@ -1471,6 +1487,7 @@ namespace mynet::handler
 
         inline void sendSseData(std::string_view json)
         {
+            mynet::log::tracePayload("OpenAI response SSE data", json);
             std::string payload;
             payload.reserve(json.size() + 10);
             payload.append("data: ");
@@ -1500,9 +1517,5 @@ namespace mynet::handler
             sendRawFrame(std::move(tail), !ctrl_->keepAlive);
         }
     };
-
-
-
-
 
 } // namespace mynet::handler

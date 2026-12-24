@@ -11,6 +11,7 @@
  */
 
 #include "logger.hpp"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -57,6 +58,35 @@ namespace mynet
         namespace detail
         {
 
+            [[nodiscard]] inline size_t validUtf8SequenceLength(std::string_view text, size_t offset) noexcept
+            {
+                const auto byteAt = [&](size_t i) { return static_cast<unsigned char>(text[i]); };
+                const unsigned char first = byteAt(offset);
+                size_t length = 0;
+                if (first >= 0xc2 && first <= 0xdf)
+                    length = 2;
+                else if (first >= 0xe0 && first <= 0xef)
+                    length = 3;
+                else if (first >= 0xf0 && first <= 0xf4)
+                    length = 4;
+                else
+                    return 0;
+
+                if (offset + length > text.size())
+                    return 0;
+                for (size_t i = 1; i < length; ++i)
+                {
+                    if ((byteAt(offset + i) & 0xc0) != 0x80)
+                        return 0;
+                }
+
+                const unsigned char second = byteAt(offset + 1);
+                if ((first == 0xe0 && second < 0xa0) || (first == 0xed && second >= 0xa0) ||
+                    (first == 0xf0 && second < 0x90) || (first == 0xf4 && second >= 0x90))
+                    return 0;
+                return length;
+            }
+
             /**
              * @brief 将日志消息写入 stderr，避免污染 stdout 管道。
              */
@@ -101,7 +131,80 @@ namespace mynet
             inline void toNull(void * /*ctx*/, std::string_view /*msg*/) noexcept {}
             inline void flushNull(void * /*ctx*/) noexcept {}
 
+            inline std::string escapeTracePayload(std::string_view payload)
+            {
+                static constexpr char hex[] = "0123456789abcdef";
+                std::string escaped;
+                escaped.reserve(payload.size());
+                for (size_t offset = 0; offset < payload.size();)
+                {
+                    const unsigned char byte = static_cast<unsigned char>(payload[offset]);
+                    if (byte == '\\' || byte == '"')
+                    {
+                        escaped.push_back('\\');
+                        escaped.push_back(static_cast<char>(byte));
+                        ++offset;
+                    }
+                    else if (byte >= 0x20 && byte <= 0x7e)
+                    {
+                        escaped.push_back(static_cast<char>(byte));
+                        ++offset;
+                    }
+                    else if (byte >= 0x80)
+                    {
+                        const size_t length = validUtf8SequenceLength(payload, offset);
+                        if (length > 0)
+                        {
+                            escaped.append(payload.substr(offset, length));
+                            offset += length;
+                            continue;
+                        }
+                        escaped.append("\\x");
+                        escaped.push_back(hex[byte >> 4]);
+                        escaped.push_back(hex[byte & 0x0f]);
+                        ++offset;
+                    }
+                    else
+                    {
+                        escaped.append("\\x");
+                        escaped.push_back(hex[byte >> 4]);
+                        escaped.push_back(hex[byte & 0x0f]);
+                        ++offset;
+                    }
+                }
+                return escaped;
+            }
+
         } // namespace detail
+
+        inline void tracePayload(std::string_view context, std::string_view payload)
+        {
+            if (mylog::getCurrentSuppressLevel() != mylog::LEVEL::TRACE)
+            {
+                return;
+            }
+
+            constexpr size_t chunkSize = 512;
+            for (size_t offset = 0; offset < payload.size();)
+            {
+                size_t length = std::min(chunkSize, payload.size() - offset);
+                if (offset + length < payload.size())
+                {
+                    while (length > 0 && (static_cast<unsigned char>(payload[offset + length]) & 0xc0) == 0x80)
+                    {
+                        --length;
+                    }
+                }
+                if (length == 0)
+                {
+                    length = std::min(chunkSize, payload.size() - offset);
+                }
+                const auto chunk = payload.substr(offset, length);
+                const auto escaped = detail::escapeTracePayload(chunk);
+                LOG_TRACE("{} offset={} payload=\"{}\"", context, offset, escaped);
+                offset += length;
+            }
+        }
 
         /**
          * @brief 初始化 mynet 的日志配置，支持传入参数化 LogConfig。

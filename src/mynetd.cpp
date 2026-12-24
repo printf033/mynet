@@ -145,7 +145,7 @@ namespace
         };
         reloadConfigNow = [&]() -> bool
         {
-            if (!mynet::reloadConfig(configPath, false))
+            if (!mynet::reloadConfig(configPath))
             {
                 LOG_ERROR("Configuration reload failed, keeping current running config");
                 return false;
@@ -363,7 +363,7 @@ int main(int argc, char *argv[])
     }
 
     mynet::MynetConfig cfg{};
-    if (!mynet::reloadConfig(configPath, false))
+    if (!mynet::reloadConfig(configPath))
     {
         std::cerr << "[FATAL] Failed to parse configuration from: " << configPath << "\n";
         return 1;

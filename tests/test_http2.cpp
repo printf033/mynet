@@ -9,6 +9,7 @@
 #include "http2/multiplexer.hpp"
 #include "http2/outbound.hpp"
 #include "openai/dialer.hpp"
+#include "openai/inbound.hpp"
 #include "openai/outbound.hpp"
 #include "test_config_support.hpp"
 #include <algorithm>
@@ -100,6 +101,56 @@ TEST(OpenAiHttp2, FiltersHopByHopHeadersAndUsesUrlScheme)
     EXPECT_FALSE(
         std::any_of(headers->begin(), headers->end(), [](const http::Header &header)
                     { return std::ranges::any_of(header.name, [](char c) { return c >= 'A' && c <= 'Z'; }); }));
+}
+
+TEST(OpenAiLogging, LogsLocalRequestAndResponseBodiesAtTrace)
+{
+    auto &logger = mylog::Logger::getInstance();
+    const auto originalConfig = logger.getConfig();
+    const auto originalLevel = logger.getSuppressLevel();
+    struct LoggerRestore
+    {
+        mylog::Logger &logger;
+        mylog::Logger::Config config;
+        mylog::LEVEL level;
+        ~LoggerRestore()
+        {
+            logger.setConfig(std::move(config));
+            logger.setSuppressLevel(level);
+        }
+    } restore{logger, originalConfig, originalLevel};
+
+    std::string captured;
+    auto testConfig = originalConfig;
+    testConfig.outputFunction = {[](void *ctx, std::string_view message)
+                                 { static_cast<std::string *>(ctx)->append(message); }, &captured};
+    logger.setConfig(std::move(testConfig));
+    logger.setSuppressLevel(mylog::LEVEL::TRACE);
+
+    handler::HandlerInboundOpenAi inbound;
+    inbound.setOnChatRequest([](const openai::ChatCompletionRequest &, handler::OpenAiResponseSink sink)
+                             { sink.sendJson(200, "OK", R"({"choices":[{"message":{"content":"pong"}}]})"); });
+
+    const std::string body = R"({"model":"test-model","messages":[{"role":"user","content":"ping你好"}]})";
+    const std::string request = std::format(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}", body.size(), body);
+    ASSERT_TRUE(inbound.appendRequest(request));
+    inbound.handle();
+
+    EXPECT_NE(captured.find("OpenAI inbound request body"), std::string::npos);
+    EXPECT_NE(captured.find("ping你好"), std::string::npos);
+    EXPECT_NE(captured.find("OpenAI response status=200"), std::string::npos);
+    EXPECT_NE(captured.find("pong"), std::string::npos);
+
+    openai::ChatCompletionRequest upstreamRequest;
+    upstreamRequest.model = "upstream-model";
+    upstreamRequest.messages = {openai::ChatMessage::user("upstream ping")};
+    handler::HandlerOutboundOpenAi upstream("api.example", 443, "/v1", "test-key", std::move(upstreamRequest),
+                                            Address::fromHostPort("api.example", 443));
+    upstream.handle();
+    upstream.onBodyChunk(R"({"choices":[]})");
+    EXPECT_NE(captured.find("OpenAI upstream request body"), std::string::npos);
+    EXPECT_NE(captured.find("OpenAI upstream response body"), std::string::npos);
 }
 
 TEST(OpenAiDialer, Http2OptionControlsAlpnAndCanBeDisabled)

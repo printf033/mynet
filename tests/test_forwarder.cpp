@@ -22,6 +22,97 @@
 using namespace mynet;
 using namespace mynet::handler;
 
+namespace
+{
+    class LogLevelGuard
+    {
+    private:
+        mylog::LEVEL originalLevel_;
+
+    public:
+        explicit LogLevelGuard(mylog::LEVEL level)
+            : originalLevel_(mylog::getCurrentSuppressLevel())
+        {
+            mylog::setSuppressLevel(level);
+        }
+
+        ~LogLevelGuard() { mylog::setSuppressLevel(originalLevel_); }
+    };
+} // namespace
+
+TEST(ForwarderTest, TraceLogsForwardedPayloadWithEscapedBinaryBytes)
+{
+    auto &logger = mylog::Logger::getInstance();
+    const auto originalConfig = logger.getConfig();
+    const auto originalLevel = logger.getSuppressLevel();
+    struct LoggerRestore
+    {
+        mylog::Logger &logger;
+        mylog::Logger::Config config;
+        mylog::LEVEL level;
+        ~LoggerRestore()
+        {
+            logger.setConfig(std::move(config));
+            logger.setSuppressLevel(level);
+        }
+    } restore{logger, originalConfig, originalLevel};
+
+    std::string captured;
+    auto testConfig = originalConfig;
+    testConfig.outputFunction = {[](void *ctx, std::string_view message)
+                                 { static_cast<std::string *>(ctx)->append(message); }, &captured};
+    logger.setConfig(std::move(testConfig));
+    logger.setSuppressLevel(mylog::LEVEL::TRACE);
+
+    Forwarder forwarder;
+    HandlerInboundDirect inbound;
+    HandlerOutboundDirect outbound;
+    const std::string payload{"hello\n\0world", 12};
+    ASSERT_TRUE(inbound.appendRequest(payload));
+
+    auto session = forwarder.bridge(inbound, outbound);
+    ASSERT_NE(session, nullptr);
+    ASSERT_TRUE(outbound.hasResponse());
+    EXPECT_EQ(outbound.takeResponse(), payload);
+    EXPECT_NE(captured.find("direction=up"), std::string::npos);
+    EXPECT_NE(captured.find("payload=\"hello\\x0a\\x00world\""), std::string::npos);
+}
+
+TEST(ForwarderTest, EnablingTraceDowngradesSpliceToBufferPump)
+{
+    const LogLevelGuard logLevelGuard(mylog::LEVEL::INFO);
+    Forwarder forwarder;
+
+    Connection inConn;
+    auto inHandlerPtr = std::make_unique<HandlerInboundDirect>();
+    inConn.setHandler(std::move(inHandlerPtr));
+    Connection outConn;
+    auto outHandlerPtr = std::make_unique<HandlerOutboundDirect>();
+    outConn.setHandler(std::move(outHandlerPtr));
+
+    int sockets[2]{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets), 0);
+    inConn.setFd(sockets[0]);
+    outConn.setFd(sockets[1]);
+
+    auto session = forwarder.bridge(inConn, outConn);
+    ASSERT_NE(session, nullptr);
+    ASSERT_EQ(session->activeMode(), ForwardMode::ZERO_COPY_SPLICE);
+
+    mylog::setSuppressLevel(mylog::LEVEL::TRACE);
+    (void)session->pump();
+    EXPECT_EQ(session->activeMode(), ForwardMode::BUFFER_PUMP);
+
+    mylog::setSuppressLevel(mylog::LEVEL::INFO);
+    (void)session->pump();
+    EXPECT_EQ(session->activeMode(), ForwardMode::ZERO_COPY_SPLICE);
+
+    inConn.reset();
+    outConn.reset();
+    ::close(sockets[0]);
+    ::close(sockets[1]);
+}
+
 // =============================================================================
 // 1. 流式处理器桥接与双向数据泵送测试 (Stream Bridge & Buffer Pump)
 // =============================================================================
@@ -137,6 +228,7 @@ TEST(ForwarderTest, ClosePropagation)
 
 TEST(ForwarderTest, ConnectionObjectBridge)
 {
+    const LogLevelGuard logLevelGuard(mylog::LEVEL::INFO);
     Forwarder forwarder;
 
     Connection inConn;
@@ -496,6 +588,7 @@ TEST(ForwarderTest, DatagramReuseNatKeyAndSendViaDatagramEndpoint)
 
 TEST(ForwarderTest, DeferredConnectPromotesAfterConnectAndDrain)
 {
+    const LogLevelGuard logLevelGuard(mylog::LEVEL::INFO);
     int spIn[2] = {-1, -1};
     int spOut[2] = {-1, -1};
     ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, spIn), 0);
@@ -529,6 +622,7 @@ TEST(ForwarderTest, DeferredConnectPromotesAfterConnectAndDrain)
 
 TEST(ForwarderTest, SpliceUnsupportedTargetTriggersLosslessBufferFallback)
 {
+    const LogLevelGuard logLevelGuard(mylog::LEVEL::INFO);
     int spIn[2] = {-1, -1};
     int badOut[2] = {-1, -1};
     ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, spIn), 0);
