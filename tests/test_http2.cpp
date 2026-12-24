@@ -103,6 +103,69 @@ TEST(OpenAiHttp2, FiltersHopByHopHeadersAndUsesUrlScheme)
                     { return std::ranges::any_of(header.name, [](char c) { return c >= 'A' && c <= 'Z'; }); }));
 }
 
+namespace
+{
+    class TestAlpnTransport final : public transport::ITransport
+    {
+    public:
+        explicit TestAlpnTransport(std::string protocol) : protocol_(std::move(protocol)) {}
+
+        [[nodiscard]] transport::TransportType type() const noexcept override
+        {
+            return transport::TransportType::TLS;
+        }
+        [[nodiscard]] transport::TransportState state() const noexcept override
+        {
+            return transport::TransportState::STREAMING;
+        }
+        [[nodiscard]] bool isReady() const noexcept override { return true; }
+        void reset() noexcept override {}
+        [[nodiscard]] std::optional<std::string_view> negotiatedApplicationProtocol() const noexcept override
+        {
+            return protocol_;
+        }
+
+    private:
+        std::string protocol_;
+    };
+} // namespace
+
+TEST(OpenAiHttp2, FallsBackToHttp1WhenTlsDoesNotNegotiateH2)
+{
+    const std::vector<std::pair<std::string, bool>> negotiationCases{
+        {"", false},
+        {"http/1.1", false},
+        {"h2", true},
+    };
+    for (const auto &[protocol, useHttp2] : negotiationCases)
+    {
+        openai::ChatCompletionRequest request;
+        request.model = "test-model";
+        request.messages = {openai::ChatMessage::user("hello")};
+
+        handler::HandlerOutboundOpenAi client("api.example", 443, "/v1", "", std::move(request),
+                                              Address::fromHostPort("api.example", 443), nullptr, nullptr, nullptr,
+                                              true);
+        client.setHttpVersion(http::HTTP_VERSION::HTTP2);
+        client.addTransportLayer(std::make_unique<TestAlpnTransport>(protocol));
+        client.handle();
+
+        std::string wire;
+        while (client.hasResponse())
+        {
+            wire += client.takeResponse();
+        }
+        if (useHttp2)
+        {
+            EXPECT_TRUE(wire.starts_with(Http2Parser::kClientPreface));
+        }
+        else
+        {
+            EXPECT_TRUE(wire.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"));
+        }
+    }
+}
+
 TEST(OpenAiLogging, LogsLocalRequestAndResponseBodiesAtTrace)
 {
     auto &logger = mylog::Logger::getInstance();
@@ -167,7 +230,7 @@ TEST(OpenAiDialer, Http2OptionControlsAlpnAndCanBeDisabled)
 
     (*dialer)->setHttp2(true);
     EXPECT_TRUE((*dialer)->http2Enabled());
-    EXPECT_EQ((*dialer)->transportConfig().alpnProtocols, "h2");
+    EXPECT_EQ((*dialer)->transportConfig().alpnProtocols, "h2,http/1.1");
 }
 
 static_assert(std::same_as<MultiplexerHttp2<>, MultiplexerHttp2<Handler>>);

@@ -249,6 +249,22 @@ namespace mynet::tls
 
         [[nodiscard]] void *nativeSslHandle() const noexcept override { return ssl_; }
 
+        [[nodiscard]] std::optional<std::string_view> negotiatedApplicationProtocol() const noexcept override
+        {
+            if (ssl_ == nullptr || state_ != mynet::transport::TransportState::STREAMING)
+            {
+                return std::nullopt;
+            }
+            const unsigned char *protocol = nullptr;
+            unsigned int protocolLength = 0;
+            SSL_get0_alpn_selected(ssl_, &protocol, &protocolLength);
+            if (protocolLength == 0)
+            {
+                return std::string_view{};
+            }
+            return std::string_view(reinterpret_cast<const char *>(protocol), protocolLength);
+        }
+
         [[nodiscard]] bool ktlsRxActive() const noexcept override
         {
 #if defined(MYNET_HAVE_KTLS) && defined(BIO_get_ktls_recv)

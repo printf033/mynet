@@ -785,7 +785,6 @@ namespace mynet
         {"agent.toolOutbound", ReloadMode::Hot},
         {"agent.systemPrompt", ReloadMode::Hot},
         {"agent.maxParallelToolCalls", ReloadMode::Hot},
-        {"agent.maxContextTokens", ReloadMode::Hot},
         {"agent.compactThresholdRatio", ReloadMode::Hot},
         {"agent.keepRecentMessages", ReloadMode::Hot},
         {"agent.toolSpilloverLimit", ReloadMode::Hot},

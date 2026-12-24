@@ -1363,8 +1363,6 @@ namespace mynet
             lua_Integer v = 0;
             if (readNumberField(L, idx, "maxParallelToolCalls", v, valid))
                 cfg.maxParallelToolCalls = static_cast<size_t>(clampValue<lua_Integer>(v, 1, 64));
-            if (readNumberField(L, idx, "maxContextTokens", v, valid))
-                cfg.maxContextTokens = static_cast<size_t>(clampValue<lua_Integer>(v, 0, 2000000));
             double d = 0.0;
             if (readDoubleField(L, idx, "compactThresholdRatio", d, valid))
                 cfg.compactThresholdRatio = std::clamp(d, 0.1, 0.99);
@@ -1459,7 +1457,7 @@ namespace mynet
                 std::string baseUrl;
                 std::string apiKey;
                 std::string model;
-                uint32_t maxTokens{0};
+                size_t maxContextTokens{0};
                 bool enabled;
                 bool http2{false};
                 int priority{0};
@@ -1493,11 +1491,11 @@ namespace mynet
                 readStringField(L, itemIdx, "baseUrl", channel.baseUrl, valid);
                 readStringField(L, itemIdx, "apiKey", channel.apiKey, valid);
                 readStringField(L, itemIdx, "model", channel.model, valid);
-                lua_Integer maxTokens = 0;
-                if (requireField(L, itemIdx, "maxTokens") &&
-                    readNumberField(L, itemIdx, "maxTokens", maxTokens, valid))
+                lua_Integer maxContextTokens = 0;
+                if (readNumberField(L, itemIdx, "maxContextTokens", maxContextTokens, valid))
                 {
-                    channel.maxTokens = static_cast<uint32_t>(clampValue<lua_Integer>(maxTokens, 0, 1048576));
+                    channel.maxContextTokens =
+                        static_cast<size_t>(clampValue<lua_Integer>(maxContextTokens, 0, 2000000));
                 }
                 readBoolField(L, itemIdx, "enabled", channel.enabled, valid);
                 // Keep legacy channels on HTTP/1.1 unless HTTP/2 is explicitly enabled.
@@ -1515,6 +1513,8 @@ namespace mynet
 
             if (valid)
             {
+                cfg.maxContextTokens = 0;
+                cfg.maxTokens = 0;
                 const Channel *active = nullptr;
                 for (const Channel &channel : channels)
                 {
@@ -1530,7 +1530,8 @@ namespace mynet
                     cfg.upstreamUrl = active->baseUrl;
                     cfg.upstreamApiKey = active->apiKey;
                     cfg.upstreamModel = active->model;
-                    cfg.maxTokens = active->maxTokens;
+                    cfg.maxContextTokens = active->maxContextTokens;
+                    cfg.maxTokens = static_cast<uint32_t>(active->maxContextTokens);
                     cfg.upstreamHttp2 = active->http2;
                 }
             }
@@ -1593,6 +1594,8 @@ namespace mynet
         }
 
         MynetConfig newCfg = getMynetConfig();
+        newCfg.agent.maxContextTokens = 0;
+        newCfg.agent.maxTokens = 0;
         bool valid = true;
         bool hasMylogSection = false;
 

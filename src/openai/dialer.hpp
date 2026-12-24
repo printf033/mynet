@@ -133,13 +133,14 @@ namespace mynet
         /**
          * @brief 设置 OpenAI 上游的 HTTP 版本。
          *
-         * HTTP/2 通过 TLS ALPN 协商；明文 URL 则使用 HTTP/2 prior knowledge。
+         * HTTPS prefers HTTP/2 through TLS ALPN and falls back to HTTP/1.1 when needed.
+         * Plain HTTP uses HTTP/2 prior knowledge.
          */
         inline void setHttp2(bool enabled)
         {
             auto cfg = transportConfig_;
             http2Enabled_ = enabled;
-            cfg.alpnProtocols = enabled ? "h2" : withoutHttp2Alpn(cfg.alpnProtocols);
+            cfg.alpnProtocols = enabled ? "h2,http/1.1" : withoutHttp2Alpn(cfg.alpnProtocols);
             setTransportConfig(std::move(cfg));
         }
         [[nodiscard]] inline bool http2Enabled() const noexcept { return http2Enabled_; }

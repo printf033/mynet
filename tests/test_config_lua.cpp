@@ -41,7 +41,8 @@ namespace
 
     void writeTestConfigFile(const std::filesystem::path &path, const std::string &content)
     {
-        const std::filesystem::path candidates[] = {"../config.lua", "config.lua", "../../config.lua"};
+        const std::filesystem::path candidates[] = {"../config.lua.example", "config.lua.example",
+                                                     "../../config.lua.example"};
         std::filesystem::path shipped;
         for (const auto &candidate : candidates)
         {
@@ -773,7 +774,8 @@ TEST(ConfigLua, ShippedConfigLoadsExplicitSettings)
     // 一旦有人只在一边改数字，就等于重新引入"双真相源"——同一个参数有两个
     // 默认值，行为取决于程序有没有调用 reloadConfig()。这条测试把这个不变量
     // 变成可检测的，而不是靠评审记得。
-    const std::filesystem::path candidates[] = {"../config.lua", "config.lua", "../../config.lua"};
+    const std::filesystem::path candidates[] = {"../config.lua.example", "config.lua.example",
+                                                 "../../config.lua.example"};
     std::filesystem::path shipped;
     for (const auto &candidate : candidates)
     {
@@ -785,7 +787,7 @@ TEST(ConfigLua, ShippedConfigLoadsExplicitSettings)
     }
     if (shipped.empty())
     {
-        GTEST_SKIP() << "config/config.lua not reachable from the test working directory";
+        GTEST_SKIP() << "config.lua.example not reachable from the test working directory";
     }
 
     const mynet::MynetConfig saved = mynet::getMynetConfig();
@@ -896,7 +898,7 @@ TEST(ConfigLua, ShippedConfigLoadsExplicitSettings)
     EXPECT_EQ(loaded.security.minVersion, 0x0303);
     EXPECT_EQ(loaded.security.sessionTimeout, 3600);
     EXPECT_EQ(loaded.ebpf.cgroupPath, "/sys/fs/cgroup");
-    ASSERT_EQ(loaded.agent.upstreamModel, "gpt-6-luna");
+    ASSERT_EQ(loaded.agent.upstreamModel, "qwen3.8:27b-q4_K_M");
 }
 
 TEST(ConfigLua, RejectsMissingRequiredFields)
@@ -1190,16 +1192,16 @@ TEST(ConfigLua, LoadsAgentSection)
                               "= \"deepseek-v4.1-flash-1017\", outbound = \"member-proxy\", toolOutbound = \"direct\", "
                               "inboundTags = { \"ai-ops\" } }\n"
                               "  }\n"
-                              "}\n");
+                              "}\n"
+                              "channels = {}\n");
     ASSERT_TRUE(mynet::reloadConfig(path, false));
     const auto &ac = mynet::getAgentConfig();
     EXPECT_TRUE(ac.enabled);
     EXPECT_EQ(ac.workspace, "/tmp/ws");
     EXPECT_EQ(ac.model, "deepseek-v4.1-flash-1017");
-    EXPECT_EQ(ac.upstreamUrl, "https://free.hiyo.top/v1");
-    // upstreamApiKey 由最高优先级启用通道解析填充（bundled 配置可能含个人 key），
-    // 其传播行为由 LoadsHighestPriorityEnabledChannelAsAgentUpstream 用受控值断言，此处不固定取值。
-    EXPECT_EQ(ac.upstreamModel, "gpt-6-luna");
+    EXPECT_EQ(ac.upstreamUrl, "https://api.howtofix.id/v1");
+    EXPECT_EQ(ac.upstreamApiKey, "sk-test");
+    EXPECT_EQ(ac.upstreamModel, "deepseek-v4.1-flash-1017");
     EXPECT_EQ(ac.outbound, "ai-proxy");
     EXPECT_EQ(ac.toolOutbound, "tool-proxy");
     EXPECT_EQ(ac.maxParallelToolCalls, 4u);
@@ -1225,10 +1227,11 @@ TEST(ConfigLua, LoadsHighestPriorityEnabledChannelAsAgentUpstream)
     const auto path = std::filesystem::temp_directory_path() / "mynet_test_agent_channels.lua";
     writeTestConfigFile(
         path,
-        "agent = { enabled = true }\n"
+        "agent = { enabled = true, maxContextTokens = 999999 }\n"
         "channels = {\n"
         "  { name = \"active\", provider = \"openai-compatible\", baseUrl = \"https://active.example/v1\", apiKey = "
-        "\"active-key\", model = \"active-model\", enabled = true, priority = 2, http2 = true },\n"
+        "\"active-key\", model = \"active-model\", maxContextTokens = 65536, enabled = true, priority = 2, http2 = "
+        "true },\n"
         "  { name = \"disabled\", provider = \"openai-compatible\", baseUrl = \"https://disabled.example/v1\", apiKey "
         "= "
         "\"disabled-key\", model = \"disabled-model\", enabled = false, priority = 9 },\n"
@@ -1239,6 +1242,8 @@ TEST(ConfigLua, LoadsHighestPriorityEnabledChannelAsAgentUpstream)
     EXPECT_EQ(ac.upstreamUrl, "https://active.example/v1");
     EXPECT_EQ(ac.upstreamApiKey, "active-key");
     EXPECT_EQ(ac.upstreamModel, "active-model");
+    EXPECT_EQ(ac.maxContextTokens, 65536u);
+    EXPECT_EQ(ac.maxTokens, 65536u);
     EXPECT_TRUE(ac.upstreamHttp2);
     std::error_code ec;
     std::filesystem::remove(path, ec);

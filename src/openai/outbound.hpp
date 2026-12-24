@@ -121,6 +121,18 @@ namespace mynet::handler
 
             if (!requestSent_ && outboundStage() == handler::OutboundStage::INITIAL)
             {
+                if (secureTransport_ && !isTransportReady())
+                {
+                    return;
+                }
+                if (secureTransport_ && httpVersion_ == http::HTTP_VERSION::HTTP2)
+                {
+                    const auto protocol = transportPipeline().negotiatedApplicationProtocol();
+                    if (protocol.has_value() && *protocol != "h2")
+                    {
+                        httpVersion_ = http::HTTP_VERSION::HTTP1;
+                    }
+                }
                 requestSent_ = true;
                 setStage(handler::OutboundStage::CONNECTING);
                 sendChatHttpRequest();
@@ -288,7 +300,9 @@ namespace mynet::handler
                 auto frameRes = h2FrameDecoder_.nextView(requestBuffer_);
                 if (!frameRes.has_value())
                 {
-                    onParseError("OpenAI HTTP/2 invalid frame");
+                    const std::string error =
+                        "OpenAI HTTP/2 invalid frame: " + std::string(toString(frameRes.error()));
+                    onParseError(error.c_str());
                     return;
                 }
                 if (!frameRes->has_value())

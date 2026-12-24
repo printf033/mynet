@@ -469,9 +469,6 @@ agent = {
     -- 最大并行工具调用数 [热]
     maxParallelToolCalls = 8,
 
-    -- 上下文最大 Token 数（0 表示不主动限制，按上游返回或溢出自动压缩）[热]
-    maxContextTokens = 0,
-
     -- 上下文压缩触发阈值比例 [热]
     compactThresholdRatio = 0.80,
 
@@ -519,7 +516,7 @@ channels = {
         baseUrl = "http://localhost:20128/v1",
         apiKey = "",
         model = "gemini/gemini-3.8-flash",
-        maxTokens = 0,
+        maxContextTokens = 0,
         http2 = false,
         enabled = true,
         priority = 1,
@@ -530,7 +527,7 @@ channels = {
         baseUrl = "https://free.hiyo.top/v1",
         apiKey = "",
         model = "gpt-6-luna",
-        maxTokens = 0,
+        maxContextTokens = 0,
         http2 = false,
         enabled = true,
         priority = 2,
@@ -541,7 +538,7 @@ channels = {
         baseUrl = "http://127.0.0.1:11434/v1",
         apiKey = "",
         model = "qwen3.8:27b-q4_K_M",
-        maxTokens = 65536,
+        maxContextTokens = 65536,
         http2 = false,
         enabled = true,
         priority = 3,

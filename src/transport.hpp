@@ -119,6 +119,10 @@ namespace mynet::transport
         [[nodiscard]] virtual bool isPassthrough() const noexcept { return false; }
         [[nodiscard]] virtual bool blocksOuterSslOffload() const noexcept { return false; }
         [[nodiscard]] virtual void *nativeSslHandle() const noexcept { return nullptr; }
+        [[nodiscard]] virtual std::optional<std::string_view> negotiatedApplicationProtocol() const noexcept
+        {
+            return std::nullopt;
+        }
         [[nodiscard]] virtual bool ktlsRxActive() const noexcept { return false; }
         [[nodiscard]] virtual bool ktlsTxActive() const noexcept { return false; }
         virtual void setDirectRxPassthrough(bool) noexcept {}
@@ -350,6 +354,21 @@ namespace mynet::transport
                 }
             }
             return nullptr;
+        }
+
+        [[nodiscard]] inline std::optional<std::string_view> negotiatedApplicationProtocol() const noexcept
+        {
+            for (auto layer = layers_.rbegin(); layer != layers_.rend(); ++layer)
+            {
+                if (*layer != nullptr)
+                {
+                    if (auto protocol = (*layer)->negotiatedApplicationProtocol(); protocol.has_value())
+                    {
+                        return protocol;
+                    }
+                }
+            }
+            return std::nullopt;
         }
 
         [[nodiscard]] inline bool ktlsRxActive() const noexcept
