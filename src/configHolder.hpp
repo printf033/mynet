@@ -1,6 +1,7 @@
 #pragma once
 
 #include "compat.hpp"
+#include "http/common.hpp"
 #include "transport.hpp"
 #include <atomic>
 #include <chrono>
@@ -570,7 +571,7 @@ namespace mynet
         std::string upstreamUrl;
         std::string upstreamApiKey;
         std::string upstreamModel;
-        std::optional<bool> upstreamHttp2;
+        std::optional<http::HTTP_VERSION> upstreamHttpVersion;
         std::string outbound;     ///< 大模型 API 出站策略（""/"router"=跟随路由, "direct"=直连, "block"=阻断, 其余=指定出站 tag）
         std::string toolOutbound; ///< 工具网络请求（如 web_fetch）出站策略（""=继承 outbound）
         std::string systemPrompt;
@@ -591,7 +592,7 @@ namespace mynet
         std::string upstreamUrl;
         std::string upstreamApiKey;
         std::string upstreamModel;
-        bool upstreamHttp2{false};
+        http::HTTP_VERSION upstreamHttpVersion{http::HTTP_VERSION::HTTP1};
         std::string outbound;     ///< 大模型 API 出站策略（""/"router"=跟随路由, "direct"=直连, "block"=阻断, 其余=指定出站 tag）
         std::string toolOutbound; ///< 工具网络请求（如 web_fetch）出站策略（""=继承 outbound）
         std::string systemPrompt;
@@ -780,7 +781,7 @@ namespace mynet
         {"agent.upstreamUrl", ReloadMode::Hot},
         {"agent.upstreamApiKey", ReloadMode::Hot},
         {"agent.upstreamModel", ReloadMode::Hot},
-        {"agent.upstreamHttp2", ReloadMode::Hot},
+        {"agent.upstreamHttpVersion", ReloadMode::Hot},
         {"agent.outbound", ReloadMode::Hot},
         {"agent.toolOutbound", ReloadMode::Hot},
         {"agent.systemPrompt", ReloadMode::Hot},

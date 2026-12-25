@@ -2,6 +2,7 @@
 
 #include "../forwarder.hpp"
 #include "../handler.hpp"
+#include "../http/common.hpp"
 
 #include <nghttp3/nghttp3.h>
 #include <ngtcp2/ngtcp2.h>
@@ -17,7 +18,9 @@
 #include <climits>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <memory>
+#include <stop_token>
 #include <string>
 #include <string_view>
 
@@ -45,6 +48,13 @@ namespace mynet::http3
         bool failed_{false};
         bool closed_{false};
         bool responseEnded_{false};
+        bool requestMode_{false};
+        http::Request request_{};
+        http::Response response_{};
+        std::function<void(const http::Response &)> onResponseHeaders_{};
+        std::function<void(std::string_view)> onBodyChunk_{};
+        std::function<void()> onComplete_{};
+        std::function<void(const char *)> onError_{};
         size_t bodyReadOffset_{};
         size_t bodyWriteOffset_{};
         std::string receivedBody_{};
@@ -135,6 +145,23 @@ namespace mynet::http3
             const nghttp3_vec valueBuf = nghttp3_rcbuf_get_buf(value);
             const std::string_view key(reinterpret_cast<const char *>(nameBuf.base), nameBuf.len);
             const std::string_view field(reinterpret_cast<const char *>(valueBuf.base), valueBuf.len);
+            if (self.requestMode_)
+            {
+                if (key == ":status")
+                {
+                    int status = 0;
+                    const auto *begin = field.data();
+                    const auto *end = begin + field.size();
+                    std::from_chars(begin, end, status);
+                    self.response_.statusCode = status;
+                    self.statusSeen_ = true;
+                }
+                else
+                {
+                    self.response_.headers.push_back({std::string(key), std::string(field)});
+                }
+                return 0;
+            }
             if (key == ":status")
             {
                 self.statusSeen_ = true;
@@ -150,6 +177,14 @@ namespace mynet::http3
         static int endHeaders(nghttp3_conn *, int64_t streamId, int, void *connData, void *)
         {
             auto &self = *static_cast<ClientChannel *>(connData);
+            if (self.requestMode_)
+            {
+                if (streamId == self.streamId_ && self.onResponseHeaders_)
+                {
+                    self.onResponseHeaders_(self.response_);
+                }
+                return 0;
+            }
             if (streamId == self.streamId_ && (!self.statusSeen_ || !self.tunnelOpen_))
             {
                 self.fail();
@@ -167,6 +202,14 @@ namespace mynet::http3
             auto &self = *static_cast<ClientChannel *>(connData);
             if (streamId != self.streamId_)
             {
+                return 0;
+            }
+            if (self.requestMode_)
+            {
+                if (len > 0 && self.onBodyChunk_)
+                {
+                    self.onBodyChunk_(std::string_view(reinterpret_cast<const char *>(data), len));
+                }
                 return 0;
             }
             const size_t buffered = self.receivedBody_.size() - self.bodyReadOffset_;
@@ -190,13 +233,28 @@ namespace mynet::http3
             if (streamId == self.streamId_)
             {
                 self.responseEnded_ = true;
+                if (self.requestMode_ && self.onComplete_)
+                {
+                    self.onComplete_();
+                }
             }
             return 0;
         }
 
-        static int streamClose(nghttp3_conn *, int64_t streamId, uint64_t, void *connData, void *)
+        static int streamClose(nghttp3_conn *, int64_t streamId, uint64_t appErrorCode, void *connData, void *)
         {
             auto &self = *static_cast<ClientChannel *>(connData);
+            if (streamId == self.streamId_ && self.requestMode_ && !self.responseEnded_)
+            {
+                self.fail();
+                if (self.onError_)
+                {
+                    const std::string msg =
+                        "HTTP/3 stream closed early (app_error_code=" + std::to_string(appErrorCode) + ")";
+                    self.onError_(msg.c_str());
+                }
+                return 0;
+            }
             if (streamId == self.streamId_ && !self.closed_)
             {
                 self.fail();
@@ -247,6 +305,61 @@ namespace mynet::http3
                 return NGTCP2_ERR_CALLBACK_FAILURE;
             }
 
+            if (self.requestMode_)
+            {
+                std::string method = self.request_.method.empty() ? std::string("POST") : self.request_.method;
+                std::string scheme = self.request_.scheme.empty() ? std::string("https") : self.request_.scheme;
+                std::string authority = self.request_.authority;
+                std::string path = self.request_.target.empty() ? std::string("/") : self.request_.target;
+                std::vector<std::pair<std::string, std::string>> headerStorage;
+                headerStorage.reserve(self.request_.headers.size() + 1);
+                bool hasContentLength = false;
+                for (const auto &hdr : self.request_.headers)
+                {
+                    std::string lowerName = hdr.name;
+                    for (char &c : lowerName)
+                    {
+                        if (c >= 'A' && c <= 'Z')
+                        {
+                            c = static_cast<char>(c - 'A' + 'a');
+                        }
+                    }
+                    if (lowerName == "connection" || lowerName == "host" || lowerName == "transfer-encoding")
+                    {
+                        continue;
+                    }
+                    if (lowerName == "content-length")
+                    {
+                        hasContentLength = true;
+                    }
+                    headerStorage.emplace_back(std::move(lowerName), hdr.value);
+                }
+                if (!hasContentLength && !self.request_.body.empty())
+                {
+                    headerStorage.emplace_back("content-length", std::to_string(self.request_.body.size()));
+                }
+                std::vector<nghttp3_nv> fields;
+                fields.reserve(4 + headerStorage.size());
+                fields.push_back(makeNv(":method", method));
+                fields.push_back(makeNv(":scheme", scheme));
+                fields.push_back(makeNv(":authority", authority));
+                fields.push_back(makeNv(":path", path));
+                for (auto &[k, v] : headerStorage)
+                {
+                    fields.push_back(makeNv(k.c_str(), v));
+                }
+                self.outgoingBody_ = self.request_.body;
+                self.bodyWriteOffset_ = 0;
+                self.closed_ = true; // Signal EOF after outgoingBody_ is drained
+                const nghttp3_data_reader reader{.read_data = readTunnelData};
+                if (nghttp3_conn_submit_request(self.http_, self.streamId_, fields.data(), fields.size(), &reader,
+                                                nullptr) != 0)
+                {
+                    self.fail();
+                    return NGTCP2_ERR_CALLBACK_FAILURE;
+                }
+                return 0;
+            }
             std::string method{"CONNECT"};
             std::string authority{self.handler_->target().toString()};
             std::string userAgent{"mynet/1.0"};
@@ -607,9 +720,25 @@ namespace mynet::http3
             {
                 return;
             }
-            if (ngtcp2_conn_handle_expiry(quic_, now()) != 0 || !flushQuic())
+            const int rv = ngtcp2_conn_handle_expiry(quic_, now());
+            if (rv != 0)
             {
                 fail();
+                if (onError_)
+                {
+                    const std::string msg =
+                        std::string("HTTP/3 timer error: ") + ngtcp2_strerror(rv);
+                    onError_(msg.c_str());
+                }
+                return;
+            }
+            if (!flushQuic())
+            {
+                fail();
+                if (onError_)
+                {
+                    onError_("HTTP/3 flush error on timer");
+                }
             }
         }
 
@@ -664,6 +793,46 @@ namespace mynet::http3
                 return std::unexpected(ERR::CONNECT_FAILED);
             }
             return src.size();
+        }
+
+        ClientChannel(int fd, std::string_view host, http::Request request, std::string_view caFile = {},
+                      std::function<void(const http::Response &)> onResponseHeaders = {},
+                      std::function<void(std::string_view)> onBodyChunk = {},
+                      std::function<void()> onComplete = {},
+                      std::function<void(const char *)> onError = {})
+            : fd_(fd),
+              requestMode_(true),
+              request_(std::move(request)),
+              onResponseHeaders_(std::move(onResponseHeaders)),
+              onBodyChunk_(std::move(onBodyChunk)),
+              onComplete_(std::move(onComplete)),
+              onError_(std::move(onError))
+        {
+            if (!initialize(host, caFile))
+            {
+                fail();
+            }
+        }
+
+        [[nodiscard]] bool isFailed() const noexcept { return failed_; }
+        [[nodiscard]] bool isResponseEnded() const noexcept { return responseEnded_; }
+        [[nodiscard]] bool driveOnce() noexcept
+        {
+            if (failed_)
+            {
+                return false;
+            }
+            if (!receivePackets() || !flushQuic())
+            {
+                fail();
+                if (onError_)
+                {
+                    onError_("HTTP/3 QUIC transport error");
+                }
+                return false;
+            }
+            onTimer();
+            return !failed_;
         }
 
         void closeChannel() noexcept override

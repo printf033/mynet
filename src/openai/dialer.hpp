@@ -35,7 +35,7 @@ namespace mynet
         std::string basePath_{std::string(openai::kDefaultBasePath)};
         std::string apiKey_{};
         std::string defaultModel_{std::string(openai::kDefaultModel)};
-        bool http2Enabled_{false};
+        http::HTTP_VERSION httpVersion_{http::HTTP_VERSION::HTTP1};
         handler::HandlerOutboundHttp::ClientLoopHooks loopHooks_{};
 
         [[nodiscard]] static std::string withoutHttp2Alpn(std::string_view protocols)
@@ -136,14 +136,15 @@ namespace mynet
          * HTTPS prefers HTTP/2 through TLS ALPN and falls back to HTTP/1.1 when needed.
          * Plain HTTP uses HTTP/2 prior knowledge.
          */
-        inline void setHttp2(bool enabled)
+        inline void setHttpVersion(http::HTTP_VERSION version)
         {
             auto cfg = transportConfig_;
-            http2Enabled_ = enabled;
-            cfg.alpnProtocols = enabled ? "h2,http/1.1" : withoutHttp2Alpn(cfg.alpnProtocols);
+            httpVersion_ = version;
+            cfg.alpnProtocols =
+                version == http::HTTP_VERSION::HTTP2 ? "h2,http/1.1" : withoutHttp2Alpn(cfg.alpnProtocols);
             setTransportConfig(std::move(cfg));
         }
-        [[nodiscard]] inline bool http2Enabled() const noexcept { return http2Enabled_; }
+        [[nodiscard]] inline http::HTTP_VERSION httpVersion() const noexcept { return httpVersion_; }
 
         inline void setLoopHooks(handler::HandlerOutboundHttp::ClientLoopHooks hooks)
         {
@@ -265,7 +266,7 @@ namespace mynet
                     }
                 },
                 transportConfig_.enableTls);
-            if (http2Enabled_)
+            if (httpVersion_ == http::HTTP_VERSION::HTTP2)
             {
                 h->setHttpVersion(http::HTTP_VERSION::HTTP2);
             }

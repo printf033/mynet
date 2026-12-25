@@ -1,26 +1,21 @@
 #pragma once
 
 #include "../config/log.hpp"
-#include "../handler.hpp"
 #include "../http/parser.hpp"
 #include "../http/serializer.hpp"
-#include "../http2/frame.hpp"
-#include "../http2/hpack.hpp"
-#include "../http2/parser.hpp"
-#include "../http2/serializer.hpp"
+#include "../http2/outbound.hpp"
 #include "protocol.hpp"
 
 namespace mynet::handler
 {
 
-/**
+    /**
      * @brief OpenAI 兼容协议出站客户端状态机处理器 (HandlerOutboundOpenAi)
      *
      * 使用 HandlerOutbound 与 HTTP/1 llhttp parser 解析响应行、首部、chunked 分块，
      * 并实时喂入 SseDecoder 与 StreamAccumulator 产出流式 Delta 或完整响应。
      */
-    class HandlerOutboundOpenAi final : public HandlerOutbound,
-                                        public http::HttpParser<http::HTTP_MODE::RESPONSE>
+    class HandlerOutboundOpenAi final : public HandlerOutboundHttp2, public http::HttpParser<http::HTTP_MODE::RESPONSE>
     {
     public:
         using DeltaCallback = std::function<void(const openai::StreamDelta &)>;
@@ -54,15 +49,12 @@ namespace mynet::handler
         DeltaCallback onDelta_{nullptr};
         CompleteCallback onComplete_{nullptr};
         http::HTTP_VERSION httpVersion_{http::HTTP_VERSION::HTTP1};
-        FrameDecoder h2FrameDecoder_{};
-        http2::HpackDecoder h2HpackDecoder_{};
-        int h2StatusCode_{0};
-        bool h2IsSse_{false};
 
     public:
         explicit HandlerOutboundOpenAi(const Address &target)
-            : HandlerOutbound(target)
+            : HandlerOutboundHttp2()
         {
+            setTarget(target);
             enableStreamingBody(true);
         }
 
@@ -70,7 +62,7 @@ namespace mynet::handler
                               openai::ChatCompletionRequest req, const Address &target,
                               std::shared_ptr<SharedState> state = nullptr, DeltaCallback onDelta = nullptr,
                               CompleteCallback onComplete = nullptr, bool secureTransport = false)
-            : HandlerOutbound(target),
+            : HandlerOutboundHttp2(),
               host_(std::move(host)),
               port_(port),
               basePath_(basePath.empty() ? std::string(openai::kDefaultBasePath) : std::move(basePath)),
@@ -82,6 +74,7 @@ namespace mynet::handler
               onDelta_(std::move(onDelta)),
               onComplete_(std::move(onComplete))
         {
+            setTarget(target);
             while (basePath_.size() > 1 && basePath_.back() == '/')
             {
                 basePath_.pop_back();
@@ -95,16 +88,12 @@ namespace mynet::handler
 
         void reset() noexcept override
         {
-            HandlerOutbound::reset();
+            HandlerOutboundHttp2::reset();
             http::HttpParser<http::HTTP_MODE::RESPONSE>::resetParser();
             requestSent_ = false;
             sse_.reset();
             acc_.reset();
             jsonBodyBuf_.clear();
-            h2FrameDecoder_ = {};
-            h2HpackDecoder_.reset();
-            h2StatusCode_ = 0;
-            h2IsSse_ = false;
         }
 
         void handle() override
@@ -143,7 +132,7 @@ namespace mynet::handler
             }
             if (httpVersion_ == http::HTTP_VERSION::HTTP2)
             {
-                handleHttp2Response();
+                HandlerOutboundHttp2::handle();
                 return;
             }
             const std::string input(requestBegin(), requestBytes());
@@ -154,19 +143,30 @@ namespace mynet::handler
             }
         }
 
-        void onEof() noexcept override { http::HttpParser<http::HTTP_MODE::RESPONSE>::onEof(); }
-        void onUpgrade() noexcept override { HandlerOutbound::onUpgrade(); }
+        void onEof() noexcept override
+        {
+            if (httpVersion_ == http::HTTP_VERSION::HTTP2)
+            {
+                HandlerOutboundHttp2::onEof();
+            }
+            else
+            {
+                http::HttpParser<http::HTTP_MODE::RESPONSE>::onEof();
+            }
+        }
+        void onUpgrade() noexcept override { HandlerOutboundHttp2::onUpgrade(); }
 
         void onHeadersComplete() noexcept override
         {
             if (!clientMode_ || state_ == nullptr)
                 return;
-            const int status = statusCode();
+            const int status = httpVersion_ == http::HTTP_VERSION::HTTP2 && state_ != nullptr
+                                   ? state_->outcome.httpStatus
+                                   : statusCode();
             state_->outcome.httpStatus = status;
             const std::string_view ct = headerValue("content-type");
-            state_->isSse = (status >= 200 && status < 300) &&
-                            (http::istartsWith(ct, "text/event-stream") ||
-                             ct.find("text/event-stream") != std::string_view::npos);
+            state_->isSse = (status >= 200 && status < 300) && (http::istartsWith(ct, "text/event-stream") ||
+                                                                ct.find("text/event-stream") != std::string_view::npos);
         }
 
         void onBodyChunk(std::string_view chunk) noexcept override
@@ -210,7 +210,9 @@ namespace mynet::handler
                 setStage(handler::OutboundStage::STREAMING);
                 return;
             }
-            const int status = statusCode();
+            const int status = httpVersion_ == http::HTTP_VERSION::HTTP2 && state_ != nullptr
+                                   ? state_->outcome.httpStatus
+                                   : statusCode();
             if (state_->isSse)
             {
                 std::string sseErr;
@@ -280,9 +282,13 @@ namespace mynet::handler
             if (clientMode_ && state_ != nullptr && !state_->completed)
             {
                 state_->completed = true;
-                state_->outcome.httpStatus = statusCode();
+                state_->outcome.httpStatus =
+                    httpVersion_ == http::HTTP_VERSION::HTTP2 && state_->outcome.httpStatus != 0
+                        ? state_->outcome.httpStatus
+                        : statusCode();
                 state_->outcome.error = reason != nullptr ? reason : "OpenAI HTTP parse error";
             }
+            HandlerOutboundHttp2::onParseError(reason);
             setStage(handler::OutboundStage::ERROR);
             setCloseAfterResponse(true);
             if (clientMode_ && onComplete_ && state_ != nullptr)
@@ -292,81 +298,6 @@ namespace mynet::handler
         }
 
     private:
-        void handleHttp2Response()
-        {
-            constexpr uint32_t kStreamId = 1;
-            while (requestBytes() >= frame::kHeaderBytes)
-            {
-                auto frameRes = h2FrameDecoder_.nextView(requestBuffer_);
-                if (!frameRes.has_value())
-                {
-                    const std::string error =
-                        "OpenAI HTTP/2 invalid frame: " + std::string(toString(frameRes.error()));
-                    onParseError(error.c_str());
-                    return;
-                }
-                if (!frameRes->has_value())
-                {
-                    return;
-                }
-                const auto &f = **frameRes;
-                if (f.type == FRAME_TYPE::SETTINGS)
-                {
-                    if (!f.hasFlag(FrameFlags::kAck))
-                    {
-                        std::string ack;
-                        appendFrame(ack, FrameView{.streamId = 0,
-                                                   .type = FRAME_TYPE::SETTINGS,
-                                                   .flags = FrameFlags::kAck,
-                                                   .payload = ""});
-                        [[maybe_unused]] auto _ = pushResponse(std::move(ack));
-                    }
-                }
-                else if (f.type == FRAME_TYPE::HEADERS && f.streamId == kStreamId)
-                {
-                    auto decRes = h2HpackDecoder_.decode(f.payload);
-                    if (!decRes.has_value())
-                    {
-                        onParseError("OpenAI HTTP/2 HPACK decode error");
-                        return;
-                    }
-                    auto resp = http::responseFromHeaderBlock(*decRes);
-                    if (!resp)
-                    {
-                        onParseError("OpenAI HTTP/2 malformed response headers");
-                        return;
-                    }
-                    h2StatusCode_ = resp->statusCode;
-                    const std::string_view ct = http::findHeader(resp->headers, "content-type").value_or("");
-                    h2IsSse_ = (h2StatusCode_ >= 200 && h2StatusCode_ < 300) &&
-                               (http::istartsWith(ct, "text/event-stream") ||
-                                ct.find("text/event-stream") != std::string_view::npos);
-                    if (state_ != nullptr)
-                    {
-                        state_->outcome.httpStatus = h2StatusCode_;
-                        state_->isSse = h2IsSse_;
-                    }
-                    if (f.hasFlag(FrameFlags::kEndStream))
-                    {
-                        onMessageComplete();
-                        return;
-                    }
-                }
-                else if (f.type == FRAME_TYPE::DATA && f.streamId == kStreamId)
-                {
-                    if (!f.payload.empty())
-                    {
-                        onBodyChunk(f.payload);
-                    }
-                    if (f.hasFlag(FrameFlags::kEndStream))
-                    {
-                        onMessageComplete();
-                        return;
-                    }
-                }
-            }
-        }
-
         void sendChatHttpRequest()
         {
             http::Request req;
@@ -395,19 +326,25 @@ namespace mynet::handler
 
             if (httpVersion_ == http::HTTP_VERSION::HTTP2)
             {
-                req.majorVersion = 2;
                 req.scheme = secureTransport_ ? "https" : "http";
-                std::string wire;
-                wire.append("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
-                appendFrame(wire, FrameView{.streamId = 0, .type = FRAME_TYPE::SETTINGS, .flags = 0, .payload = ""});
-                const std::string encodedHeaders = http2::HpackEncoder::encode(http::requestToHeaderBlock(req));
-                http2::Http2Serializer<http::HTTP_MODE::REQUEST>::appendHeaderBlock(
-                    wire, 1, encodedHeaders, req.body.empty(), frame::kDefaultMaxFrameSize);
-                if (!req.body.empty())
-                {
-                    http2::Http2Serializer<http::HTTP_MODE::REQUEST>::appendData(wire, 1, req.body, true);
-                }
-                [[maybe_unused]] auto _ = pushResponse(std::move(wire));
+                setRequest(std::move(req));
+                setResponseHeadersHandler(
+                    [this](const http::Response &response)
+                    {
+                        if (state_ == nullptr)
+                        {
+                            return;
+                        }
+                        const int status = response.statusCode;
+                        state_->outcome.httpStatus = status;
+                        const std::string_view contentType =
+                            http::findHeader(response.headers, "content-type").value_or("");
+                        state_->isSse = (status >= 200 && status < 300) &&
+                                        (http::istartsWith(contentType, "text/event-stream") ||
+                                         contentType.find("text/event-stream") != std::string_view::npos);
+                    });
+                setBodyChunkHandler([this](std::string_view chunk) { onBodyChunk(chunk); });
+                HandlerOutboundHttp2::handle();
                 return;
             }
             req.headers.push_back({"Connection", "close"});

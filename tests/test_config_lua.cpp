@@ -1230,8 +1230,8 @@ TEST(ConfigLua, LoadsHighestPriorityEnabledChannelAsAgentUpstream)
         "agent = { enabled = true, maxContextTokens = 999999 }\n"
         "channels = {\n"
         "  { name = \"active\", provider = \"openai-compatible\", baseUrl = \"https://active.example/v1\", apiKey = "
-        "\"active-key\", model = \"active-model\", maxContextTokens = 65536, enabled = true, priority = 2, http2 = "
-        "true },\n"
+        "\"active-key\", model = \"active-model\", maxContextTokens = 65536, enabled = true, priority = 2, "
+        "httpVersion = \"http2\" },\n"
         "  { name = \"disabled\", provider = \"openai-compatible\", baseUrl = \"https://disabled.example/v1\", apiKey "
         "= "
         "\"disabled-key\", model = \"disabled-model\", enabled = false, priority = 9 },\n"
@@ -1244,36 +1244,37 @@ TEST(ConfigLua, LoadsHighestPriorityEnabledChannelAsAgentUpstream)
     EXPECT_EQ(ac.upstreamModel, "active-model");
     EXPECT_EQ(ac.maxContextTokens, 65536u);
     EXPECT_EQ(ac.maxTokens, 65536u);
-    EXPECT_TRUE(ac.upstreamHttp2);
+    EXPECT_EQ(ac.upstreamHttpVersion, mynet::http::HTTP_VERSION::HTTP2);
     std::error_code ec;
     std::filesystem::remove(path, ec);
 }
 
-TEST(ConfigLua, LoadsExplicitHttp2SettingsForAgentMembers)
+TEST(ConfigLua, LoadsExplicitHttpVersionSettingsForAgentMembers)
 {
-    const auto path = std::filesystem::temp_directory_path() / "mynet_test_agent_http2_config.lua";
-    writeTestConfigFile(path,
-                        "agent = {\n"
-                        "  enabled = true,\n"
-                        "  upstreamUrl = \"https://agent.example/v1\",\n"
-                        "  upstreamHttp2 = true,\n"
-                        "  members = {\n"
-                        "    { id = \"member\", upstreamUrl = \"http://member.example/v1\", upstreamHttp2 = false }\n"
-                        "  }\n"
-                        "}\n"
-                        "channels = {}\n");
+    const auto path = std::filesystem::temp_directory_path() / "mynet_test_agent_http_version_config.lua";
+    writeTestConfigFile(
+        path,
+        "agent = {\n"
+        "  enabled = true,\n"
+        "  upstreamUrl = \"https://agent.example/v1\",\n"
+        "  upstreamHttpVersion = \"http3\",\n"
+        "  members = {\n"
+        "    { id = \"member\", upstreamUrl = \"http://member.example/v1\", upstreamHttpVersion = \"http2\" }\n"
+        "  }\n"
+        "}\n"
+        "channels = {}\n");
 
     ASSERT_TRUE(mynet::reloadConfig(path, false));
     const auto &agent = mynet::getAgentConfig();
-    EXPECT_TRUE(agent.upstreamHttp2);
+    EXPECT_EQ(agent.upstreamHttpVersion, mynet::http::HTTP_VERSION::HTTP3);
     ASSERT_EQ(agent.members.size(), 1u);
-    ASSERT_TRUE(agent.members[0].upstreamHttp2.has_value());
-    EXPECT_FALSE(*agent.members[0].upstreamHttp2);
+    ASSERT_TRUE(agent.members[0].upstreamHttpVersion.has_value());
+    EXPECT_EQ(*agent.members[0].upstreamHttpVersion, mynet::http::HTTP_VERSION::HTTP2);
     std::error_code ec;
     std::filesystem::remove(path, ec);
 }
 
-TEST(ConfigLua, ChannelsDefaultToHttp1UnlessHttp2IsExplicit)
+TEST(ConfigLua, ChannelsDefaultToHttp1UnlessHttpVersionIsExplicit)
 {
     const auto path = std::filesystem::temp_directory_path() / "mynet_test_agent_channels_http1.lua";
     writeTestConfigFile(path, "agent = { enabled = true }\n"
@@ -1284,7 +1285,7 @@ TEST(ConfigLua, ChannelsDefaultToHttp1UnlessHttp2IsExplicit)
                               "}\n");
 
     ASSERT_TRUE(mynet::reloadConfig(path, false));
-    EXPECT_FALSE(mynet::getAgentConfig().upstreamHttp2);
+    EXPECT_EQ(mynet::getAgentConfig().upstreamHttpVersion, mynet::http::HTTP_VERSION::HTTP1);
     std::error_code ec;
     std::filesystem::remove(path, ec);
 }

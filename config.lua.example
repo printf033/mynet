@@ -507,7 +507,8 @@ agent = {
 
 --------------------------------------------------------------------------------
 -- 17. LLM 渠道管理（mynet-tui 渠道配置）[热]
--- 每个渠道的 http2=true 会让 OpenAI 兼容请求通过 TLS ALPN / prior knowledge 使用 HTTP/2。
+-- 每个渠道的 httpVersion 可填 "http1"、"http2" 或 "http3"（默认 "http1"）；
+-- "http2" 通过 TLS ALPN / prior knowledge 使用 HTTP/2，"http3" 使用 nghttp3/ngtcp2 库路径。
 --------------------------------------------------------------------------------
 channels = {
     {
@@ -517,7 +518,7 @@ channels = {
         apiKey = "",
         model = "gemini/gemini-3.8-flash",
         maxContextTokens = 0,
-        http2 = false,
+        httpVersion = "http1",
         enabled = true,
         priority = 1,
     },
@@ -528,7 +529,7 @@ channels = {
         apiKey = "",
         model = "gpt-6-luna",
         maxContextTokens = 0,
-        http2 = false,
+        httpVersion = "http1",
         enabled = true,
         priority = 2,
     },
@@ -539,7 +540,7 @@ channels = {
         apiKey = "",
         model = "qwen3.8:27b-q4_K_M",
         maxContextTokens = 65536,
-        http2 = false,
+        httpVersion = "http1",
         enabled = true,
         priority = 3,
     },

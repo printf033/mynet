@@ -27,6 +27,8 @@ namespace mynet::handler
     {
     public:
         using ResponseHandler = std::function<void(const http::Response &)>;
+        using ResponseHeadersHandler = std::function<void(const http::Response &)>;
+        using BodyChunkHandler = std::function<void(std::string_view)>;
 
     private:
         enum class Step : uint8_t
@@ -44,6 +46,9 @@ namespace mynet::handler
         http::Request request_{};
         http::Response response_{};
         ResponseHandler responseHandler_{};
+        ResponseHeadersHandler responseHeadersHandler_{};
+        BodyChunkHandler bodyChunkHandler_{};
+        bool retainResponseBody_{true};
         FrameDecoder frameDecoder_{};
         http2::HeaderBlockParser headerBlockParser_{};
         http2::HpackDecoder hpackDecoder_{};
@@ -79,6 +84,15 @@ namespace mynet::handler
         [[nodiscard]] const http::Response &response() const noexcept { return response_; }
         [[nodiscard]] bool responseReady() const noexcept { return responseReady_; }
         void setResponseHandler(ResponseHandler callback) { responseHandler_ = std::move(callback); }
+        void setResponseHeadersHandler(ResponseHeadersHandler callback)
+        {
+            responseHeadersHandler_ = std::move(callback);
+        }
+        void setBodyChunkHandler(BodyChunkHandler callback, bool retainResponseBody = false)
+        {
+            bodyChunkHandler_ = std::move(callback);
+            retainResponseBody_ = retainResponseBody;
+        }
 
         void reset() noexcept override
         {
@@ -189,9 +203,9 @@ namespace mynet::handler
             bool hasContentLength = false;
             for (auto header : request.headers)
             {
-                if (http::iequals(header.name, "connection") || http::iequals(header.name, "proxy-connection") ||
-                    http::iequals(header.name, "keep-alive") || http::iequals(header.name, "transfer-encoding") ||
-                    http::iequals(header.name, "upgrade") || http::iequals(header.name, "host"))
+                if (http::iequals(header.name, "proxy-connection") || http::iequals(header.name, "keep-alive") ||
+                    http::iequals(header.name, "transfer-encoding") || http::iequals(header.name, "upgrade") ||
+                    http::iequals(header.name, "host"))
                 {
                     continue;
                 }
@@ -199,8 +213,9 @@ namespace mynet::handler
                 {
                     continue;
                 }
-                std::transform(header.name.begin(), header.name.end(), header.name.begin(), [](unsigned char ch)
-                               { return ch >= 'A' && ch <= 'Z' ? static_cast<char>(ch + ('a' - 'A')) : static_cast<char>(ch); });
+                std::transform(
+                    header.name.begin(), header.name.end(), header.name.begin(), [](unsigned char ch)
+                    { return ch >= 'A' && ch <= 'Z' ? static_cast<char>(ch + ('a' - 'A')) : static_cast<char>(ch); });
                 hasContentLength = hasContentLength || header.name == "content-length";
                 headers.push_back(std::move(header));
             }
@@ -430,6 +445,10 @@ namespace mynet::handler
                 {
                     response_ = std::move(*parsed);
                     responseHeadersReceived_ = true;
+                    if (responseHeadersHandler_)
+                    {
+                        responseHeadersHandler_(response_);
+                    }
                     if (block.endStream)
                     {
                         finishResponse();
@@ -478,17 +497,27 @@ namespace mynet::handler
                 return false;
             }
 
-            response_.body.append(data);
+            if (bodyChunkHandler_)
+            {
+                bodyChunkHandler_(data);
+                if (step_ != Step::RECEIVE_RESPONSE)
+                {
+                    return false;
+                }
+            }
+            if (!bodyChunkHandler_ || retainResponseBody_)
+            {
+                response_.body.append(data);
+            }
             receiveWindow_ -= flowBytes;
             if (flowBytes > 0)
             {
                 std::string update;
                 std::string increment;
                 frame::appendBigEndian32(increment, flowBytes);
-                appendFrame(update, FrameView{.streamId = 0,
-                                              .type = FRAME_TYPE::WINDOW_UPDATE,
-                                              .flags = 0,
-                                              .payload = increment});
+                appendFrame(
+                    update,
+                    FrameView{.streamId = 0, .type = FRAME_TYPE::WINDOW_UPDATE, .flags = 0, .payload = increment});
                 appendFrame(update, FrameView{.streamId = kStreamId,
                                               .type = FRAME_TYPE::WINDOW_UPDATE,
                                               .flags = 0,

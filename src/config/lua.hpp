@@ -181,7 +181,7 @@ namespace mynet
             for (const ConfigFieldReload &entry : kConfigReloadMap)
             {
                 if (entry.path == "agent.upstreamUrl" || entry.path == "agent.upstreamApiKey" ||
-                    entry.path == "agent.upstreamModel" || entry.path == "agent.upstreamHttp2" ||
+                    entry.path == "agent.upstreamModel" || entry.path == "agent.upstreamHttpVersion" ||
                     entry.path == "agent.outbound" ||
                     entry.path == "agent.toolOutbound")
                 {
@@ -1355,7 +1355,31 @@ namespace mynet
             readStringField(L, idx, "upstreamUrl", cfg.upstreamUrl, valid);
             readStringField(L, idx, "upstreamApiKey", cfg.upstreamApiKey, valid);
             readStringField(L, idx, "upstreamModel", cfg.upstreamModel, valid);
-            readBoolField(L, idx, "upstreamHttp2", cfg.upstreamHttp2, valid);
+            {
+                lua_getfield(L, idx, "upstreamHttpVersion");
+                if (lua_isstring(L, -1))
+                {
+                    const std::string_view v = lua_tostring(L, -1);
+                    if (v == "http1" || v == "http/1" || v == "http/1.1" || v == "1")
+                        cfg.upstreamHttpVersion = http::HTTP_VERSION::HTTP1;
+                    else if (v == "http2" || v == "http/2" || v == "h2" || v == "2")
+                        cfg.upstreamHttpVersion = http::HTTP_VERSION::HTTP2;
+                    else if (v == "http3" || v == "http/3" || v == "h3" || v == "3")
+                        cfg.upstreamHttpVersion = http::HTTP_VERSION::HTTP3;
+                    else
+                    {
+                        printError("field 'upstreamHttpVersion' expected 'http1', 'http2', or 'http3', got '{}'", v);
+                        valid = false;
+                    }
+                }
+                else if (!lua_isnil(L, -1))
+                {
+                    printError("field 'upstreamHttpVersion' expected string ('http1'|'http2'|'http3'), got {}",
+                               lua_typename(L, lua_type(L, -1)));
+                    valid = false;
+                }
+                lua_pop(L, 1);
+            }
             readStringField(L, idx, "outbound", cfg.outbound, valid);
             readStringField(L, idx, "toolOutbound", cfg.toolOutbound, valid);
             readStringField(L, idx, "systemPrompt", cfg.systemPrompt, valid);
@@ -1404,14 +1428,26 @@ namespace mynet
                         readStringField(L, mIdx, "upstreamUrl", m.upstreamUrl, valid);
                         readStringField(L, mIdx, "upstreamApiKey", m.upstreamApiKey, valid);
                         readStringField(L, mIdx, "upstreamModel", m.upstreamModel, valid);
-                        lua_getfield(L, mIdx, "upstreamHttp2");
-                        if (lua_isboolean(L, -1))
+                        lua_getfield(L, mIdx, "upstreamHttpVersion");
+                        if (lua_isstring(L, -1))
                         {
-                            m.upstreamHttp2 = lua_toboolean(L, -1) != 0;
+                            const std::string_view v = lua_tostring(L, -1);
+                            if (v == "http1" || v == "http/1" || v == "http/1.1" || v == "1")
+                                m.upstreamHttpVersion = http::HTTP_VERSION::HTTP1;
+                            else if (v == "http2" || v == "http/2" || v == "h2" || v == "2")
+                                m.upstreamHttpVersion = http::HTTP_VERSION::HTTP2;
+                            else if (v == "http3" || v == "http/3" || v == "h3" || v == "3")
+                                m.upstreamHttpVersion = http::HTTP_VERSION::HTTP3;
+                            else
+                            {
+                                printError(
+                                    "field 'upstreamHttpVersion' expected 'http1', 'http2', or 'http3', got '{}'", v);
+                                valid = false;
+                            }
                         }
                         else if (!lua_isnil(L, -1))
                         {
-                            printError("field 'upstreamHttp2' expected boolean, got {}",
+                            printError("field 'upstreamHttpVersion' expected string ('http1'|'http2'|'http3'), got {}",
                                        lua_typename(L, lua_type(L, -1)));
                             valid = false;
                         }
@@ -1459,7 +1495,7 @@ namespace mynet
                 std::string model;
                 size_t maxContextTokens{0};
                 bool enabled;
-                bool http2{false};
+                http::HTTP_VERSION httpVersion{http::HTTP_VERSION::HTTP1};
                 int priority{0};
             };
 
@@ -1498,10 +1534,32 @@ namespace mynet
                         static_cast<size_t>(clampValue<lua_Integer>(maxContextTokens, 0, 2000000));
                 }
                 readBoolField(L, itemIdx, "enabled", channel.enabled, valid);
-                // Keep legacy channels on HTTP/1.1 unless HTTP/2 is explicitly enabled.
-                if (requireField(L, itemIdx, "http2"))
+                // Keep legacy channels on HTTP/1.1 unless httpVersion is explicitly configured.
+                if (requireField(L, itemIdx, "httpVersion"))
                 {
-                    readBoolField(L, itemIdx, "http2", channel.http2, valid);
+                    lua_getfield(L, itemIdx, "httpVersion");
+                    if (lua_isstring(L, -1))
+                    {
+                        const std::string_view v = lua_tostring(L, -1);
+                        if (v == "http1" || v == "http/1" || v == "http/1.1" || v == "1")
+                            channel.httpVersion = http::HTTP_VERSION::HTTP1;
+                        else if (v == "http2" || v == "http/2" || v == "h2" || v == "2")
+                            channel.httpVersion = http::HTTP_VERSION::HTTP2;
+                        else if (v == "http3" || v == "http/3" || v == "h3" || v == "3")
+                            channel.httpVersion = http::HTTP_VERSION::HTTP3;
+                        else
+                        {
+                            printError("field 'httpVersion' expected 'http1', 'http2', or 'http3', got '{}'", v);
+                            valid = false;
+                        }
+                    }
+                    else if (!lua_isnil(L, -1))
+                    {
+                        printError("field 'httpVersion' expected string ('http1'|'http2'|'http3'), got {}",
+                                   lua_typename(L, lua_type(L, -1)));
+                        valid = false;
+                    }
+                    lua_pop(L, 1);
                 }
                 if (readNumberField(L, itemIdx, "priority", priority, valid))
                 {
@@ -1532,7 +1590,7 @@ namespace mynet
                     cfg.upstreamModel = active->model;
                     cfg.maxContextTokens = active->maxContextTokens;
                     cfg.maxTokens = static_cast<uint32_t>(active->maxContextTokens);
-                    cfg.upstreamHttp2 = active->http2;
+                    cfg.upstreamHttpVersion = active->httpVersion;
                 }
             }
             return valid;

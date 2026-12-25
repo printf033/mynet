@@ -745,7 +745,7 @@ namespace mynet::agent
         std::string upstreamUrl;
         std::string upstreamApiKey;
         std::string upstreamModel;
-        bool upstreamHttp2{false};
+        http::HTTP_VERSION upstreamHttpVersion{http::HTTP_VERSION::HTTP1};
         std::string outbound;
         std::string toolOutbound;
         AgentConfig agentConfig{};
@@ -774,11 +774,12 @@ namespace mynet::agent
             modelName = c.model;
 
             const bool upstreamChanged = (upstreamUrl != c.upstreamUrl || upstreamApiKey != c.upstreamApiKey ||
-                                          upstreamModel != c.upstreamModel || upstreamHttp2 != c.upstreamHttp2);
+                                          upstreamModel != c.upstreamModel ||
+                                          upstreamHttpVersion != c.upstreamHttpVersion);
             upstreamUrl = c.upstreamUrl;
             upstreamApiKey = c.upstreamApiKey;
             upstreamModel = c.upstreamModel;
-            upstreamHttp2 = c.upstreamHttp2;
+            upstreamHttpVersion = c.upstreamHttpVersion;
             outbound = c.outbound;
             toolOutbound = c.toolOutbound;
             agentConfig = c;
@@ -793,7 +794,7 @@ namespace mynet::agent
                 if (auto dl = DialerOpenAi::fromUrl("agent-" + id, upstreamUrl, upstreamApiKey, upstreamModel); dl)
                 {
                     dialer = *dl;
-                    dialer->setHttp2(upstreamHttp2);
+                    dialer->setHttpVersion(upstreamHttpVersion);
                     configManagedDialer_ = true;
                 }
             }
@@ -991,7 +992,7 @@ namespace mynet::agent
                                                                 DialerOptions{}, mIdleTimeout);
                     if (ownedOpenAi->dialer() != nullptr)
                     {
-                        ownedOpenAi->dialer()->setHttp2(rt->upstreamHttp2);
+                        ownedOpenAi->dialer()->setHttpVersion(rt->upstreamHttpVersion);
                     }
                 }
                 else
@@ -1441,8 +1442,8 @@ namespace mynet::agent
                     effective.upstreamApiKey = mc.upstreamApiKey;
                 if (!mc.upstreamModel.empty())
                     effective.upstreamModel = mc.upstreamModel;
-                if (mc.upstreamHttp2.has_value())
-                    effective.upstreamHttp2 = *mc.upstreamHttp2;
+                if (mc.upstreamHttpVersion.has_value())
+                    effective.upstreamHttpVersion = *mc.upstreamHttpVersion;
                 if (!mc.outbound.empty())
                     effective.outbound = mc.outbound;
                 if (!mc.toolOutbound.empty())

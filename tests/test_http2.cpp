@@ -103,6 +103,47 @@ TEST(OpenAiHttp2, FiltersHopByHopHeadersAndUsesUrlScheme)
                     { return std::ranges::any_of(header.name, [](char c) { return c >= 'A' && c <= 'Z'; }); }));
 }
 
+TEST(OpenAiHttp2, ReusesHttp2ClientForStreamingSseResponse)
+{
+    openai::ChatCompletionRequest request;
+    request.model = "test-model";
+    request.stream = true;
+    request.messages = {openai::ChatMessage::user("hello")};
+    auto state = std::make_shared<handler::HandlerOutboundOpenAi::SharedState>();
+    std::vector<openai::StreamDelta> deltas;
+    handler::HandlerOutboundOpenAi client("api.example", 443, "/v1", "", std::move(request),
+                                          Address::fromHostPort("api.example", 443), state,
+                                          [&deltas](const openai::StreamDelta &delta) { deltas.push_back(delta); });
+    client.setHttpVersion(http::HTTP_VERSION::HTTP2);
+    client.handle();
+    while (client.hasResponse())
+    {
+        (void)client.takeResponse();
+    }
+
+    http::Response response;
+    response.statusCode = 200;
+    response.headers.push_back({"content-type", "text/event-stream"});
+    std::string incoming;
+    appendFrame(incoming, FrameView{.streamId = 1,
+                                    .type = FRAME_TYPE::HEADERS,
+                                    .flags = FrameFlags::kEndHeaders,
+                                    .payload = HpackEncoder::encode(http::responseToHeaderBlock(response))});
+    appendFrame(incoming, FrameView{.streamId = 1,
+                                    .type = FRAME_TYPE::DATA,
+                                    .payload = "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n"});
+    appendFrame(incoming,
+                FrameView{.streamId = 1, .type = FRAME_TYPE::DATA, .flags = FrameFlags::kEndStream, .payload = "\n"});
+    ASSERT_TRUE(client.appendRequest(incoming));
+    client.handle();
+
+    EXPECT_TRUE(state->completed);
+    EXPECT_TRUE(state->isSse);
+    EXPECT_EQ(state->outcome.httpStatus, 200);
+    ASSERT_EQ(deltas.size(), 1u);
+    EXPECT_EQ(deltas.front().text, "hello");
+}
+
 namespace
 {
     class TestAlpnTransport final : public transport::ITransport
@@ -224,12 +265,12 @@ TEST(OpenAiDialer, Http2OptionControlsAlpnAndCanBeDisabled)
     config.alpnProtocols = "h2, http/1.1, acme-tls/1";
     (*dialer)->setTransportConfig(std::move(config));
 
-    (*dialer)->setHttp2(false);
-    EXPECT_FALSE((*dialer)->http2Enabled());
+    (*dialer)->setHttpVersion(http::HTTP_VERSION::HTTP1);
+    EXPECT_EQ((*dialer)->httpVersion(), http::HTTP_VERSION::HTTP1);
     EXPECT_EQ((*dialer)->transportConfig().alpnProtocols, "http/1.1,acme-tls/1");
 
-    (*dialer)->setHttp2(true);
-    EXPECT_TRUE((*dialer)->http2Enabled());
+    (*dialer)->setHttpVersion(http::HTTP_VERSION::HTTP2);
+    EXPECT_EQ((*dialer)->httpVersion(), http::HTTP_VERSION::HTTP2);
     EXPECT_EQ((*dialer)->transportConfig().alpnProtocols, "h2,http/1.1");
 }
 
