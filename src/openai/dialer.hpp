@@ -206,6 +206,54 @@ namespace mynet
                 (hooksOverride != nullptr) ? *hooksOverride : loopHooks_;
 
             const Address target = Address::fromHostPort(serverHost_, serverPort_);
+            if (httpVersion_ == http::HTTP_VERSION::HTTP3)
+            {
+                auto udpRes = dialUdp(serverHost_, serverPort_);
+                if (!udpRes)
+                {
+                    errOut.error = "cannot open UDP socket to " + serverHost_ + ":" + std::to_string(serverPort_);
+                    return errOut;
+                }
+                const int udpFd = *udpRes;
+                sockaddr_in peerAddr{};
+                socklen_t peerLen = sizeof(peerAddr);
+                (void)::getpeername(udpFd, reinterpret_cast<sockaddr *>(&peerAddr), &peerLen);
+
+                auto state = std::make_shared<handler::HandlerOutboundOpenAi::SharedState>();
+                auto wait = std::make_shared<handler::HandlerOutboundHttp::ClientWaitBlock>();
+                wait->touchActivity();
+
+                auto h = std::make_unique<handler::HandlerOutboundOpenAiHttp3>(
+                    udpFd, serverHost_, serverPort_, basePath_, apiKey_, std::move(req), target, state,
+                    [onDelta = std::move(onDelta), wait](const openai::StreamDelta &d)
+                    {
+                        wait->touchActivity();
+                        if (onDelta)
+                        {
+                            onDelta(d);
+                        }
+                    },
+                    [wait](openai::ChatCompletionOutcome)
+                    {
+                        std::function<void()> notify;
+                        {
+                            std::lock_guard<std::mutex> lk(wait->mu);
+                            notify = wait->onDoneNotify;
+                        }
+                        if (notify)
+                        {
+                            notify();
+                        }
+                    },
+                    transportConfig_.caFile);
+
+                handler::HandlerOutboundHttp::runClientHandlerOnEngine(
+                    udpFd, peerAddr, std::move(h), state, state->outcome.error,
+                    nullptr, serverHost_, hooks, wait, timeout, stopToken,
+                    "incomplete OpenAI HTTP/3 response", nullptr);
+                return std::move(state->outcome);
+            }
+
             int dialFd = -1;
             sockaddr_in peerAddr{};
             std::unique_ptr<Handler> proxyHandler;
