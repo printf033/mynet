@@ -1281,7 +1281,8 @@ namespace mynet
             if (!handler.hasLoopScheduler())
             {
                 handler.setLoopScheduler([this](std::function<void()> task) { loop_.queueInLoop(std::move(task)); },
-                                         [this, &handler]() { flushUdpHandler(handler); });
+                                         [this, &handler]() { flushUdpHandler(handler); },
+                                         [this]() { return loop_.isInLoopThread(); });
             }
             if (udpTimerId_ == 0)
             {
@@ -1385,6 +1386,11 @@ namespace mynet
             }
             if (it->second->handleWrite() == IO_STATUS::CLOSE)
             {
+                if (fd == activeIoFd_)
+                {
+                    deferredCloseFd_ = fd;
+                    return;
+                }
                 closeConn(it->second);
             }
         }
@@ -1454,7 +1460,8 @@ namespace mynet
             if (Handler *h = conn->handler(); h != nullptr && !h->hasLoopScheduler())
             {
                 h->setLoopScheduler([this](std::function<void()> t) { loop_.queueInLoop(std::move(t)); },
-                                    [this, clientFd]() { flushConnection(clientFd); });
+                                    [this, clientFd]() { flushConnection(clientFd); },
+                                    [this]() { return loop_.isInLoopThread(); });
             }
             uint32_t evMask = EPOLLIN | EPOLLOUT | EPOLLET;
 #ifdef EPOLLRDHUP
@@ -1554,7 +1561,8 @@ namespace mynet
             if (Handler *h = conn->handler(); h != nullptr && !h->hasLoopScheduler())
             {
                 h->setLoopScheduler([this](std::function<void()> t) { loop_.queueInLoop(std::move(t)); },
-                                    [this, clientFd]() { flushConnection(clientFd); });
+                                    [this, clientFd]() { flushConnection(clientFd); },
+                                    [this]() { return loop_.isInLoopThread(); });
             }
 
             uint32_t evMask = EPOLLIN | EPOLLOUT | EPOLLET;
@@ -1599,7 +1607,8 @@ namespace mynet
                     {
                         handler.setLoopScheduler(
                             [this](std::function<void()> task) { loop_.queueInLoop(std::move(task)); },
-                            [this, &handler] { flushUdpHandler(handler); });
+                            [this, &handler] { flushUdpHandler(handler); },
+                            [this]() { return loop_.isInLoopThread(); });
                     }
                 });
         }
@@ -1643,12 +1652,28 @@ namespace mynet
 
             if (events & EPOLLIN)
             {
-                if (conn->handleRead() == IO_STATUS::CLOSE) [[unlikely]]
+                const int fd = conn->fd();
+                const int prevIoFd = activeIoFd_;
+                activeIoFd_ = fd;
+                const IO_STATUS readStatus = conn->handleRead();
+                if (readStatus == IO_STATUS::CLOSE || deferredCloseFd_ == fd) [[unlikely]]
                 {
+                    if (deferredCloseFd_ == fd)
+                    {
+                        deferredCloseFd_ = -1;
+                    }
+                    activeIoFd_ = prevIoFd;
                     closeConn(conn);
                     return;
                 }
                 conn->handle();
+                activeIoFd_ = prevIoFd;
+                if (deferredCloseFd_ == fd) [[unlikely]]
+                {
+                    deferredCloseFd_ = -1;
+                    closeConn(conn);
+                    return;
+                }
             }
 
             if ((events & EPOLLOUT) || conn->hasPendingWrite())
@@ -1704,6 +1729,8 @@ namespace mynet
         std::array<std::unique_ptr<Handler>, (kProtocolCount > 0 ? kProtocolCount : 1)> udpHandlers_{};
         Handler *externalUdpHandler_{nullptr};
         std::unordered_map<int, Connection *> connections_{};
+        int activeIoFd_{-1};
+        int deferredCloseFd_{-1};
         size_t maxConnections_{getServerConfig().maxConnections};
 
         EventLoop loop_{};

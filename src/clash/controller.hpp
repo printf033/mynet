@@ -19,7 +19,7 @@
 
 #include "../config/log.hpp"
 #include "../core.hpp"
-#include "../http/common.hpp"
+#include "../http/message.hpp"
 #include "../acceptor.hpp"
 #include "../http/inbound.hpp"
 #include <chrono>
@@ -557,7 +557,7 @@ namespace mynet::clash
                     if (latest > state->cursor)
                     {
                         state->cursor = latest;
-                        if (!state->sink.write("data: " + snapshot + "\n\n"))
+                        if (state->sink.write("data: " + snapshot + "\n\n") != http::WriteStatus::OK)
                         {
                             *poll = {};
                             return;
@@ -650,18 +650,25 @@ namespace mynet::clash
             // 回合离开 reactor 线程执行（否则 SSE chunk 会排队到回合结束才发出）。
             auto h = std::make_unique<HttpInboundT>();
             h->setRequestHandler(
-                [controller, raw = h.get()](http::Request request, http::ResponseSink response) {
+                [controller, raw = h.get()](http::IncomingRequest incoming) {
                     if (controller)
                     {
-                        controller->handleRequest(std::move(request), std::move(response), raw);
+                        http::collectRequestBody(incoming.body,
+                                                 [controller, raw, head = std::move(incoming.head),
+                                                  response = std::move(incoming.response)](std::string body) mutable
+                                                 {
+                                                     http::Request req = http::requestFromHead(std::move(head));
+                                                     req.body = std::move(body);
+                                                     controller->handleRequest(std::move(req), std::move(response), raw);
+                                                 });
                     }
                     else
                     {
                         http::ResponseHead head;
                         head.statusCode = 503;
                         head.keepAlive = false;
-                        (void)response.begin(std::move(head));
-                        (void)response.finish();
+                        (void)incoming.response.begin(std::move(head));
+                        (void)incoming.response.finish();
                     }
                 });
             return h;

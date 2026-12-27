@@ -6,7 +6,7 @@
 namespace mynet::handler
 {
 
-class HandlerInboundAnyTls : public HandlerInbound
+class HandlerInboundAnyTls : public Handler
     {
     private:
         std::array<uint8_t, 32> passwordHash_{};
@@ -25,7 +25,7 @@ class HandlerInboundAnyTls : public HandlerInbound
 
         void reset() noexcept override
         {
-            HandlerInbound::reset();
+            Handler::reset();
             authenticated_ = false;
         }
 

@@ -12,7 +12,7 @@ namespace mynet::handler
      * 满足 HandlerConstraint 与 MandatoryMethodConnection。
      * 每个 TCP DNS 报文均拥有 2 字节大端序长度前缀。
      */
-    class HandlerInboundConnectionDns : public HandlerInbound
+    class HandlerInboundConnectionDns : public Handler
     {
     public:
         using QueryResponder = std::function<std::optional<dns::DnsMessage>(const dns::DnsMessage &)>;
@@ -127,7 +127,7 @@ namespace mynet::handler
      *
      * 满足 DatagramConstraint 静态约束，直连 UDP 53 端口。
      */
-    class HandlerInboundDatagramDns : public HandlerInbound
+    class HandlerInboundDatagramDns : public Handler
     {
     public:
         using QueryResponder = std::function<std::optional<dns::DnsMessage>(const dns::DnsMessage &)>;
@@ -141,7 +141,7 @@ namespace mynet::handler
 
         void setResponder(QueryResponder responder) noexcept { responder_ = std::move(responder); }
 
-        void reset() noexcept override { HandlerInbound::reset(); }
+        void reset() noexcept override { Handler::reset(); }
 
         /**
          * @brief 数据报入站事件

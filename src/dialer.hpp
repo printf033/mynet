@@ -47,7 +47,7 @@
 
 namespace mynet
 {
-    class IStreamChannel;
+    class Stream;
 
     /**
      * @brief 空出站上下文结构（不占任何空间）
@@ -63,7 +63,7 @@ namespace mynet
     {
         int fd{-1};                                    ///< 拨号成功的套接字描述符
         std::unique_ptr<Handler> handler{nullptr};     ///< 对应的出站协议状态机处理器
-        std::shared_ptr<IStreamChannel> channel{nullptr}; ///< 可选的用户态出站字节流通道
+        std::shared_ptr<Stream> channel{nullptr}; ///< 可选的用户态出站逻辑流
         std::string outboundTag{};                     ///< 命中的出站标签
         std::string targetEndpoint{};                  ///< 目标端点字符串表示
         bool immediateConnected{false};                ///< 连接是否立即可用（已非阻塞连上）

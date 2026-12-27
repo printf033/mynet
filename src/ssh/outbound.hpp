@@ -6,7 +6,7 @@
 namespace mynet::handler
 {
 
-class HandlerOutboundSsh : public HandlerOutbound
+class HandlerOutboundSsh : public Handler
     {
     private:
         std::string username_{};
@@ -23,14 +23,14 @@ class HandlerOutboundSsh : public HandlerOutbound
 
         void reset() noexcept override
         {
-            HandlerOutbound::reset();
+            Handler::reset();
             sentBanner_ = false;
             peerBannerDone_ = false;
         }
 
         void onConnect(int fd) noexcept override
         {
-            HandlerOutbound::onConnect(fd);
+            Handler::onConnect(fd);
             if (!sentBanner_)
             {
                 sentBanner_ = true;

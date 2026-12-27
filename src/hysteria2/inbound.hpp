@@ -9,7 +9,7 @@ namespace mynet::handler
 /**
      * @brief Hysteria 2 协议入站状态机处理器
      */
-    class HandlerInboundHysteria2 : public HandlerInbound
+    class HandlerInboundHysteria2 : public Handler
     {
     public:
         using AuthCallback = std::function<bool(std::string_view authStr)>;
@@ -36,7 +36,7 @@ namespace mynet::handler
         void setAuthenticator(AuthCallback cb) noexcept { authCallback_ = std::move(cb); }
         void setAutoReply(bool autoReply) noexcept { autoReplyOk_ = autoReply; }
 
-        void reset() noexcept override { HandlerInbound::reset(); }
+        void reset() noexcept override { Handler::reset(); }
 
         void handle() override
         {

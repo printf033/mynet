@@ -6,7 +6,7 @@
 namespace mynet::handler
 {
 
-class HandlerOutboundAnyTls : public HandlerOutbound
+class HandlerOutboundAnyTls : public Handler
     {
     private:
         std::array<uint8_t, 32> passwordHash_{};
@@ -26,13 +26,13 @@ class HandlerOutboundAnyTls : public HandlerOutbound
 
         void reset() noexcept override
         {
-            HandlerOutbound::reset();
+            Handler::reset();
             sentHeader_ = false;
         }
 
         void onConnect(int fd) noexcept override
         {
-            HandlerOutbound::onConnect(fd);
+            Handler::onConnect(fd);
             if (!sentHeader_)
             {
                 sentHeader_ = true;

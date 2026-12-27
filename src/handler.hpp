@@ -2,7 +2,7 @@
 
 /**
  * @file handler.hpp
- * @brief 统一纯业务协议处理器基类 (Handler / HandlerInbound / HandlerOutbound / MuxInboundHandler)
+ * @brief 统一纯业务协议处理器基类 (Handler / HandlerInbound / HandlerOutbound)
  *
  * 与底层传输端点 (Connection / Datagram) 解耦，供流式连接与无连接数据报会话同等持有与复用。
  */
@@ -26,7 +26,7 @@
 #include <optional>
 #include <span>
 #include <string>
-#include <variant>
+#include <utility>
 #include <vector>
 
 namespace mynet
@@ -127,6 +127,7 @@ namespace mynet
             std::function<bool()> suppressConnRecv{};
             std::function<void(std::function<void()>)> postTask{};
             std::function<void()> flushWrite{};
+            std::function<bool()> isInLoopThread{};
             uint64_t nextDetachToken{1};
             std::vector<std::pair<uint64_t, std::function<void()>>> detachHooks{};
         };
@@ -579,7 +580,6 @@ namespace mynet
 
         [[nodiscard]] inline handler::InboundStage inboundStage() const noexcept { return inboundStage_; }
         [[nodiscard]] inline handler::OutboundStage outboundStage() const noexcept { return outboundStage_; }
-        [[nodiscard]] inline handler::InboundStage stage() const noexcept { return inboundStage_; }
         [[nodiscard]] virtual bool isEstablished() const noexcept
         {
             return inboundStage_ == handler::InboundStage::STREAMING ||
@@ -782,7 +782,8 @@ namespace mynet
         }
 
         inline void setLoopScheduler(std::function<void(std::function<void()>)> postTask,
-                                      std::function<void()> flushWrite)
+                                     std::function<void()> flushWrite,
+                                     std::function<bool()> isInLoopThread = {})
         {
             if (extDataPlane_ == nullptr)
             {
@@ -790,6 +791,7 @@ namespace mynet
             }
             extDataPlane_->postTask = std::move(postTask);
             extDataPlane_->flushWrite = std::move(flushWrite);
+            extDataPlane_->isInLoopThread = std::move(isInLoopThread);
         }
 
         [[nodiscard]] inline bool hasLoopScheduler() const noexcept
@@ -801,6 +803,11 @@ namespace mynet
         {
             return extDataPlane_ != nullptr ? extDataPlane_->postTask
                                             : std::function<void(std::function<void()>)>{};
+        }
+
+        [[nodiscard]] inline std::function<bool()> loopSchedulerInThread() const
+        {
+            return extDataPlane_ != nullptr ? extDataPlane_->isInLoopThread : std::function<bool()>{};
         }
 
         inline void postToLoop(std::function<void()> task) const
@@ -1017,223 +1024,6 @@ namespace mynet
     template <typename D>
     concept DerivedFromHandlerDatagram = DerivedFromHandler<D>;
 
-
-    /**
-     * @brief 通用多协议嗅探分发器基类 (MuxInboundHandlerBase)
-     *
-     * 采用 std::variant 按需延迟实例化唯一命中的子协议处理器（消除同实例内多份 ~64KiB 空缓冲冗余），
-     * 并统一封装子状态机与宿主缓冲/响应/Splice 同步逻辑，取代散落于 SOCKS / Mixed / KernelProxyHandler
-     * 的三处重复 syncToChild/syncFromChild 样板代码。
-     */
-    template <typename... ChildHandlers>
-    class MuxInboundHandler : public Handler
-    {
-    protected:
-        std::variant<std::monostate, ChildHandlers...> activeVariant_{std::monostate{}};
-        bool requestNotified_{false};
-
-        template <typename ChildT, typename... Args>
-        inline ChildT &emplaceChild(Args &&...args)
-        {
-            return activeVariant_.template emplace<ChildT>(std::forward<Args>(args)...);
-        }
-
-        [[nodiscard]] inline Handler *activeChild() noexcept
-        {
-            return std::visit(
-                [](auto &v) noexcept -> Handler *
-                {
-                    if constexpr (std::is_same_v<std::decay_t<decltype(v)>, std::monostate>)
-                    {
-                        return nullptr;
-                    }
-                    else
-                    {
-                        return &v;
-                    }
-                },
-                activeVariant_);
-        }
-
-        [[nodiscard]] inline const Handler *activeChild() const noexcept
-        {
-            return std::visit(
-                [](const auto &v) noexcept -> const Handler *
-                {
-                    if constexpr (std::is_same_v<std::decay_t<decltype(v)>, std::monostate>)
-                    {
-                        return nullptr;
-                    }
-                    else
-                    {
-                        return &v;
-                    }
-                },
-                activeVariant_);
-        }
-
-        inline void syncToChild(Handler &child)
-        {
-            if (child.connection() != connection())
-            {
-                child.setConnection(connection());
-            }
-            if (child.fd() != fd() && fd() >= 0)
-            {
-                child.onConnect(fd());
-            }
-            const size_t avail = requestBytes();
-            if (avail > child.requestBytes())
-            {
-                const size_t diff = avail - child.requestBytes();
-                const char *p = requestBegin() + child.requestBytes();
-                [[maybe_unused]] auto _ = child.appendRequest(p, static_cast<ssize_t>(diff));
-            }
-        }
-
-        inline void syncFromChild(Handler &child)
-        {
-            const size_t childAvail = child.requestBytes();
-            if (requestBytes() > childAvail)
-            {
-                requestConsume(requestBytes() - childAvail);
-            }
-
-            while (child.hasResponse())
-            {
-                std::string resp = child.takeResponse();
-                [[maybe_unused]] auto _ = pushResponse(std::move(resp));
-            }
-
-            if (child.closeAfterResponse())
-            {
-                setCloseAfterResponse(true);
-            }
-
-        }
-
-        inline bool driveChild(Handler &child)
-        {
-            if (isEstablished() && child.isPassthrough())
-            {
-                return true;
-            }
-            syncToChild(child);
-            child.drive();
-            syncFromChild(child);
-            if (child.isEstablished())
-            {
-                setStage(handler::InboundStage::STREAMING);
-                targetAddress_ = child.targetAddress();
-                command_ = child.command();
-                if (!requestNotified_)
-                {
-                    requestNotified_ = true;
-                    if (requestCallback_ && targetAddress_.has_value())
-                    {
-                        requestCallback_(command_, *targetAddress_);
-                    }
-                }
-                return true;
-            }
-            return false;
-        }
-
-    public:
-        using Handler::Handler;
-        ~MuxInboundHandler() noexcept override = default;
-
-        [[nodiscard]] bool isPassthrough() const noexcept override
-        {
-            if (!Handler::isPassthrough())
-            {
-                return false;
-            }
-            if (const auto *child = activeChild(); child != nullptr)
-            {
-                return child->isPassthrough();
-            }
-            return true;
-        }
-
-        [[nodiscard]] bool canSplice() const noexcept override
-        {
-            if (!Handler::canSplice())
-            {
-                return false;
-            }
-            if (const auto *child = activeChild(); child != nullptr)
-            {
-                return child->canSplice();
-            }
-            return true;
-        }
-
-        [[nodiscard]] bool hasExternalDataPlane() const noexcept override
-        {
-            if (Handler::hasExternalDataPlane())
-            {
-                return true;
-            }
-            if (const auto *child = activeChild(); child != nullptr)
-            {
-                return child->hasExternalDataPlane();
-            }
-            return false;
-        }
-
-        [[nodiscard]] bool shouldSuppressConnRecv() const noexcept override
-        {
-            if (Handler::shouldSuppressConnRecv())
-            {
-                return true;
-            }
-            if (const auto *child = activeChild(); child != nullptr)
-            {
-                return child->shouldSuppressConnRecv();
-            }
-            return false;
-        }
-
-        void notifyExternalData() override
-        {
-            Handler::notifyExternalData();
-            if (auto *child = activeChild(); child != nullptr)
-            {
-                child->notifyExternalData();
-            }
-        }
-
-        [[nodiscard]] int handleExternalReactorIo(uint32_t events) override
-        {
-            if (const int r = Handler::handleExternalReactorIo(events); r >= 0)
-            {
-                return r;
-            }
-            if (auto *child = activeChild(); child != nullptr)
-            {
-                return child->handleExternalReactorIo(events);
-            }
-            return -1;
-        }
-
-        [[nodiscard]] bool isEstablished() const noexcept override
-        {
-            if (const auto *child = activeChild(); child != nullptr)
-            {
-                return child->isEstablished();
-            }
-            return Handler::isEstablished();
-        }
-
-        void reset() noexcept override
-        {
-            Handler::reset();
-            requestNotified_ = false;
-            activeVariant_.template emplace<std::monostate>();
-        }
-    };
-
     /**
      * @brief 流式会话处理器的必需方法集合
      *
@@ -1288,7 +1078,7 @@ namespace mynet
      * @brief 统一连接抽象基类别名
      *
      * 保持与传输中立代码的兼容性。特定协议的连接派生类应在各个协议目录下自行实现
-     * （如 ConnectionHttp、ConnectionSocks、ConnectionDirect 等）。
+     * （如 ConnectionSocks、ConnectionDirect 等）。
      */
     // using Connection = ConnectionBase; (Connection is now the base class)
 
@@ -1315,36 +1105,5 @@ namespace mynet
                                           { d.setMaxPendingOutgoing(n) } noexcept;
                                           { d.maxPendingOutgoing() } noexcept -> std::same_as<size_t>;
                                       };
-
-} // namespace mynet
-
-namespace mynet::handler
-{
-    /**
-     * @brief 入站协议处理器适配层（轻量无状态转译，单一根基类 Handler）
-     */
-    class HandlerInbound : public mynet::Handler
-    {
-    public:
-        using Handler::Handler;
-        [[nodiscard]] inline InboundStage stage() const noexcept { return inboundStage(); }
-    };
-
-    /**
-     * @brief 出站协议处理器适配层（轻量无状态转译，单一根基类 Handler）
-     */
-    class HandlerOutbound : public mynet::Handler
-    {
-    public:
-        using Handler::Handler;
-        [[nodiscard]] inline OutboundStage stage() const noexcept { return outboundStage(); }
-    };
-
-} // namespace mynet::handler
-
-namespace mynet
-{
-    using HandlerInbound = handler::HandlerInbound;
-    using HandlerOutbound = handler::HandlerOutbound;
 
 } // namespace mynet

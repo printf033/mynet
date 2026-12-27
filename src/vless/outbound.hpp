@@ -13,7 +13,7 @@ namespace mynet::handler
      * [Version 0x00][UUID 16B][AddonLen 0x00][CMD 0x01][Port 2B BE][Address ATYP + Body]
      * 接收 2 字节回执 [0x00, 0x00] 后进入 STREAMING 阶段。
      */
-    class HandlerOutboundVless : public HandlerOutbound
+    class HandlerOutboundVless : public Handler
     {
     private:
         std::array<uint8_t, 16> uuid_{};
@@ -26,14 +26,15 @@ namespace mynet::handler
 
     public:
         HandlerOutboundVless() noexcept = default;
+        [[nodiscard]] inline OutboundStage stage() const noexcept { return outboundStage(); }
         HandlerOutboundVless(const std::array<uint8_t, 16> &uuid, const Address &target)
-            : HandlerOutbound(target),
+            : Handler(target),
               uuid_(uuid),
               visionContext_(uuid)
         {
         }
         HandlerOutboundVless(const std::array<uint8_t, 16> &uuid, std::string_view flow, const Address &target)
-            : HandlerOutbound(target),
+            : Handler(target),
               uuid_(uuid),
               flow_(flow),
               visionContext_(uuid)
@@ -79,7 +80,7 @@ namespace mynet::handler
 
         void reset() noexcept override
         {
-            HandlerOutbound::reset();
+            Handler::reset();
             headerSent_ = false;
             rxRespHeaderDone_ = false;
             directTxEnabled_ = false;
@@ -170,7 +171,7 @@ namespace mynet::handler
         [[nodiscard]] Result<> sendPayload(std::string_view plain) noexcept override
         {
             const bool wasDirectTx = directTxEnabled_;
-            auto r = HandlerOutbound::sendPayload(plain);
+            auto r = Handler::sendPayload(plain);
             if (r && !wasDirectTx && flow_ == vless::vision::kFlowVision && visionContext_.isWriteDirect())
             {
                 directTxEnabled_ = true;

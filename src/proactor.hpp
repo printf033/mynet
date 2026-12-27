@@ -1904,7 +1904,8 @@ namespace mynet
             if (Handler *h = conn->handler(); h != nullptr && !h->hasLoopScheduler())
             {
                 h->setLoopScheduler([this](std::function<void()> t) { core_.queueInLoop(std::move(t)); },
-                                    [this, clientFd]() { flushConnection(clientFd); });
+                                    [this, clientFd]() { flushConnection(clientFd); },
+                                    [this]() { return core_.isInLoopThread(); });
             }
             core_.tracks_.emplace(clientFd, detail::ProactorCore::ConnTrack{});
             conn->handle();
@@ -2002,7 +2003,8 @@ namespace mynet
             if (!handler.hasLoopScheduler())
             {
                 handler.setLoopScheduler([this](std::function<void()> task) { core_.queueInLoop(std::move(task)); },
-                                         [this, &handler]() { flushUdpHandler(handler); });
+                                         [this, &handler]() { flushUdpHandler(handler); },
+                                         [this]() { return core_.isInLoopThread(); });
             }
             if (udpTimerId_ == 0)
             {
@@ -2289,7 +2291,8 @@ namespace mynet
                     if (Handler *h = conn->handler(); h != nullptr && !h->hasLoopScheduler())
                     {
                         h->setLoopScheduler([this](std::function<void()> t) { core_.queueInLoop(std::move(t)); },
-                                            [this, clientFd]() { flushConnection(clientFd); });
+                                            [this, clientFd]() { flushConnection(clientFd); },
+                                            [this]() { return core_.isInLoopThread(); });
                     }
                     core_.tracks_.emplace(clientFd, detail::ProactorCore::ConnTrack{});
                     core_.maybeStartConnSend(clientFd);
@@ -2332,7 +2335,8 @@ namespace mynet
                             {
                                 handler.setLoopScheduler(
                                     [this](std::function<void()> task) { core_.queueInLoop(std::move(task)); },
-                                    [this, &handler] { flushUdpHandler(handler); });
+                                    [this, &handler] { flushUdpHandler(handler); },
+                                    [this]() { return core_.isInLoopThread(); });
                             }
                         });
                 }

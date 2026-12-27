@@ -6,7 +6,7 @@
 namespace mynet::handler
 {
 
-class HandlerInboundHysteria : public HandlerInbound
+class HandlerInboundHysteria : public Handler
     {
     private:
         std::string authStr_{};

@@ -4,7 +4,7 @@
 #include "../http/parser.hpp"
 #include "../http/serializer.hpp"
 #include "../http2/outbound.hpp"
-#include "../http3/client.hpp"
+#include "../http3/outbound.hpp"
 #include "protocol.hpp"
 
 namespace mynet::handler
@@ -13,7 +13,7 @@ namespace mynet::handler
     /**
      * @brief OpenAI 兼容协议出站客户端状态机处理器 (HandlerOutboundOpenAi)
      *
-     * 使用 HandlerOutbound 与 HTTP/1 llhttp parser 解析响应行、首部、chunked 分块，
+     * 使用 Handler 与 HTTP/1 llhttp parser 解析响应行、首部、chunked 分块，
      * 并实时喂入 SseDecoder 与 StreamAccumulator 产出流式 Delta 或完整响应。
      */
     class HandlerOutboundOpenAi final : public HandlerOutboundHttp2, public http::HttpParser<http::HTTP_MODE::RESPONSE>
@@ -47,6 +47,7 @@ namespace mynet::handler
         openai::SseDecoder sse_{};
         openai::StreamAccumulator acc_{};
         std::string jsonBodyBuf_{};
+        http::OutgoingRequest http2Request_{};
         DeltaCallback onDelta_{nullptr};
         CompleteCallback onComplete_{nullptr};
         http::HTTP_VERSION httpVersion_{http::HTTP_VERSION::HTTP1};
@@ -92,6 +93,7 @@ namespace mynet::handler
             HandlerOutboundHttp2::reset();
             http::HttpParser<http::HTTP_MODE::RESPONSE>::resetParser();
             requestSent_ = false;
+            http2Request_ = {};
             sse_.reset();
             acc_.reset();
             jsonBodyBuf_.clear();
@@ -328,9 +330,21 @@ namespace mynet::handler
             if (httpVersion_ == http::HTTP_VERSION::HTTP2)
             {
                 req.scheme = secureTransport_ ? "https" : "http";
-                setRequest(std::move(req));
-                setResponseHeadersHandler(
-                    [this](const http::Response &response)
+                http::RequestHead head = http::requestHeadFromRequest(req);
+                if (!req.body.empty())
+                {
+                    head.headers.push_back({"content-length", std::to_string(req.body.size())});
+                }
+                auto opened = openRequest(std::move(head));
+                if (!opened)
+                {
+                    onParseError("HandlerOutboundOpenAi: failed to open HTTP/2 request stream");
+                    return;
+                }
+                http2Request_ = std::move(*opened);
+                http2Request_.response.setEvents({
+                    .onHeaders =
+                        [this](const http::ResponseHead &response)
                     {
                         if (state_ == nullptr)
                         {
@@ -343,9 +357,23 @@ namespace mynet::handler
                         state_->isSse = (status >= 200 && status < 300) &&
                                         (http::istartsWith(contentType, "text/event-stream") ||
                                          contentType.find("text/event-stream") != std::string_view::npos);
-                    });
-                setBodyChunkHandler([this](std::string_view chunk) { onBodyChunk(chunk); });
-                HandlerOutboundHttp2::handle();
+                    },
+                    .onBodyChunk = [this](std::string_view chunk) { onBodyChunk(chunk); },
+                    .onComplete = [this] { onMessageComplete(); },
+                    .onError = [this](const char *reason) { onParseError(reason); },
+                });
+                if (!req.body.empty())
+                {
+                    if (http2Request_.request.write(std::move(req.body)) != http::WriteStatus::OK)
+                    {
+                        onParseError("HandlerOutboundOpenAi: failed to write HTTP/2 request body");
+                        return;
+                    }
+                }
+                if (!http2Request_.request.finish())
+                {
+                    onParseError("HandlerOutboundOpenAi: failed to finish HTTP/2 request stream");
+                }
                 return;
             }
             req.headers.push_back({"Connection", "close"});
@@ -360,7 +388,7 @@ namespace mynet::handler
      * 并注册 external data plane 回调接管 Reactor 的 EPOLLIN/EPOLLOUT 事件，
      * 避免 UDP/QUIC 数据包被 Connection::handleRead() 当作字节流消费。
      */
-    class HandlerOutboundOpenAiHttp3 final : public HandlerOutbound
+    class HandlerOutboundOpenAiHttp3 final : public Handler
     {
     public:
         using SharedState = HandlerOutboundOpenAi::SharedState;
@@ -565,7 +593,7 @@ namespace mynet::handler
                                    openai::ChatCompletionRequest req, const Address &target,
                                    std::shared_ptr<SharedState> state = nullptr, DeltaCallback onDelta = nullptr,
                                    CompleteCallback onComplete = nullptr, std::string caFile = {})
-            : HandlerOutbound(target),
+            : Handler(target),
               host_(std::move(host)),
               port_(port),
               basePath_(basePath.empty() ? std::string(openai::kDefaultBasePath) : std::move(basePath)),
@@ -586,7 +614,7 @@ namespace mynet::handler
 
         void reset() noexcept override
         {
-            HandlerOutbound::reset();
+            Handler::reset();
             client_.reset();
             started_ = false;
             sse_.reset();

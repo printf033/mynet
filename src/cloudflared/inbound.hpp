@@ -6,7 +6,7 @@
 namespace mynet::handler
 {
 
-class HandlerInboundCloudflared : public HandlerInbound
+class HandlerInboundCloudflared : public Handler
     {
     private:
         std::string token_{};

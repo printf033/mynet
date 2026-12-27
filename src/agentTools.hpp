@@ -1034,7 +1034,7 @@ namespace mynet::agent
                         [[maybe_unused]] int ch = ::chdir(dir.c_str());
                     }
                     std::string cmdStr(command);
-                    ::execle("/bin/sh", "sh", "-c", cmdStr.c_str(), static_cast<char *>(nullptr), envp.data());
+                    ::execle("/bin/bash", "bash", "-c", cmdStr.c_str(), static_cast<char *>(nullptr), envp.data());
                     _exit(127);
                 }
 
@@ -1136,7 +1136,7 @@ namespace mynet::agent
         [[nodiscard]] std::string_view name() const noexcept override { return "bash"; }
         [[nodiscard]] std::string_view description() const noexcept override
         {
-            return "Run a shell command in workspace root with scrubbed environment. Long-running commands are NOT "
+            return "Run a Bash command in workspace root with scrubbed environment. Long-running commands are NOT "
                    "killed automatically; after check_interval_ms they continue in the background and return a job_id "
                    "so you can inspect/wait/kill with action=\"status\"|\"wait\"|\"kill\".";
         }

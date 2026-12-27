@@ -6,7 +6,7 @@
 namespace mynet::handler
 {
 
-class HandlerInboundTailscale : public HandlerInbound
+class HandlerInboundTailscale : public Handler
     {
     public:
         void handle() override

@@ -1,5 +1,5 @@
 #include "http3/dialer.hpp"
-#include "http3/native.hpp"
+#include "http3/inbound.hpp"
 #include "reactor.hpp"
 #include "test_config_support.hpp"
 #include "transportStack.hpp"
@@ -30,13 +30,13 @@ TEST(Http3Client, ConnectsAndCarriesBidirectionalTunnelData)
 
     std::atomic<size_t> serverReadBytes{0};
     std::atomic<size_t> clientReadBytes{0};
-    std::shared_ptr<IStreamChannel> echoChannel;
+    std::shared_ptr<Stream> echoChannel;
     http3::HandlerNativeHttp3 serverHandler(tls.get());
     serverHandler.setConnectHandler(
-        [&serverReadBytes, &echoChannel](const http::Request &, std::shared_ptr<IStreamChannel> stream)
+        [&serverReadBytes, &echoChannel](const http::Request &, std::shared_ptr<Stream> stream)
         {
             echoChannel = stream;
-            std::weak_ptr<IStreamChannel> weakStream = stream;
+            std::weak_ptr<Stream> weakStream = stream;
             stream->setReadReadyCallback(
                 [weakStream, &serverReadBytes]
                 {
@@ -87,6 +87,8 @@ TEST(Http3Client, ConnectsAndCarriesBidirectionalTunnelData)
 
     bool connected = false;
     bool echoed = false;
+    bool requestCompleted = false;
+    int requestStatus = 0;
     if (serverPort != 0)
     {
         DialerHttp3 dialer("test", "127.0.0.1", serverPort);
@@ -161,6 +163,44 @@ TEST(Http3Client, ConnectsAndCarriesBidirectionalTunnelData)
                 ::close(dial->fd);
             }
         }
+
+        auto requestFd = dialer.dialDatagram(Address::fromDomain("origin.example", 443));
+        if (requestFd)
+        {
+            {
+                auto requestChannel =
+                    std::make_shared<http3::ClientChannel>(*requestFd, "127.0.0.1", tlsConfig.certFile);
+                handler::HandlerOutboundHttp3 outbound;
+                outbound.setRequestChannel(requestChannel);
+                http::RequestHead head;
+                head.method = "POST";
+                head.target = "/upload";
+                head.authority = "origin.example";
+                auto opened = outbound.openRequest(std::move(head));
+                if (opened)
+                {
+                    opened->response.setEvents({
+                        .onHeaders = [&requestStatus](const http::ResponseHead &response)
+                        { requestStatus = response.statusCode; },
+                        .onComplete = [&requestCompleted] { requestCompleted = true; },
+                    });
+                    const auto write = opened->request.write("payload");
+                    const bool finished = opened->request.finish();
+                    if (write == http::WriteStatus::OK && finished)
+                    {
+                        const auto requestDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                        while (!requestCompleted && requestChannel->isOpen() &&
+                               std::chrono::steady_clock::now() < requestDeadline)
+                        {
+                            pollfd event{*requestFd, POLLIN, 0};
+                            (void)::poll(&event, 1, 20);
+                            (void)requestChannel->driveOnce();
+                        }
+                    }
+                }
+            }
+            ::close(*requestFd);
+        }
     }
 
     reactor.stop();
@@ -170,4 +210,6 @@ TEST(Http3Client, ConnectsAndCarriesBidirectionalTunnelData)
     EXPECT_TRUE(connected);
     EXPECT_TRUE(echoed) << "server read " << serverReadBytes.load() << " bytes; client read " << clientReadBytes.load()
                         << " bytes";
+    EXPECT_TRUE(requestCompleted);
+    EXPECT_EQ(requestStatus, 501);
 }

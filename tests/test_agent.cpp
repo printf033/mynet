@@ -398,6 +398,13 @@ TEST_F(AgentTest, BashRiskAndBlock)
     auto er = bash.run(*echo, ctx);
     ASSERT_TRUE(er.has_value());
     EXPECT_NE(er->find("hello-agent"), std::string::npos);
+
+    auto bashSyntax =
+        mynet::json::Parser(R"({"command":"values=(alpha beta); [[ ${values[1]} == beta ]] && printf '%s\\n' \"${values[1]}\""})").parse();
+    ASSERT_TRUE(bashSyntax.has_value());
+    auto bashResult = bash.run(*bashSyntax, ctx);
+    ASSERT_TRUE(bashResult.has_value());
+    EXPECT_NE(bashResult->find("beta"), std::string::npos);
 }
 
 TEST_F(AgentTest, OpenAiBuildRequestBody)
@@ -871,6 +878,11 @@ TEST_F(AgentTest, BashScrubsSensitiveEnvAndSupportsCancel)
     EXPECT_TRUE(mynet::agent::safety::isSensitiveEnvName("OPENAI_API_KEY"));
     EXPECT_TRUE(mynet::agent::safety::isSensitiveEnvName("MY_SECRET_TOKEN"));
     EXPECT_FALSE(mynet::agent::safety::isSensitiveEnvName("PATH"));
+
+    auto bashSyntax = mynet::agent::safety::runShellCommand(
+        "values=(alpha beta); [[ ${values[1]} == beta ]] && printf '%s\\n' \"${values[1]}\"", root_.string());
+    ASSERT_TRUE(bashSyntax.has_value());
+    EXPECT_EQ(*bashSyntax, "beta\n");
 
     std::stop_source stopSrc;
     std::jthread killer(

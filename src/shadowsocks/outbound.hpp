@@ -9,7 +9,7 @@ namespace mynet::handler
 /**
      * @brief Shadowsocks AEAD 客户端出站状态机处理器
      */
-    class HandlerOutboundShadowsocks : public HandlerOutbound
+    class HandlerOutboundShadowsocks : public Handler
     {
     public:
         [[nodiscard]] bool canSplice() const noexcept override { return false; }
@@ -21,7 +21,7 @@ namespace mynet::handler
     public:
         HandlerOutboundShadowsocks() noexcept { setMethod("aes-128-gcm", "password"); }
         HandlerOutboundShadowsocks(std::string_view method, std::string_view password, const Address &target)
-            : HandlerOutbound(target)
+            : Handler(target)
         {
             setMethod(method, password);
         }
@@ -37,7 +37,7 @@ namespace mynet::handler
 
         void reset() noexcept override
         {
-            HandlerOutbound::reset();
+            Handler::reset();
             handshakeSent_ = false;
             codec_.reset();
             setCodecMode(codec_.cipherType != ShadowsocksCipher::NONE);

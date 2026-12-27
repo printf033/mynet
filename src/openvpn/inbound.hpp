@@ -6,7 +6,7 @@
 namespace mynet::handler
 {
 
-class HandlerInboundOpenVpn : public HandlerInbound
+class HandlerInboundOpenVpn : public Handler
     {
     public:
         void handle() override

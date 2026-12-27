@@ -16,16 +16,16 @@ namespace mynet::http2
         MAX_HEADER_LIST_SIZE = 0x6
     };
 
-    namespace mux
+    namespace settings
     {
         inline constexpr uint32_t kInitialWindowSize = (64 << 10) - 1;
         inline constexpr uint32_t kDefaultMaxStreams = 128;
-        inline constexpr uint16_t kSettingMaxConcurrentStreams =
+        inline constexpr uint16_t kMaxConcurrentStreamsId =
             std::to_underlying(SETTINGS_ID::MAX_CONCURRENT_STREAMS);
-        inline constexpr uint16_t kSettingInitialWindowSize = std::to_underlying(SETTINGS_ID::INITIAL_WINDOW_SIZE);
-        inline constexpr uint16_t kSettingMaxFrameSize = std::to_underlying(SETTINGS_ID::MAX_FRAME_SIZE);
-        inline constexpr uint16_t kSettingMaxHeaderListSize = std::to_underlying(SETTINGS_ID::MAX_HEADER_LIST_SIZE);
-    } // namespace mux
+        inline constexpr uint16_t kInitialWindowSizeId = std::to_underlying(SETTINGS_ID::INITIAL_WINDOW_SIZE);
+        inline constexpr uint16_t kMaxFrameSizeId = std::to_underlying(SETTINGS_ID::MAX_FRAME_SIZE);
+        inline constexpr uint16_t kMaxHeaderListSizeId = std::to_underlying(SETTINGS_ID::MAX_HEADER_LIST_SIZE);
+    } // namespace settings
 
     enum class STREAM_ERROR : uint8_t
     {

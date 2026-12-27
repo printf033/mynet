@@ -6,7 +6,7 @@
 namespace mynet::handler
 {
 
-class HandlerOutboundHysteria : public HandlerOutbound
+class HandlerOutboundHysteria : public Handler
     {
     private:
         std::string authStr_{};
@@ -21,13 +21,13 @@ class HandlerOutboundHysteria : public HandlerOutbound
 
         void reset() noexcept override
         {
-            HandlerOutbound::reset();
+            Handler::reset();
             sent_ = false;
         }
 
         void onConnect(int fd) noexcept override
         {
-            HandlerOutbound::onConnect(fd);
+            Handler::onConnect(fd);
             if (!sent_)
             {
                 sent_ = true;

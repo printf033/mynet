@@ -9,7 +9,7 @@ namespace mynet::handler
 /**
      * @brief VMess 客户端出站协议处理器 (VMess Outbound)
      */
-    class HandlerOutboundVmess : public HandlerOutbound
+    class HandlerOutboundVmess : public Handler
     {
     private:
         std::array<uint8_t, 16> uuid_{};
@@ -28,14 +28,14 @@ namespace mynet::handler
     public:
         HandlerOutboundVmess() noexcept = default;
         HandlerOutboundVmess(std::string_view uuidStr, std::string_view security, const Address &target)
-            : HandlerOutbound(target),
+            : Handler(target),
               security_(security)
         {
             setUuid(uuidStr);
             setCodecMode(true);
         }
         HandlerOutboundVmess(const std::array<uint8_t, 16> &uuid, std::string_view security, const Address &target)
-            : HandlerOutbound(target),
+            : Handler(target),
               uuid_(uuid),
               security_(security)
         {
@@ -54,7 +54,7 @@ namespace mynet::handler
 
         void reset() noexcept override
         {
-            HandlerOutbound::reset();
+            Handler::reset();
             headerSent_ = false;
             txCount_ = 0;
             rxCount_ = 0;

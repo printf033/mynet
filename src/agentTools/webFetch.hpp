@@ -179,7 +179,7 @@ namespace mynet::agent::detail
     };
 
     class HandlerWebFetchClient final : public http::HttpParser<http::HTTP_MODE::RESPONSE>,
-                                        public handler::HandlerOutbound
+                                        public Handler
     {
     public:
         using ChunkCallback = std::function<void(
@@ -216,7 +216,7 @@ namespace mynet::agent::detail
 
         void reset() noexcept override
         {
-            handler::HandlerOutbound::reset();
+            Handler::reset();
             http::HttpParser<http::HTTP_MODE::RESPONSE>::resetParser();
             enableStreamingBody(true);
             requestSent_ = false;
@@ -246,7 +246,7 @@ namespace mynet::agent::detail
         }
 
         void onEof() noexcept override { http::HttpParser<http::HTTP_MODE::RESPONSE>::onEof(); }
-        void onUpgrade() noexcept override { handler::HandlerOutbound::onUpgrade(); }
+        void onUpgrade() noexcept override { Handler::onUpgrade(); }
 
         void onHeadersComplete() noexcept override
         {

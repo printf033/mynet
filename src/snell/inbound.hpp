@@ -9,7 +9,7 @@ namespace mynet::handler
 /**
      * @brief Snell 协议入站状态机处理器
      */
-    class HandlerInboundSnell : public HandlerInbound
+    class HandlerInboundSnell : public Handler
     {
     private:
         uint8_t version_{2};
@@ -32,7 +32,7 @@ namespace mynet::handler
         void setVersion(uint8_t ver) noexcept { version_ = ver; }
         void setPsk(std::string_view psk) { psk_ = std::string(psk); }
 
-        void reset() noexcept override { HandlerInbound::reset(); }
+        void reset() noexcept override { Handler::reset(); }
 
         void handle() override
         {

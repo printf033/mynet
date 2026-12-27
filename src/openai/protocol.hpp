@@ -22,7 +22,7 @@
 #include "../config/log.hpp"
 #include "../encoding.hpp"
 #include "../handler.hpp"
-#include "../http/common.hpp"
+#include "../http/message.hpp"
 #include "../http/serializer.hpp"
 #include <atomic>
 #include <cctype>

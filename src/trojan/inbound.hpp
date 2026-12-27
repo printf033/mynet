@@ -9,10 +9,11 @@ namespace mynet::handler
 /**
      * @brief Trojan 协议入站状态机处理器
      */
-    class HandlerInboundTrojan : public HandlerInbound
+    class HandlerInboundTrojan : public Handler
     {
     public:
         using AuthCallback = std::function<bool(std::string_view hexHash)>;
+        [[nodiscard]] inline InboundStage stage() const noexcept { return inboundStage(); }
 
     private:
         AuthCallback authCallback_{nullptr};
@@ -47,7 +48,7 @@ namespace mynet::handler
          */
         void setAuthenticator(AuthCallback cb) noexcept { authCallback_ = std::move(cb); }
 
-        void reset() noexcept override { HandlerInbound::reset(); }
+        void reset() noexcept override { Handler::reset(); }
 
         void handle() override
         {

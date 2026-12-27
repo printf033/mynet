@@ -279,6 +279,7 @@ namespace mynet
                 dynamicBytes_ = 0;
                 tableMax_ = hpack::kDefaultDynamicTableSize;
                 settingsMaxTable_ = hpack::kDefaultDynamicTableSize;
+                maxHeaderListBytes_ = hpack::kMaxHeaderListBytes;
                 sawField_ = false;
             }
 
@@ -294,6 +295,13 @@ namespace mynet
                     evict();
                 }
             }
+
+            /**
+             * @brief 设置本端 SETTINGS_MAX_HEADER_LIST_SIZE 宣告的首部列表上限
+             */
+            void setMaxHeaderListSize(size_t n) noexcept { maxHeaderListBytes_ = n; }
+
+            [[nodiscard]] size_t maxHeaderListSize() const noexcept { return maxHeaderListBytes_; }
 
             /**
              * @brief 解码一个完整的首部块
@@ -449,13 +457,13 @@ namespace mynet
                 return header.name.size() + header.value.size() + hpack::kEntryOverhead;
             }
 
-            [[nodiscard]] static bool append(std::vector<Header> &headers, const Header &header, size_t &listBytes)
+            [[nodiscard]] bool append(std::vector<Header> &headers, const Header &header, size_t &listBytes) const
             {
                 if (headers.size() >= hpack::kMaxHeaderCount)
                 {
                     return false;
                 }
-                if (listBytes + entrySize(header) > hpack::kMaxHeaderListBytes)
+                if (listBytes + entrySize(header) > maxHeaderListBytes_)
                 {
                     return false;
                 }
@@ -495,6 +503,7 @@ namespace mynet
             size_t dynamicBytes_ = 0;
             uint32_t tableMax_ = hpack::kDefaultDynamicTableSize;
             uint32_t settingsMaxTable_ = hpack::kDefaultDynamicTableSize;
+            size_t maxHeaderListBytes_ = hpack::kMaxHeaderListBytes;
             bool sawField_ = false;
         };
 

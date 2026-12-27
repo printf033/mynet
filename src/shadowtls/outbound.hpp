@@ -6,7 +6,7 @@
 namespace mynet::handler
 {
 
-class HandlerOutboundShadowTls : public HandlerOutbound
+class HandlerOutboundShadowTls : public Handler
     {
     private:
         std::string password_{};
@@ -22,13 +22,13 @@ class HandlerOutboundShadowTls : public HandlerOutbound
 
         void reset() noexcept override
         {
-            HandlerOutbound::reset();
+            Handler::reset();
             sent_ = false;
         }
 
         void onConnect(int fd) noexcept override
         {
-            HandlerOutbound::onConnect(fd);
+            Handler::onConnect(fd);
             if (!sent_)
             {
                 sent_ = true;

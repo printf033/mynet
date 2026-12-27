@@ -6,7 +6,7 @@
 namespace mynet::handler
 {
 
-class HandlerInboundNaive : public HandlerInbound
+class HandlerInboundNaive : public Handler
     {
     private:
         std::string username_{};

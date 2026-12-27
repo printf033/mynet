@@ -277,10 +277,6 @@ TEST(Constraints, ResettableStrictlyRequiresNoexceptVoidReset)
     static_assert(Resettable<Handler>);
     static_assert(Resettable<AcceptorBase<Handler>>);
     static_assert(Resettable<DialerBase<Handler>>);
-    static_assert(Resettable<HandlerInbound>);
-    static_assert(Resettable<HandlerInbound>);
-    static_assert(Resettable<HandlerOutbound>);
-    static_assert(Resettable<HandlerOutbound>);
     static_assert(Resettable<HandlerOutboundDirect>);
     static_assert(Resettable<HandlerOutboundTrojan>);
     static_assert(Resettable<HandlerOutboundVless>);
@@ -462,18 +458,6 @@ TEST(Constraints, DialerAndOutboundConceptsEvaluation)
     EXPECT_TRUE(BaseDialer<Dial>);
 
     // 出站协议处理器约束测试：全部满足 HandlerConstraint 与 MandatoryMethodConnection
-    static_assert(HandlerConstraint<HandlerOutbound>);
-    static_assert(MandatoryMethodConnection<HandlerOutbound>);
-
-    static_assert(HandlerConstraint<HandlerOutbound>);
-    static_assert(MandatoryMethodDatagram<HandlerOutbound>);
-
-    static_assert(HandlerConstraint<HandlerInbound>);
-    static_assert(MandatoryMethodConnection<HandlerInbound>);
-
-    static_assert(HandlerConstraint<HandlerInbound>);
-    static_assert(MandatoryMethodDatagram<HandlerInbound>);
-
     static_assert(HandlerConstraint<HandlerOutboundDirect>);
     static_assert(MandatoryMethodConnection<HandlerOutboundDirect>);
 

@@ -2,7 +2,6 @@
 
 #include "../acceptor.hpp"
 #include "inbound.hpp"
-#include "multiplexer.hpp"
 #include <memory>
 #include <string>
 #include <string_view>
@@ -20,7 +19,7 @@ namespace mynet
     class AcceptorHttp2 : public Acceptor
     {
     public:
-        using RequestHandler = handler::HandlerInboundHttp2::RequestHandler;
+        using RequestHandler = handler::HandlerInboundHttp2<>::RequestHandler;
 
     private:
         std::string username_{};
@@ -48,7 +47,7 @@ namespace mynet
 
         [[nodiscard]] bool match(std::span<const uint8_t> initialBytes) const noexcept override
         {
-            const auto preface = http2::MultiplexerHttp2<>::kClientPreface;
+            const auto preface = handler::HandlerInboundHttp2<>::kClientPreface;
             if (initialBytes.size() < preface.size())
             {
                 return false;
@@ -58,10 +57,14 @@ namespace mynet
 
         [[nodiscard]] std::unique_ptr<Handler> createHandler() override
         {
-            auto h = std::make_unique<handler::HandlerInboundHttp2>();
+            auto h = std::make_unique<handler::HandlerInboundHttp2<>>();
             if (requestHandler_)
             {
                 h->setRequestHandler(requestHandler_);
+            }
+            else
+            {
+                h->setProxyMode();
             }
             if (!username_.empty() || !password_.empty())
             {

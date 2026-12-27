@@ -18,7 +18,7 @@ namespace mynet
      * @brief OpenAI 兼容协议接收器 (AcceptorOpenAi)
      *
      * 底层 HTTP 协议可替换：默认 HTTP/1（HandlerInboundOpenAi），
-     * 可通过 useHttpInbound<HandlerInboundHttp2>() 或 useHttpInbound<HandlerInboundHttp3>() 运行时/编译期切换。
+     * 可通过 useHttpInbound<HandlerInboundHttp2<>>() 或 useHttpInbound<HandlerInboundHttp3>() 运行时/编译期切换。
      */
     class AcceptorOpenAi : public Acceptor
     {
@@ -79,9 +79,10 @@ namespace mynet
                 h->setRequestHandler(
                     [raw, apiKey = apiKey_, basePath = basePath_, models = modelIds_, authCb = authCallback_,
                      chatCb = chatCallback_, modelsCb = modelsCallback_,
-                     cwCb = contextWindowCallback_](http::Request request, http::ResponseSink sink)
+                     cwCb = contextWindowCallback_](http::IncomingRequest incoming)
                     {
-                        auto sendJson = [&sink, keepAlive = request.keepAlive](int status, std::string body)
+                        auto sendJson = [sink = incoming.response, keepAlive = incoming.head.keepAlive](
+                                            int status, std::string body)
                         {
                             http::ResponseHead head;
                             head.statusCode = status;
@@ -98,7 +99,7 @@ namespace mynet
                         if (authCb || !apiKey.empty())
                         {
                             const std::string_view auth =
-                                http::findHeader(request.headers, "authorization").value_or("");
+                                http::findHeader(incoming.head.headers, "authorization").value_or("");
                             std::string_view token{};
                             if (auth.size() > 7 && http::istartsWith(auth, "Bearer "))
                             {
@@ -112,13 +113,13 @@ namespace mynet
                             }
                         }
 
-                        std::string_view path = request.target;
+                        std::string_view path = incoming.head.target;
                         if (const size_t q = path.find('?'); q != std::string_view::npos)
                         {
                             path = path.substr(0, q);
                         }
                         const std::string prefix = basePath == "/" ? "" : basePath;
-                        if (request.method == http::method::kGet && path == prefix + "/models")
+                        if (incoming.head.method == http::method::kGet && path == prefix + "/models")
                         {
                             const auto list = modelsCb ? modelsCb() : models;
                             std::string body = "{\"object\":\"list\",\"data\":[";
@@ -141,7 +142,7 @@ namespace mynet
                             sendJson(200, std::move(body));
                             return;
                         }
-                        if (request.method == http::method::kPost &&
+                        if (incoming.head.method == http::method::kPost &&
                             (path == prefix + "/chat/completions" || path == "/v1/chat/completions"))
                         {
                             if (!chatCb)
@@ -149,17 +150,24 @@ namespace mynet
                                 sendJson(503, R"({"error":{"message":"chat handler unavailable","type":"server_error"}})");
                                 return;
                             }
-                            auto parsed = openai::parseChatRequestJson(request.body);
-                            if (!parsed)
-                            {
-                                sendJson(400, R"({"error":{"message":"invalid request json","type":"invalid_request_error"}})");
-                                return;
-                            }
-                            auto ctrl = std::make_shared<handler::OpenAiResponseSink::ControlBlock>();
-                            ctrl->handler = raw;
-                            ctrl->keepAlive = request.keepAlive;
-                            ctrl->responseSink = std::move(sink);
-                            chatCb(*parsed, handler::OpenAiResponseSink(std::move(ctrl)));
+                            http::collectRequestBody(
+                                incoming.body,
+                                [raw, keepAlive = incoming.head.keepAlive, sink = std::move(incoming.response), chatCb,
+                                 sendJson](std::string body) mutable
+                                {
+                                    auto parsed = openai::parseChatRequestJson(body);
+                                    if (!parsed)
+                                    {
+                                        sendJson(400,
+                                                 R"({"error":{"message":"invalid request json","type":"invalid_request_error"}})");
+                                        return;
+                                    }
+                                    auto ctrl = std::make_shared<handler::OpenAiResponseSink::ControlBlock>();
+                                    ctrl->handler = raw;
+                                    ctrl->keepAlive = keepAlive;
+                                    ctrl->responseSink = std::move(sink);
+                                    chatCb(*parsed, handler::OpenAiResponseSink(std::move(ctrl)));
+                                });
                             return;
                         }
                         sendJson(404, R"({"error":{"message":"not found","type":"invalid_request_error"}})");

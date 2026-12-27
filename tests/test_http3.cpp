@@ -1,4 +1,5 @@
-#include "http/common.hpp"
+#include "http/message.hpp"
+#include "http3/control.hpp"
 #include "http3/handler.hpp"
 #include "quic/quic.hpp"
 #include "quic/varint.hpp"
@@ -544,14 +545,13 @@ TEST(HandlerHttp3, RejectsServerInitiatedStreamIdFromClient)
 class LargeResponseHttp3Handler : public HandlerHttp3<>
 {
 public:
-    void onHttpRequestStream([[maybe_unused]] uint64_t streamId, [[maybe_unused]] http::Request request,
-                             http::ResponseSink response) override
+    void onHttpRequestStream([[maybe_unused]] uint64_t streamId, http::IncomingRequest request) override
     {
         // 返回 1000 字节响应，远超 50 字节请求的 3 倍反弹阈值 (~150 字节)
         http::ResponseHead head;
-        (void)response.begin(std::move(head));
-        (void)response.write(std::string(1000, 'X'));
-        (void)response.finish();
+        (void)request.response.begin(std::move(head));
+        (void)request.response.write(std::string(1000, 'X'));
+        (void)request.response.finish();
     }
 };
 
@@ -773,14 +773,19 @@ public:
         EXPECT_EQ(id, lastStreamId);
     }
 
-    void onHttpRequestStream(uint64_t id, http::Request request, http::ResponseSink response) override
+    void onHttpRequestStream(uint64_t id, http::IncomingRequest request) override
     {
         sharedRequestCalled = true;
-        sharedRequest = request;
-        http::ResponseHead head;
-        (void)response.begin(std::move(head));
-        (void)response.write(std::move(request.body));
-        (void)response.finish();
+        sharedRequest = http::requestFromHead(request.head);
+        http::collectRequestBody(request.body,
+                                 [this, response = std::move(request.response)](std::string body) mutable
+                                 {
+                                     sharedRequest.body = body;
+                                     http::ResponseHead head;
+                                     (void)response.begin(std::move(head));
+                                     (void)response.write(std::move(body));
+                                     (void)response.finish();
+                                 });
         EXPECT_EQ(id, lastStreamId);
     }
 
@@ -809,10 +814,9 @@ class DeferredHttp3Handler : public HandlerHttp3<>
 public:
     http::ResponseSink deferred{};
 
-    void onHttpRequestStream([[maybe_unused]] uint64_t streamId, [[maybe_unused]] http::Request request,
-                             http::ResponseSink response) override
+    void onHttpRequestStream([[maybe_unused]] uint64_t streamId, http::IncomingRequest request) override
     {
-        deferred = std::move(response);
+        deferred = std::move(request.response);
     }
 };
 
@@ -834,8 +838,8 @@ TEST(HandlerHttp3, DeferredResponseKeepsStreamSlotUntilFinish)
     EXPECT_FALSE(handler.hasOutgoing());
     http::ResponseHead head;
     EXPECT_TRUE(handler.deferred.begin(std::move(head)));
-    EXPECT_TRUE(handler.deferred.write("first"));
-    EXPECT_TRUE(handler.deferred.write("-second"));
+    EXPECT_EQ(handler.deferred.write("first"), http::WriteStatus::OK);
+    EXPECT_EQ(handler.deferred.write("-second"), http::WriteStatus::OK);
     EXPECT_TRUE(handler.deferred.finish());
     EXPECT_EQ(handler.openStreams(), 0u);
 
@@ -969,4 +973,82 @@ TEST(QuicPrimitives, FramesAckRttGuardAndHttp3Reuse)
 
     handler.onDatagram(peer, pkt.data(), pkt.size());
     EXPECT_TRUE(handler.hasOutgoing());
+}
+
+class QueuedReaderHttp3Handler : public HandlerHttp3<>
+{
+public:
+    std::string body{};
+    bool completed{false};
+
+    void onHttpRequestStream([[maybe_unused]] uint64_t streamId, http::IncomingRequest request) override
+    {
+        request.body.setEvents({
+            .onBodyChunk = [this](std::string_view chunk) { body.append(chunk); },
+            .onComplete = [this] { completed = true; },
+        });
+    }
+};
+
+TEST(HandlerHttp3, BuffersInitialBodyAndCompleteBeforeQueuedSetEvents)
+{
+    std::vector<std::function<void()>> queued;
+    bool inLoopThread = false;
+
+    QueuedReaderHttp3Handler handler;
+    handler.setLoopScheduler([&](std::function<void()> task) { queued.push_back(std::move(task)); }, [] {},
+                             [&]() { return inLoopThread; });
+
+    sockaddr_in peer{};
+    peer.sin_family = AF_INET;
+    peer.sin_port = htons(55556);
+    inet_pton(AF_INET, "127.0.0.1", &peer.sin_addr);
+
+    std::string headerPayload;
+    encodeHeaders(headerPayload, std::vector<Header>{{":method", "POST"}, {":path", "/queued"}});
+    std::string request;
+    appendFrame(request, std::to_underlying(FRAME_TYPE::HEADERS), headerPayload);
+    appendFrame(request, std::to_underlying(FRAME_TYPE::DATA), "hello-h3");
+    handler.onDatagram(peer, request.data(), request.size());
+
+    EXPECT_FALSE(queued.empty());
+    EXPECT_TRUE(handler.body.empty());
+    EXPECT_FALSE(handler.completed);
+
+    while (!queued.empty())
+    {
+        auto task = std::move(queued.front());
+        queued.erase(queued.begin());
+        task();
+    }
+    EXPECT_EQ(handler.body, "hello-h3");
+    EXPECT_TRUE(handler.completed);
+}
+
+TEST(HandlerHttp3, ResponseSinkWriteReportsWouldBlockWithoutClosingStream)
+{
+    DeferredHttp3Handler handler;
+    sockaddr_in peer{};
+    peer.sin_family = AF_INET;
+    peer.sin_port = htons(55557);
+    inet_pton(AF_INET, "127.0.0.1", &peer.sin_addr);
+
+    std::string headerPayload;
+    encodeHeaders(headerPayload, std::vector<Header>{{":method", "GET"}, {":path", "/backpressure"}});
+    std::string request;
+    appendFrame(request, std::to_underlying(FRAME_TYPE::HEADERS), headerPayload);
+    handler.onDatagram(peer, request.data(), request.size());
+
+    http::ResponseHead head;
+    head.statusCode = 200;
+    ASSERT_TRUE(handler.deferred.begin(std::move(head)));
+    ASSERT_EQ(handler.openStreams(), 1u);
+
+    const size_t limit = getHttp3Config().maxStreamBufferBytes;
+    EXPECT_EQ(handler.deferred.write(std::string(limit + 1, 'z')), http::WriteStatus::WOULD_BLOCK);
+    // 流仍保持打开，后续较小写入应仍可成功
+    EXPECT_EQ(handler.openStreams(), 1u);
+    EXPECT_EQ(handler.deferred.write("ok"), http::WriteStatus::OK);
+    EXPECT_TRUE(handler.deferred.finish());
+    EXPECT_EQ(handler.deferred.write("after-finish"), http::WriteStatus::CLOSED);
 }

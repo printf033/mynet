@@ -4,9 +4,6 @@
 #include "core.hpp"
 #include "dialer.hpp"
 #include "dialerManager.hpp"
-#include "http/connection.hpp"
-#include "http2/connection.hpp"
-#include "http3/connection.hpp"
 #include "reactor.hpp"
 #include "test_config_support.hpp"
 #include <atomic>
@@ -31,21 +28,6 @@ TEST(AcceptorDialerTest, ConnectionBaseClass)
 
     conn.reset();
     EXPECT_EQ(conn.fd(), -1);
-
-    // HTTP 3 个版本的 Connection 继承与接口一致性复用
-    http::ConnectionHttp connH1;
-    EXPECT_EQ(connH1.version(), "HTTP/1.1");
-    EXPECT_EQ(connH1.fd(), -1);
-
-    http2::ConnectionHttp2 connH2(1);
-    EXPECT_EQ(connH2.version(), "HTTP/2");
-    EXPECT_EQ(connH2.streamId(), 1u);
-    EXPECT_EQ(connH2.windowSize(), 65535u);
-
-    http3::ConnectionHttp3 connH3(4);
-    EXPECT_EQ(connH3.version(), "HTTP/3");
-    EXPECT_EQ(connH3.streamId(), 4u);
-    EXPECT_TRUE(connH3.isDatagram());
 }
 
 TEST(AcceptorDialerTest, ProtocolAcceptorsInstantiation)

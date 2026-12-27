@@ -3,6 +3,7 @@
 #include "connection.hpp"
 #include "http/inbound.hpp"
 #include "http/parser.hpp"
+#include "multiplexer.hpp"
 #include "test_config_support.hpp"
 #include <fcntl.h>
 #include <gtest/gtest.h>
@@ -194,24 +195,26 @@ TEST(HttpParser, ParsesRequestAndIncrementalInput)
 TEST(HttpInbound, BackendCreatesResponseAndHonorsConnectionClose)
 {
     HandlerInboundHttp handler(
-        [](http::Request request, http::ResponseSink sink)
+        [](http::IncomingRequest request)
         {
-            EXPECT_EQ(request.majorVersion, 1u);
-            EXPECT_EQ(request.minorVersion, 1u);
-            EXPECT_EQ(request.method, "POST");
-            EXPECT_EQ(request.target, "/echo");
-            EXPECT_EQ(request.authority, "example.com");
-            EXPECT_EQ(request.headers.size(), 3u);
-            if (request.headers.size() == 3)
+            EXPECT_EQ(request.head.method, "POST");
+            EXPECT_EQ(request.head.target, "/echo");
+            EXPECT_EQ(request.head.authority, "example.com");
+            EXPECT_EQ(request.head.headers.size(), 3u);
+            if (request.head.headers.size() == 3)
             {
-                EXPECT_EQ(request.headers[1].name, "Content-Length");
-                EXPECT_EQ(request.headers[1].value, "5");
+                EXPECT_EQ(request.head.headers[1].name, "Content-Length");
+                EXPECT_EQ(request.head.headers[1].value, "5");
             }
-            http::ResponseHead head;
-            head.headers.emplace_back("X-App", "mynet");
-            EXPECT_TRUE(sink.begin(std::move(head)));
-            EXPECT_TRUE(sink.write(std::move(request.body)));
-            EXPECT_TRUE(sink.finish());
+            http::collectRequestBody(request.body,
+                                     [sink = std::move(request.response)](std::string body) mutable
+                                     {
+                                         http::ResponseHead head;
+                                         head.headers.emplace_back("X-App", "mynet");
+                                         EXPECT_TRUE(sink.begin(std::move(head)));
+                                         EXPECT_EQ(sink.write(std::move(body)), http::WriteStatus::OK);
+                                         EXPECT_TRUE(sink.finish());
+                                     });
         });
     feed(handler, "POST /echo HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello");
     handler.handle();
@@ -225,17 +228,54 @@ TEST(HttpInbound, BackendCreatesResponseAndHonorsConnectionClose)
     EXPECT_TRUE(handler.closeAfterResponse());
 }
 
+TEST(HttpInbound, RequestReaderStreamsBodyWithPauseResume)
+{
+    std::string received;
+    bool completed = false;
+    http::RequestReader reader;
+    http::ResponseSink sink;
+    HandlerInboundHttp handler(
+        [&](http::IncomingRequest req)
+        {
+            reader = req.body;
+            sink = req.response;
+            reader.pause();
+            req.body.setEvents({
+                .onBodyChunk = [&](std::string_view chunk) { received.append(chunk); },
+                .onComplete =
+                    [&]
+                {
+                    completed = true;
+                    http::ResponseHead head;
+                    (void)sink.begin(std::move(head));
+                    (void)sink.write(received);
+                    (void)sink.finish();
+                },
+            });
+        });
+
+    feed(handler, "POST /stream HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello");
+    handler.handle();
+    EXPECT_TRUE(received.empty());
+    EXPECT_FALSE(completed);
+
+    reader.resume();
+    EXPECT_TRUE(completed);
+    EXPECT_EQ(received, "hello");
+    EXPECT_NE(drainResponses(handler).find("\r\n\r\nhello"), std::string::npos);
+}
+
 TEST(HttpInbound, ParsesPipelinedRequests)
 {
     size_t calls = 0;
     HandlerInboundHttp handler(
-        [&calls](http::Request request, http::ResponseSink sink)
+        [&calls](http::IncomingRequest request)
         {
             ++calls;
             http::ResponseHead head;
-            EXPECT_TRUE(sink.begin(std::move(head)));
-            EXPECT_TRUE(sink.write(std::move(request.target)));
-            EXPECT_TRUE(sink.finish());
+            EXPECT_TRUE(request.response.begin(std::move(head)));
+            EXPECT_EQ(request.response.write(std::move(request.head.target)), http::WriteStatus::OK);
+            EXPECT_TRUE(request.response.finish());
         });
     feed(handler, "GET /first HTTP/1.1\r\n\r\nGET /second HTTP/1.1\r\nConnection: close\r\n\r\n");
     handler.handle();
@@ -251,18 +291,18 @@ TEST(HttpInbound, DelayedResponseKeepsPipelinedRequestPending)
     size_t calls = 0;
     http::ResponseSink firstResponse;
     HandlerInboundHttp handler(
-        [&calls, &firstResponse](http::Request request, http::ResponseSink response)
+        [&calls, &firstResponse](http::IncomingRequest request)
         {
             ++calls;
-            if (request.target == "/first")
+            if (request.head.target == "/first")
             {
-                firstResponse = std::move(response);
+                firstResponse = std::move(request.response);
                 return;
             }
             http::ResponseHead head;
-            (void)response.begin(std::move(head));
-            (void)response.write(std::move(request.target));
-            (void)response.finish();
+            (void)request.response.begin(std::move(head));
+            (void)request.response.write(std::move(request.head.target));
+            (void)request.response.finish();
         });
 
     feed(handler, "GET /first HTTP/1.1\r\n\r\nGET /second HTTP/1.1\r\nConnection: close\r\n\r\n");
@@ -272,7 +312,7 @@ TEST(HttpInbound, DelayedResponseKeepsPipelinedRequestPending)
 
     http::ResponseHead head;
     EXPECT_TRUE(firstResponse.begin(std::move(head)));
-    EXPECT_TRUE(firstResponse.write("first"));
+    EXPECT_EQ(firstResponse.write("first"), http::WriteStatus::OK);
     EXPECT_TRUE(firstResponse.finish());
     EXPECT_EQ(calls, 2u);
     const std::string responses = drainResponses(handler);
@@ -612,14 +652,14 @@ TEST(HttpInbound, LifecycleAndFd)
 TEST(HttpInbound, ResponseSerializationAndBackendDispatch)
 {
     handler::HandlerInboundHttp handler(
-        [](http::Request, http::ResponseSink sink)
+        [](http::IncomingRequest request)
         {
             http::ResponseHead head;
             head.headers.emplace_back("X-App", "mynet");
-            EXPECT_TRUE(sink.begin(std::move(head)));
-            EXPECT_TRUE(sink.write("hello "));
-            EXPECT_TRUE(sink.write("world"));
-            EXPECT_TRUE(sink.finish());
+            EXPECT_TRUE(request.response.begin(std::move(head)));
+            EXPECT_EQ(request.response.write("hello "), http::WriteStatus::OK);
+            EXPECT_EQ(request.response.write("world"), http::WriteStatus::OK);
+            EXPECT_TRUE(request.response.finish());
         });
 
     const std::string rawReq = "POST /echo HTTP/1.1\r\n\r\n12345";
@@ -711,9 +751,9 @@ TEST(Handler, LazyDatagramQueueAllocation)
     EXPECT_EQ(pkt.bytes, "hello");
 }
 
-TEST(Handler, MuxInboundHandlerVariantDispatchAndReset)
+TEST(Handler, MultiplexerVariantDispatchAndReset)
 {
-    class TestMux final : public MuxInboundHandler<Handler, handler::HandlerInboundHttp>
+    class TestMux final : public Multiplexer<Handler, handler::HandlerInboundHttp>
     {
     public:
         void handle() override
@@ -787,4 +827,69 @@ TEST(Handler, ColdWireAndDatagramStateLazyDefaultsAndRemotePeer)
     EXPECT_FALSE(h.isPassthrough());
     EXPECT_FALSE(h.canSplice());
     h.reset();
+}
+
+TEST(HandlerInboundHttp, BuffersBodyAndEndStreamBeforeQueuedSetEvents)
+{
+    std::vector<std::function<void()>> queued;
+    bool inLoopThread = false;
+    std::string receivedBody;
+    bool completed = false;
+
+    handler::HandlerInboundHttp server(
+        [&](http::IncomingRequest request)
+        {
+            request.body.setEvents({
+                .onBodyChunk = [&](std::string_view chunk) { receivedBody.append(chunk); },
+                .onComplete = [&] { completed = true; },
+            });
+        });
+    server.setLoopScheduler([&](std::function<void()> task) { queued.push_back(std::move(task)); }, [] {},
+                            [&]() { return inLoopThread; });
+
+    static constexpr std::string_view raw =
+        "POST /upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nhello";
+    ASSERT_TRUE(server.appendRequest(raw.data(), static_cast<ssize_t>(raw.size())).has_value());
+    server.handle();
+
+    EXPECT_FALSE(queued.empty());
+    EXPECT_TRUE(receivedBody.empty());
+    EXPECT_FALSE(completed);
+
+    while (!queued.empty())
+    {
+        auto task = std::move(queued.front());
+        queued.erase(queued.begin());
+        task();
+    }
+    EXPECT_EQ(receivedBody, "hello");
+    EXPECT_TRUE(completed);
+}
+
+TEST(HandlerInboundHttp, ResponseSinkWriteReportsWouldBlockOnQueueFull)
+{
+    http::ResponseSink sink;
+    handler::HandlerInboundHttp server(
+        [&](http::IncomingRequest request) { sink = std::move(request.response); });
+    ASSERT_TRUE(server.reserveResponses(2).has_value());
+
+    static constexpr std::string_view raw =
+        "GET /stream HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    ASSERT_TRUE(server.appendRequest(raw.data(), static_cast<ssize_t>(raw.size())).has_value());
+    server.handle();
+
+    http::ResponseHead head;
+    head.statusCode = 200;
+    head.keepAlive = true;
+    ASSERT_TRUE(sink.begin(std::move(head)));
+    EXPECT_EQ(sink.write("chunk1"), http::WriteStatus::OK);
+    // 队列容量 2 已满（headers + chunk1），继续写入应返回 WOULD_BLOCK 而非关闭流
+    EXPECT_EQ(sink.write("chunk2"), http::WriteStatus::WOULD_BLOCK);
+    // 腾出空间后重试应成功并正常 finish
+    (void)server.takeResponse();
+    EXPECT_EQ(sink.write("chunk2"), http::WriteStatus::OK);
+    (void)server.takeResponse();
+    (void)server.takeResponse();
+    EXPECT_TRUE(sink.finish());
+    EXPECT_EQ(sink.write("after-finish"), http::WriteStatus::CLOSED);
 }

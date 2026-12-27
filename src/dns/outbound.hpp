@@ -11,7 +11,7 @@ namespace mynet::handler
      *
      * 负责向上游 DNS 服务器发起标准 TCP DNS 递归查询。
      */
-    class HandlerOutboundConnectionDns : public HandlerOutbound
+    class HandlerOutboundConnectionDns : public Handler
     {
     private:
         std::string queryDomain_{};
@@ -22,6 +22,7 @@ namespace mynet::handler
 
     public:
         HandlerOutboundConnectionDns() noexcept = default;
+        [[nodiscard]] inline OutboundStage stage() const noexcept { return outboundStage(); }
         HandlerOutboundConnectionDns(std::string domain, uint16_t qtype = dns::kTypeA, uint16_t txid = 0x5678)
             : queryDomain_(std::move(domain)),
               queryType_(qtype),
@@ -42,7 +43,7 @@ namespace mynet::handler
 
         void reset() noexcept override
         {
-            HandlerOutbound::reset();
+            Handler::reset();
             querySent_ = false;
             responseMessage_.reset();
         }
@@ -91,7 +92,7 @@ namespace mynet::handler
 /**
      * @brief UDP DNS 数据报客户端出站处理器
      */
-    class HandlerOutboundDatagramDns : public HandlerOutbound
+    class HandlerOutboundDatagramDns : public Handler
     {
     private:
         std::string queryDomain_{};
@@ -103,7 +104,7 @@ namespace mynet::handler
         HandlerOutboundDatagramDns() noexcept = default;
         HandlerOutboundDatagramDns(const sockaddr_in &server, std::string domain, uint16_t qtype = dns::kTypeA,
                                    uint16_t txid = 0x1234)
-            : HandlerOutbound(server),
+            : Handler(server),
               queryDomain_(std::move(domain)),
               queryType_(qtype),
               txid_(txid)
@@ -114,7 +115,7 @@ namespace mynet::handler
 
         void reset() noexcept override
         {
-            HandlerOutbound::reset();
+            Handler::reset();
             responseMessage_.reset();
         }
 

@@ -2,7 +2,7 @@
 
 /**
  * @file proxyTunnelTransport.hpp
- * @brief 将任意代理出站协议处理器 (HandlerOutbound) 适配为 TransportPipeline 中的一层 (ITransport)。
+ * @brief 将任意代理出站协议处理器 (Handler) 适配为 TransportPipeline 中的一层 (ITransport)。
  *
  * 用于在不引入 socketpair / 假入站 / Forwarder 额外转发的情况下，将 OpenAI / HTTP 客户端
  * 协议栈直接叠在任意代理节点之上：

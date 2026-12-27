@@ -11,7 +11,7 @@ namespace mynet::handler
      *
      * 自动向上游发送 [AuthLen 1B][AuthStr][CMD 0x01][Target Address]，并等待 1 字节状态码 0x00。
      */
-    class HandlerOutboundHysteria2 : public HandlerOutbound
+    class HandlerOutboundHysteria2 : public Handler
     {
     private:
         std::string password_{};
@@ -19,8 +19,9 @@ namespace mynet::handler
 
     public:
         HandlerOutboundHysteria2() noexcept = default;
+        [[nodiscard]] inline OutboundStage stage() const noexcept { return outboundStage(); }
         HandlerOutboundHysteria2(std::string_view password, const Address &target)
-            : HandlerOutbound(target),
+            : Handler(target),
               password_(password)
         {
         }
@@ -29,7 +30,7 @@ namespace mynet::handler
 
         void reset() noexcept override
         {
-            HandlerOutbound::reset();
+            Handler::reset();
             headerSent_ = false;
         }
 

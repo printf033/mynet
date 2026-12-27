@@ -6,7 +6,7 @@
 namespace mynet::handler
 {
 
-class HandlerInboundOpenConnect : public HandlerInbound
+class HandlerInboundOpenConnect : public Handler
     {
     public:
         void handle() override

@@ -9,10 +9,11 @@ namespace mynet::handler
 /**
      * @brief VLESS (v0) 入站协议状态机处理器
      */
-    class HandlerInboundVless : public HandlerInbound
+    class HandlerInboundVless : public Handler
     {
     public:
         using AuthCallback = std::function<bool(const std::array<uint8_t, 16> &uuid)>;
+        [[nodiscard]] inline InboundStage stage() const noexcept { return inboundStage(); }
 
     private:
         AuthCallback authCallback_{nullptr};
@@ -61,7 +62,7 @@ namespace mynet::handler
 
         void reset() noexcept override
         {
-            HandlerInbound::reset();
+            Handler::reset();
             std::memset(clientUuid_.data(), 0, 16);
             visionContext_.reset();
         }

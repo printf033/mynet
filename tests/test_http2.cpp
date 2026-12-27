@@ -1,18 +1,19 @@
-// MultiplexerHttp2<EchoTestHandler>：在单条物理字节流上承载多个独立的流式交互。
+// HandlerInboundHttp2<EchoTestHandler>：在单条物理字节流上承载多个独立的流式交互。
 // 这些测试模拟网络连接的行为驱动它——将完整的帧追加到请求缓冲区，
 // 并从响应队列中读回其回复，这是上层唯一实际依赖的接口。
 #include "configHolder.hpp"
 #include "connection.hpp"
-#include "http/common.hpp"
+#include "http/message.hpp"
 #include "http2/acceptor.hpp"
 #include "http2/frame.hpp"
-#include "http2/multiplexer.hpp"
+#include "http2/inbound.hpp"
 #include "http2/outbound.hpp"
 #include "openai/dialer.hpp"
 #include "openai/inbound.hpp"
 #include "openai/outbound.hpp"
 #include "test_config_support.hpp"
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <gtest/gtest.h>
 #include <optional>
@@ -22,6 +23,7 @@
 #include <vector>
 
 using namespace mynet;
+using handler::HandlerInboundHttp2;
 
 using namespace mynet::http2;
 
@@ -274,7 +276,7 @@ TEST(OpenAiDialer, Http2OptionControlsAlpnAndCanBeDisabled)
     EXPECT_EQ((*dialer)->transportConfig().alpnProtocols, "h2,http/1.1");
 }
 
-static_assert(std::same_as<MultiplexerHttp2<>, MultiplexerHttp2<Handler>>);
+static_assert(std::same_as<HandlerInboundHttp2<>, HandlerInboundHttp2<Handler>>);
 
 namespace
 {
@@ -345,7 +347,7 @@ namespace
         }
     };
 
-    class TwoPartMux : public MultiplexerHttp2<TwoPartHandler>
+    class TwoPartMux : public HandlerInboundHttp2<TwoPartHandler>
     {
     public:
         void push(const Frame &frame)
@@ -389,11 +391,11 @@ namespace
 
     // 用于验证 initialWindowSize 配置真的落到协议状态上：
     // SETTINGS 宣告、连接级 WINDOW_UPDATE 抬升、流级接收窗口初值。
-    class WindowMux : public MultiplexerHttp2<Handler>
+    class WindowMux : public HandlerInboundHttp2<Handler>
     {
     public:
-        using MultiplexerHttp2<Handler>::connRecvWindow_;
-        using MultiplexerHttp2<Handler>::stream;
+        using HandlerInboundHttp2<Handler>::connRecvWindow_;
+        using HandlerInboundHttp2<Handler>::stream;
 
         void push(const Frame &frame)
         {
@@ -426,7 +428,7 @@ namespace
         }
     };
 
-    class ProbeMux : public MultiplexerHttp2<EchoTestHandler>
+    class ProbeMux : public HandlerInboundHttp2<EchoTestHandler>
     {
     public:
         std::vector<uint32_t> opens;
@@ -437,8 +439,8 @@ namespace
         std::optional<STREAM_ERROR> error;
         std::string why;
 
-        using MultiplexerHttp2<EchoTestHandler>::connRecvWindow_;
-        using MultiplexerHttp2<EchoTestHandler>::stream;
+        using HandlerInboundHttp2<EchoTestHandler>::connRecvWindow_;
+        using HandlerInboundHttp2<EchoTestHandler>::stream;
 
         [[nodiscard]] uint32_t streamRecvLimit() const noexcept { return streamRecvLimit_; }
 
@@ -504,6 +506,53 @@ namespace
         }
     };
 
+    class StreamInterfaceMux : public HandlerInboundHttp2<Handler>
+    {
+    public:
+        using HandlerInboundHttp2<Handler>::stream;
+
+        void push(const Frame &frame)
+        {
+            std::string bytes;
+            appendFrame(bytes, frame);
+            [[maybe_unused]] auto _ = appendRequest(bytes.data(), static_cast<ssize_t>(bytes.size()));
+            handle();
+        }
+
+        std::vector<Frame> takeFrames()
+        {
+            std::string bytes;
+            while (hasResponse())
+            {
+                bytes += takeResponse();
+            }
+            std::vector<Frame> frames;
+            RequestBuffer input;
+            if (!bytes.empty())
+            {
+                [[maybe_unused]] auto _ = input.append(bytes);
+            }
+            FrameDecoder decoder;
+            while (input.readableBytes() > 0)
+            {
+                auto parsed = decoder.next(input);
+                if (!parsed || !parsed->has_value())
+                {
+                    break;
+                }
+                frames.push_back(std::move(parsed->value()));
+            }
+            return frames;
+        }
+
+        void warmUp()
+        {
+            [[maybe_unused]] auto _ = appendRequest(kClientPreface);
+            handle();
+            [[maybe_unused]] auto frames = takeFrames();
+        }
+    };
+
     [[nodiscard]] size_t countOfType(const std::vector<Frame> &frames, FRAME_TYPE type)
     {
         return static_cast<size_t>(
@@ -513,14 +562,29 @@ namespace
 
 TEST(HandlerOutboundHttp2, SendsRequestAndCollectsResponse)
 {
-    http::Request request;
+    http::RequestHead request;
     request.method = "GET";
     request.scheme = "https";
     request.authority = "example.com";
     request.target = "/resource";
     request.headers.push_back({"user-agent", "mynet-test"});
 
-    handler::HandlerOutboundHttp2 client(std::move(request));
+    handler::HandlerOutboundHttp2 client;
+    bool completed = false;
+    http::Response collected;
+    auto opened = client.openRequest(std::move(request));
+    ASSERT_TRUE(opened.has_value());
+    opened->response.setEvents({
+        .onHeaders =
+            [&](const http::ResponseHead &head)
+        {
+            collected.statusCode = head.statusCode;
+            collected.headers = head.headers;
+        },
+        .onBodyChunk = [&](std::string_view chunk) { collected.body.append(chunk); },
+        .onComplete = [&] { completed = true; },
+    });
+    ASSERT_TRUE(opened->request.finish());
     client.handle();
 
     std::string outbound;
@@ -540,7 +604,6 @@ TEST(HandlerOutboundHttp2, SendsRequestAndCollectsResponse)
     ASSERT_TRUE(headers && headers->has_value());
     EXPECT_EQ((**settings).type, FRAME_TYPE::SETTINGS);
     ASSERT_EQ((**headers).type, FRAME_TYPE::HEADERS);
-    EXPECT_TRUE((**headers).hasFlag(FrameFlags::kEndStream));
 
     HpackDecoder requestDecoder;
     auto decodedRequest = requestDecoder.decode((**headers).payload);
@@ -568,22 +631,25 @@ TEST(HandlerOutboundHttp2, SendsRequestAndCollectsResponse)
     ASSERT_TRUE(client.appendRequest(inbound));
     client.handle();
 
-    ASSERT_TRUE(client.responseReady());
-    EXPECT_EQ(client.response().statusCode, 200);
-    EXPECT_EQ(client.response().body, "response body");
-    ASSERT_EQ(client.response().headers.size(), 1u);
-    EXPECT_EQ(client.response().headers.front().name, "content-type");
+    ASSERT_TRUE(completed);
+    EXPECT_EQ(collected.statusCode, 200);
+    EXPECT_EQ(collected.body, "response body");
+    ASSERT_EQ(collected.headers.size(), 1u);
+    EXPECT_EQ(collected.headers.front().name, "content-type");
 }
 
 TEST(HandlerOutboundHttp2, RespectsRequestFlowControlAndResumesOnWindowUpdate)
 {
-    http::Request request;
+    http::RequestHead request;
     request.method = "POST";
     request.scheme = "https";
     request.authority = "example.com";
     request.target = "/upload";
-    request.body.assign(70000, 'x');
-    handler::HandlerOutboundHttp2 client(std::move(request));
+    handler::HandlerOutboundHttp2 client;
+    auto opened = client.openRequest(std::move(request));
+    ASSERT_TRUE(opened.has_value());
+    EXPECT_EQ(opened->request.write(std::string(70000, 'x')), http::WriteStatus::OK);
+    ASSERT_TRUE(opened->request.finish());
     client.handle();
 
     std::string outbound;
@@ -638,7 +704,159 @@ TEST(HandlerOutboundHttp2, RespectsRequestFlowControlAndResumesOnWindowUpdate)
     EXPECT_TRUE(ended);
 }
 
-TEST(MultiplexerHttp2, FirstProcessAnnouncesSettings)
+TEST(HandlerOutboundHttp2, MultiplexesConcurrentRequestsAndInterleavedResponses)
+{
+    handler::HandlerOutboundHttp2 client;
+    std::vector<http::Response> completed;
+    auto makeRequest = [](std::string target)
+    {
+        http::RequestHead request;
+        request.method = "GET";
+        request.scheme = "https";
+        request.authority = "example.com";
+        request.target = std::move(target);
+        return request;
+    };
+    auto first = client.openRequest(makeRequest("/first"));
+    auto second = client.openRequest(makeRequest("/second"));
+    ASSERT_TRUE(first.has_value());
+    ASSERT_TRUE(second.has_value());
+    EXPECT_TRUE(first->request.finish());
+    EXPECT_TRUE(second->request.finish());
+    EXPECT_EQ(client.activeStreams(), 2u);
+
+    auto attach = [&completed](http::OutgoingRequest &out)
+    {
+        auto resp = std::make_shared<http::Response>();
+        out.response.setEvents({
+            .onHeaders = [resp](const http::ResponseHead &h) { resp->statusCode = h.statusCode; },
+            .onBodyChunk = [resp](std::string_view c) { resp->body.append(c); },
+            .onComplete = [resp, &completed] { completed.push_back(*resp); },
+        });
+    };
+    attach(*first);
+    attach(*second);
+
+    client.handle();
+    std::string outbound;
+    while (client.hasResponse())
+    {
+        outbound += client.takeResponse();
+    }
+    ASSERT_TRUE(outbound.starts_with(Http2Parser::kClientPreface));
+    RequestBuffer requestBuffer;
+    ASSERT_TRUE(requestBuffer.append(std::string_view(outbound).substr(Http2Parser::kClientPreface.size())));
+    FrameDecoder frameDecoder;
+    std::vector<uint32_t> requestStreamIds;
+    while (requestBuffer.readableBytes() >= frame::kHeaderBytes)
+    {
+        auto parsed = frameDecoder.next(requestBuffer);
+        ASSERT_TRUE(parsed && parsed->has_value());
+        if ((**parsed).type == FRAME_TYPE::HEADERS)
+        {
+            requestStreamIds.push_back((**parsed).streamId);
+        }
+    }
+    EXPECT_EQ(requestStreamIds, (std::vector<uint32_t>{1, 3}));
+
+    http::Response firstResponse;
+    firstResponse.statusCode = 200;
+    http::Response secondResponse;
+    secondResponse.statusCode = 201;
+    std::string inbound;
+    appendFrame(inbound, FrameView{.streamId = 3,
+                                   .type = FRAME_TYPE::HEADERS,
+                                   .flags = FrameFlags::kEndHeaders,
+                                   .payload = HpackEncoder::encode(http::responseToHeaderBlock(secondResponse))});
+    appendFrame(inbound, FrameView{.streamId = 1,
+                                   .type = FRAME_TYPE::HEADERS,
+                                   .flags = FrameFlags::kEndHeaders,
+                                   .payload = HpackEncoder::encode(http::responseToHeaderBlock(firstResponse))});
+    appendFrame(
+        inbound,
+        FrameView{.streamId = 1, .type = FRAME_TYPE::DATA, .flags = FrameFlags::kEndStream, .payload = "first"});
+    appendFrame(
+        inbound,
+        FrameView{.streamId = 3, .type = FRAME_TYPE::DATA, .flags = FrameFlags::kEndStream, .payload = "second"});
+    ASSERT_TRUE(client.appendRequest(inbound));
+    client.handle();
+
+    ASSERT_EQ(completed.size(), 2u);
+    EXPECT_EQ(completed[0].statusCode, 200);
+    EXPECT_EQ(completed[0].body, "first");
+    EXPECT_EQ(completed[1].statusCode, 201);
+    EXPECT_EQ(completed[1].body, "second");
+    EXPECT_EQ(client.activeStreams(), 0u);
+}
+
+TEST(HandlerOutboundHttp2, QueuesStreamsUntilPeerConcurrencyLimitAllowsThem)
+{
+    handler::HandlerOutboundHttp2 client;
+    http::RequestHead request;
+    request.method = "GET";
+    request.scheme = "https";
+    request.authority = "example.com";
+    request.target = "/";
+    const auto first = client.openRequest(request);
+    ASSERT_TRUE(first.has_value());
+    EXPECT_TRUE(first->request.finish());
+    client.handle();
+    while (client.hasResponse())
+    {
+        (void)client.takeResponse();
+    }
+
+    std::string settingsFrame;
+    appendFrame(settingsFrame,
+                FrameView{.streamId = 0,
+                          .type = FRAME_TYPE::SETTINGS,
+                          .flags = 0,
+                          .payload = setting(std::to_underlying(http2::SETTINGS_ID::MAX_CONCURRENT_STREAMS), 1)});
+    ASSERT_TRUE(client.appendRequest(settingsFrame));
+    client.handle();
+    while (client.hasResponse())
+    {
+        (void)client.takeResponse();
+    }
+
+    const auto second = client.openRequest(request);
+    ASSERT_TRUE(second.has_value());
+    EXPECT_TRUE(second->request.finish());
+    EXPECT_EQ(client.activeStreams(), 2u);
+    client.handle();
+    EXPECT_FALSE(client.hasResponse());
+
+    http::Response response;
+    response.statusCode = 200;
+    std::string inbound;
+    appendFrame(inbound, FrameView{.streamId = 1,
+                                   .type = FRAME_TYPE::HEADERS,
+                                   .flags = FrameFlags::kEndHeaders | FrameFlags::kEndStream,
+                                   .payload = HpackEncoder::encode(http::responseToHeaderBlock(response))});
+    ASSERT_TRUE(client.appendRequest(inbound));
+    client.handle();
+
+    std::string outbound;
+    while (client.hasResponse())
+    {
+        outbound += client.takeResponse();
+    }
+    RequestBuffer requestBuffer;
+    ASSERT_TRUE(requestBuffer.append(outbound));
+    FrameDecoder frameDecoder;
+    bool sawSecondHeaders = false;
+    while (requestBuffer.readableBytes() >= frame::kHeaderBytes)
+    {
+        auto parsed = frameDecoder.next(requestBuffer);
+        ASSERT_TRUE(parsed && parsed->has_value());
+        sawSecondHeaders =
+            sawSecondHeaders || ((**parsed).type == FRAME_TYPE::HEADERS && (**parsed).streamId == 3u);
+    }
+    EXPECT_TRUE(sawSecondHeaders);
+    EXPECT_EQ(client.activeStreams(), 1u);
+}
+
+TEST(HandlerInboundHttp2, FirstProcessAnnouncesSettings)
 {
     ProbeMux mux;
     mux.handle();
@@ -658,22 +876,22 @@ TEST(MultiplexerHttp2, FirstProcessAnnouncesSettings)
     {
         const uint16_t id = settingIdAt(frames[0].payload, off);
         const uint32_t value = frame::readBigEndian32(frames[0].payload.data() + off + 2);
-        if (id == http2::mux::kSettingMaxConcurrentStreams)
+        if (id == http2::settings::kMaxConcurrentStreamsId)
         {
             sawStreams = true;
             EXPECT_EQ(value, static_cast<uint32_t>(mux.maxConcurrentStreams()));
         }
-        if (id == http2::mux::kSettingInitialWindowSize)
+        if (id == http2::settings::kInitialWindowSizeId)
         {
             sawWindow = true;
-            EXPECT_EQ(value, http2::mux::kInitialWindowSize);
+            EXPECT_EQ(value, http2::settings::kInitialWindowSize);
         }
-        if (id == http2::mux::kSettingMaxFrameSize)
+        if (id == http2::settings::kMaxFrameSizeId)
         {
             sawFrameSize = true;
             EXPECT_EQ(value, frame::kDefaultMaxFrameSize);
         }
-        if (id == http2::mux::kSettingMaxHeaderListSize)
+        if (id == http2::settings::kMaxHeaderListSizeId)
         {
             sawHeaderList = true;
             // 宣告值必须与解码侧真正执行的上限一致，否则对端按宣告发送仍会被拒
@@ -689,27 +907,75 @@ TEST(MultiplexerHttp2, FirstProcessAnnouncesSettings)
     EXPECT_FALSE(mux.hasResponse());
 }
 
+TEST(HandlerInboundHttp2, StreamHttp2ImplementsTheSharedByteStreamInterface)
+{
+    StreamInterfaceMux mux;
+    mux.warmUp();
+    mux.push(makeFrame(FRAME_TYPE::HEADERS, 1, FrameFlags::kEndHeaders, kGetHeadersBlock));
+
+    bool readReady = false;
+    auto *stream = mux.stream(1);
+    ASSERT_NE(stream, nullptr);
+    EXPECT_EQ(stream->id(), 1u);
+    EXPECT_TRUE(stream->isOpen());
+    EXPECT_EQ(stream->fd(), -1);
+    stream->setReadReadyCallback([&readReady] { readReady = true; });
+
+    mux.push(makeFrame(FRAME_TYPE::DATA, 1, 0, "request"));
+    EXPECT_TRUE(readReady);
+    std::array<uint8_t, 16> buffer{};
+    auto read = stream->readBytes(buffer);
+    ASSERT_TRUE(read.has_value());
+    EXPECT_EQ(*read, 7u);
+    EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(buffer.data()), *read), "request");
+
+    http::Response responseMessage;
+    responseMessage.statusCode = 200;
+    const std::string responseHeaders = HpackEncoder::encode(http::responseToHeaderBlock(responseMessage));
+    ASSERT_TRUE(mux.sendHeaders(1, responseHeaders));
+    const auto headerFrames = mux.takeFrames();
+    ASSERT_EQ(headerFrames.size(), 1u);
+    EXPECT_EQ(headerFrames.front().type, FRAME_TYPE::HEADERS);
+
+    constexpr std::string_view response = "response";
+    auto written = stream->writeBytes(std::span<const uint8_t>(
+        reinterpret_cast<const uint8_t *>(response.data()), response.size()));
+    ASSERT_TRUE(written.has_value());
+    EXPECT_EQ(*written, response.size());
+    const auto frames = mux.takeFrames();
+    ASSERT_EQ(frames.size(), 1u);
+    EXPECT_EQ(frames.front().type, FRAME_TYPE::DATA);
+    EXPECT_EQ(frames.front().payload, response);
+
+    stream->closeChannel();
+    EXPECT_EQ(mux.openStreams(), 0u);
+    const auto closeFrames = mux.takeFrames();
+    ASSERT_EQ(closeFrames.size(), 1u);
+    EXPECT_EQ(closeFrames.front().type, FRAME_TYPE::RESET);
+    EXPECT_EQ(closeFrames.front().streamId, 1u);
+}
+
 TEST(AcceptorHttp2, DispatchesRequestsToTheSharedStreamingHandler)
 {
     bool requestHandled = false;
     AcceptorHttp2 acceptor("http2-test", "127.0.0.1", 0,
-                                 [&requestHandled](http::Request request, http::ResponseSink response)
+                                 [&requestHandled](http::IncomingRequest request)
                                  {
                                      requestHandled = true;
-                                     EXPECT_EQ(request.method, "GET");
-                                     EXPECT_EQ(request.target, "/");
+                                     EXPECT_EQ(request.head.method, "GET");
+                                     EXPECT_EQ(request.head.target, "/");
                                      http::ResponseHead head;
                                      head.statusCode = 200;
-                                     ASSERT_TRUE(response.begin(std::move(head)));
-                                     ASSERT_TRUE(response.write("ok"));
-                                     ASSERT_TRUE(response.finish());
+                                     ASSERT_TRUE(request.response.begin(std::move(head)));
+                                     ASSERT_EQ(request.response.write("ok"), http::WriteStatus::OK);
+                                     ASSERT_TRUE(request.response.finish());
                                  });
 
-    const std::string_view preface = MultiplexerHttp2<>::kClientPreface;
+    const std::string_view preface = HandlerInboundHttp2<>::kClientPreface;
     const auto initialBytes = std::span(reinterpret_cast<const uint8_t *>(preface.data()), preface.size());
     ASSERT_TRUE(acceptor.match(initialBytes));
     auto handler = acceptor.createHandler();
-    auto *http2Handler = dynamic_cast<mynet::handler::HandlerInboundHttp2 *>(handler.get());
+    auto *http2Handler = dynamic_cast<mynet::handler::HandlerInboundHttp2<> *>(handler.get());
     ASSERT_NE(http2Handler, nullptr);
 
     std::string input(preface);
@@ -752,12 +1018,12 @@ TEST(AcceptorHttp2, DispatchesRequestsToTheSharedStreamingHandler)
     EXPECT_TRUE(sawEndStream);
 }
 
-TEST(MultiplexerHttp2, SettingsFromThePeerIsAcknowledgedAndNothingElseIsSent)
+TEST(HandlerInboundHttp2, SettingsFromThePeerIsAcknowledgedAndNothingElseIsSent)
 {
     ProbeMux mux;
     mux.warmUp();
 
-    mux.push(makeFrame(FRAME_TYPE::SETTINGS, 0, 0, setting(http2::mux::kSettingMaxConcurrentStreams, 8)));
+    mux.push(makeFrame(FRAME_TYPE::SETTINGS, 0, 0, setting(http2::settings::kMaxConcurrentStreamsId, 8)));
     const std::vector<Frame> frames = mux.takeFrames();
     ASSERT_EQ(frames.size(), 1u);
     EXPECT_EQ(frames[0].type, FRAME_TYPE::SETTINGS);
@@ -765,7 +1031,7 @@ TEST(MultiplexerHttp2, SettingsFromThePeerIsAcknowledgedAndNothingElseIsSent)
     EXPECT_TRUE(frames[0].payload.empty());
 }
 
-TEST(MultiplexerHttp2, SettingsAckWithAPayloadIsAProtocolError)
+TEST(HandlerInboundHttp2, SettingsAckWithAPayloadIsAProtocolError)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -776,7 +1042,7 @@ TEST(MultiplexerHttp2, SettingsAckWithAPayloadIsAProtocolError)
     EXPECT_EQ(countOfType(mux.takeFrames(), FRAME_TYPE::GOAWAY), 1u);
 }
 
-TEST(MultiplexerHttp2, HeadersOpenAStreamAndItsDataEchoesBack)
+TEST(HandlerInboundHttp2, HeadersOpenAStreamAndItsDataEchoesBack)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -807,11 +1073,11 @@ TEST(MultiplexerHttp2, HeadersOpenAStreamAndItsDataEchoesBack)
     EXPECT_EQ(frames[0].payload, "ping");
     EXPECT_FALSE(frames[0].hasFlag(FrameFlags::kEndStream));
     EXPECT_EQ(mux.openStreams(), 1u);
-    EXPECT_EQ(mux.connectionSendWindow(), http2::mux::kInitialWindowSize - 4u);
+    EXPECT_EQ(mux.connectionSendWindow(), http2::settings::kInitialWindowSize - 4u);
     EXPECT_TRUE(mux.closes.empty());
 }
 
-TEST(MultiplexerHttp2, EndStreamAfterTheEchoClosesTheStream)
+TEST(HandlerInboundHttp2, EndStreamAfterTheEchoClosesTheStream)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -833,7 +1099,7 @@ TEST(MultiplexerHttp2, EndStreamAfterTheEchoClosesTheStream)
     EXPECT_EQ(mux.closes[0], 1u);
 }
 
-TEST(MultiplexerHttp2, HeadersWithEndStreamCloseAnIdleStream)
+TEST(HandlerInboundHttp2, HeadersWithEndStreamCloseAnIdleStream)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -848,7 +1114,7 @@ TEST(MultiplexerHttp2, HeadersWithEndStreamCloseAnIdleStream)
     EXPECT_EQ(mux.openStreams(), 0u);
 }
 
-TEST(MultiplexerHttp2, AReusedTombstoneSlotStartsWithCleanStreamFlags)
+TEST(HandlerInboundHttp2, AReusedTombstoneSlotStartsWithCleanStreamFlags)
 {
     ProbeMux mux;
     mux.setMaxConcurrentStreams(1);
@@ -884,7 +1150,7 @@ TEST(MultiplexerHttp2, AReusedTombstoneSlotStartsWithCleanStreamFlags)
     EXPECT_EQ(mux.closes[1], 17u);
 }
 
-TEST(MultiplexerHttp2, PingIsAcknowledgedWithTheSamePayload)
+TEST(HandlerInboundHttp2, PingIsAcknowledgedWithTheSamePayload)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -902,7 +1168,7 @@ TEST(MultiplexerHttp2, PingIsAcknowledgedWithTheSamePayload)
     EXPECT_TRUE(mux.takeFrames().empty());
 }
 
-TEST(MultiplexerHttp2, PingWithTheWrongPayloadLengthIsAProtocolError)
+TEST(HandlerInboundHttp2, PingWithTheWrongPayloadLengthIsAProtocolError)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -911,7 +1177,7 @@ TEST(MultiplexerHttp2, PingWithTheWrongPayloadLengthIsAProtocolError)
     EXPECT_EQ(mux.error, STREAM_ERROR::PROTOCOL_ERROR);
 }
 
-TEST(MultiplexerHttp2, AnEvenStreamIdIsAProtocolError)
+TEST(HandlerInboundHttp2, AnEvenStreamIdIsAProtocolError)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -927,7 +1193,7 @@ TEST(MultiplexerHttp2, AnEvenStreamIdIsAProtocolError)
     EXPECT_TRUE(mux.opens.empty());
 }
 
-TEST(MultiplexerHttp2, DataOnAStreamThatWasNeverOpenedIsAProtocolError)
+TEST(HandlerInboundHttp2, DataOnAStreamThatWasNeverOpenedIsAProtocolError)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -937,7 +1203,7 @@ TEST(MultiplexerHttp2, DataOnAStreamThatWasNeverOpenedIsAProtocolError)
     EXPECT_EQ(countOfType(mux.takeFrames(), FRAME_TYPE::GOAWAY), 1u);
 }
 
-TEST(MultiplexerHttp2, ResetOnAFinishedStreamIsOnlyAReset)
+TEST(HandlerInboundHttp2, ResetOnAFinishedStreamIsOnlyAReset)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -955,7 +1221,7 @@ TEST(MultiplexerHttp2, ResetOnAFinishedStreamIsOnlyAReset)
     EXPECT_EQ(frame::readBigEndian32(frames[0].payload.data()), std::to_underlying(STREAM_ERROR::STREAM_CLOSED));
 }
 
-TEST(MultiplexerHttp2, DataBiggerThanTheReceiveWindowIsAFlowControlError)
+TEST(HandlerInboundHttp2, DataBiggerThanTheReceiveWindowIsAFlowControlError)
 {
     // SETTINGS_MAX_FRAME_SIZE 只约束本端出站分片。要注入超过默认 16 KiB 的
     // 入站帧，必须抬高本端的接收上限（配置 -> applyHttp2Config）。
@@ -971,7 +1237,7 @@ TEST(MultiplexerHttp2, DataBiggerThanTheReceiveWindowIsAFlowControlError)
     mux.push(makeFrame(FRAME_TYPE::HEADERS, 1, FrameFlags::kEndHeaders, kGetHeadersBlock));
     mux.takeFrames();
 
-    mux.push(makeFrame(FRAME_TYPE::DATA, 1, 0, std::string(http2::mux::kInitialWindowSize + 1, 'x')));
+    mux.push(makeFrame(FRAME_TYPE::DATA, 1, 0, std::string(http2::settings::kInitialWindowSize + 1, 'x')));
     const bool closed = mux.closeAfterResponse();
     const auto goaways = countOfType(mux.takeFrames(), FRAME_TYPE::GOAWAY);
     mynet::publishMynetConfig(saved);
@@ -981,7 +1247,7 @@ TEST(MultiplexerHttp2, DataBiggerThanTheReceiveWindowIsAFlowControlError)
     EXPECT_EQ(goaways, 1u);
 }
 
-TEST(MultiplexerHttp2, WindowUpdateForTheConnectionGrowsTheSendWindow)
+TEST(HandlerInboundHttp2, WindowUpdateForTheConnectionGrowsTheSendWindow)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -989,7 +1255,7 @@ TEST(MultiplexerHttp2, WindowUpdateForTheConnectionGrowsTheSendWindow)
     std::string increment;
     frame::appendBigEndian32(increment, 4 << 10);
     mux.push(makeFrame(FRAME_TYPE::WINDOW_UPDATE, 0, 0, increment));
-    EXPECT_EQ(mux.connectionSendWindow(), http2::mux::kInitialWindowSize + (4 << 10));
+    EXPECT_EQ(mux.connectionSendWindow(), http2::settings::kInitialWindowSize + (4 << 10));
 
     std::string zero;
     frame::appendBigEndian32(zero, 0);
@@ -997,7 +1263,7 @@ TEST(MultiplexerHttp2, WindowUpdateForTheConnectionGrowsTheSendWindow)
     EXPECT_EQ(mux.error, STREAM_ERROR::PROTOCOL_ERROR);
 }
 
-TEST(MultiplexerHttp2, PushPromiseIsAProtocolErrorOnAServer)
+TEST(HandlerInboundHttp2, PushPromiseIsAProtocolErrorOnAServer)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1007,7 +1273,7 @@ TEST(MultiplexerHttp2, PushPromiseIsAProtocolErrorOnAServer)
     EXPECT_NE(mux.why.find("PUSH_PROMISE"), std::string::npos);
 }
 
-TEST(MultiplexerHttp2, PriorityIsIgnoredAndLeavesTheConnectionAlone)
+TEST(HandlerInboundHttp2, PriorityIsIgnoredAndLeavesTheConnectionAlone)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1019,7 +1285,7 @@ TEST(MultiplexerHttp2, PriorityIsIgnoredAndLeavesTheConnectionAlone)
     EXPECT_TRUE(mux.opens.empty()); // 优先级提示帧不构成新流
 }
 
-TEST(MultiplexerHttp2, GoawayFromThePeerRefusesNewStreams)
+TEST(HandlerInboundHttp2, GoawayFromThePeerRefusesNewStreams)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1040,7 +1306,7 @@ TEST(MultiplexerHttp2, GoawayFromThePeerRefusesNewStreams)
     EXPECT_EQ(frame::readBigEndian32(frames[0].payload.data()), std::to_underlying(STREAM_ERROR::REFUSED_STREAM));
 }
 
-TEST(MultiplexerHttp2, ShortGoawayPayloadIsAProtocolError)
+TEST(HandlerInboundHttp2, ShortGoawayPayloadIsAProtocolError)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1049,7 +1315,7 @@ TEST(MultiplexerHttp2, ShortGoawayPayloadIsAProtocolError)
     EXPECT_EQ(mux.error, STREAM_ERROR::PROTOCOL_ERROR);
 }
 
-TEST(MultiplexerHttp2, MaxConcurrentStreamsBoundsTheStreamTable)
+TEST(HandlerInboundHttp2, MaxConcurrentStreamsBoundsTheStreamTable)
 {
     ProbeMux mux;
     mux.setMaxConcurrentStreams(2);
@@ -1072,7 +1338,7 @@ TEST(MultiplexerHttp2, MaxConcurrentStreamsBoundsTheStreamTable)
     ASSERT_EQ(mux.opens.size(), 2u);
 }
 
-TEST(MultiplexerHttp2, AZeroStreamLimitIsClampedToOne)
+TEST(HandlerInboundHttp2, AZeroStreamLimitIsClampedToOne)
 {
     ProbeMux mux;
     mux.setMaxConcurrentStreams(0);
@@ -1080,7 +1346,7 @@ TEST(MultiplexerHttp2, AZeroStreamLimitIsClampedToOne)
     EXPECT_EQ(mux.streamPoolCapacity(), 1u);
 }
 
-TEST(MultiplexerHttp2, AFrameSplitAcrossAppendsIsBufferedUntilWhole)
+TEST(HandlerInboundHttp2, AFrameSplitAcrossAppendsIsBufferedUntilWhole)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1101,7 +1367,7 @@ TEST(MultiplexerHttp2, AFrameSplitAcrossAppendsIsBufferedUntilWhole)
     EXPECT_EQ(mux.headers[0].second, kGetHeadersBlock);
 }
 
-TEST(MultiplexerHttp2, AFrameLongerThanTheCeilingEndsTheConnection)
+TEST(HandlerInboundHttp2, AFrameLongerThanTheCeilingEndsTheConnection)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1114,7 +1380,7 @@ TEST(MultiplexerHttp2, AFrameLongerThanTheCeilingEndsTheConnection)
     ASSERT_EQ(countOfType(frames, FRAME_TYPE::GOAWAY), 1u);
 }
 
-TEST(MultiplexerHttp2, ResetReturnsTheConnectionToAFreshState)
+TEST(HandlerInboundHttp2, ResetReturnsTheConnectionToAFreshState)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1125,7 +1391,7 @@ TEST(MultiplexerHttp2, ResetReturnsTheConnectionToAFreshState)
     mux.reset();
     EXPECT_EQ(mux.openStreams(), 0u);
     EXPECT_EQ(mux.lastPeerStreamId(), 0u);
-    EXPECT_EQ(mux.connectionSendWindow(), http2::mux::kInitialWindowSize);
+    EXPECT_EQ(mux.connectionSendWindow(), http2::settings::kInitialWindowSize);
     EXPECT_FALSE(mux.goawayReceived());
 
     mux.handle(); // 重置后的连接重新对外宣告自身的设置帧
@@ -1134,7 +1400,7 @@ TEST(MultiplexerHttp2, ResetReturnsTheConnectionToAFreshState)
     EXPECT_EQ(frames[0].type, FRAME_TYPE::SETTINGS);
 }
 
-TEST(MultiplexerHttp2, PaddedDataHasItsPaddingRemovedBeforeTheHandlerSeesIt)
+TEST(HandlerInboundHttp2, PaddedDataHasItsPaddingRemovedBeforeTheHandlerSeesIt)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1154,7 +1420,7 @@ TEST(MultiplexerHttp2, PaddedDataHasItsPaddingRemovedBeforeTheHandlerSeesIt)
     EXPECT_EQ(frames[0].payload, "body");
 }
 
-TEST(MultiplexerHttp2, PaddingLongerThanThePayloadIsAProtocolError)
+TEST(HandlerInboundHttp2, PaddingLongerThanThePayloadIsAProtocolError)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1168,7 +1434,7 @@ TEST(MultiplexerHttp2, PaddingLongerThanThePayloadIsAProtocolError)
     EXPECT_NE(mux.why.find("padding"), std::string::npos);
 }
 
-TEST(MultiplexerHttp2, WindowUpdateConnectionOverflowIsFlowControlError)
+TEST(HandlerInboundHttp2, WindowUpdateConnectionOverflowIsFlowControlError)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1180,7 +1446,7 @@ TEST(MultiplexerHttp2, WindowUpdateConnectionOverflowIsFlowControlError)
     EXPECT_TRUE(mux.closeAfterResponse());
 }
 
-TEST(MultiplexerHttp2, WindowUpdateStreamOverflowIsReset)
+TEST(HandlerInboundHttp2, WindowUpdateStreamOverflowIsReset)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1199,7 +1465,7 @@ TEST(MultiplexerHttp2, WindowUpdateStreamOverflowIsReset)
     EXPECT_EQ(mux.stream(1), nullptr); // 流发生流控错误后必须被关闭回收，防止槽位泄漏
 }
 
-TEST(MultiplexerHttp2, StreamWindowUpdateZeroIncrementResetsAndClosesStream)
+TEST(HandlerInboundHttp2, StreamWindowUpdateZeroIncrementResetsAndClosesStream)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1219,7 +1485,7 @@ TEST(MultiplexerHttp2, StreamWindowUpdateZeroIncrementResetsAndClosesStream)
     EXPECT_EQ(mux.stream(1), nullptr); // 增量为 0 的流控错误同样必须关闭回收流槽位
 }
 
-TEST(MultiplexerHttp2, PriorityFrameWrongPayloadLengthSendsFrameSizeError)
+TEST(HandlerInboundHttp2, PriorityFrameWrongPayloadLengthSendsFrameSizeError)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1235,7 +1501,7 @@ TEST(MultiplexerHttp2, PriorityFrameWrongPayloadLengthSendsFrameSizeError)
     EXPECT_EQ(frame::readBigEndian32(frames[0].payload.data()), std::to_underlying(STREAM_ERROR::FRAME_SIZE_ERROR));
 }
 
-TEST(MultiplexerHttp2, RstStreamOnIdleStreamIsProtocolError)
+TEST(HandlerInboundHttp2, RstStreamOnIdleStreamIsProtocolError)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1247,28 +1513,28 @@ TEST(MultiplexerHttp2, RstStreamOnIdleStreamIsProtocolError)
     EXPECT_TRUE(mux.closeAfterResponse());
 }
 
-TEST(MultiplexerHttp2, SettingsInitialWindowSizeOverflowIsFlowControlError)
+TEST(HandlerInboundHttp2, SettingsInitialWindowSizeOverflowIsFlowControlError)
 {
     ProbeMux mux;
     mux.warmUp();
 
-    mux.push(makeFrame(FRAME_TYPE::SETTINGS, 0, 0, setting(http2::mux::kSettingInitialWindowSize, 0x80000000u)));
+    mux.push(makeFrame(FRAME_TYPE::SETTINGS, 0, 0, setting(http2::settings::kInitialWindowSizeId, 0x80000000u)));
     EXPECT_EQ(mux.error, STREAM_ERROR::FLOW_CONTROL_ERROR);
     EXPECT_TRUE(mux.closeAfterResponse());
 }
 
-TEST(MultiplexerHttp2, SettingsInvalidMaxFrameSizeIsProtocolError)
+TEST(HandlerInboundHttp2, SettingsInvalidMaxFrameSizeIsProtocolError)
 {
     ProbeMux mux;
     mux.warmUp();
 
     // HTTP/2 规范中最大帧大小小于 16384 是非法的
-    mux.push(makeFrame(FRAME_TYPE::SETTINGS, 0, 0, setting(http2::mux::kSettingMaxFrameSize, 1024)));
+    mux.push(makeFrame(FRAME_TYPE::SETTINGS, 0, 0, setting(http2::settings::kMaxFrameSizeId, 1024)));
     EXPECT_EQ(mux.error, STREAM_ERROR::PROTOCOL_ERROR);
     EXPECT_TRUE(mux.closeAfterResponse());
 }
 
-TEST(MultiplexerHttp2, DataOnConnectionStreamIsProtocolError)
+TEST(HandlerInboundHttp2, DataOnConnectionStreamIsProtocolError)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1278,7 +1544,7 @@ TEST(MultiplexerHttp2, DataOnConnectionStreamIsProtocolError)
     EXPECT_TRUE(mux.closeAfterResponse());
 }
 
-TEST(MultiplexerHttp2, PriorityOnConnectionStreamIsProtocolError)
+TEST(HandlerInboundHttp2, PriorityOnConnectionStreamIsProtocolError)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1288,7 +1554,7 @@ TEST(MultiplexerHttp2, PriorityOnConnectionStreamIsProtocolError)
     EXPECT_TRUE(mux.closeAfterResponse());
 }
 
-TEST(MultiplexerHttp2, WindowUpdateOnIdleStreamIsProtocolError)
+TEST(HandlerInboundHttp2, WindowUpdateOnIdleStreamIsProtocolError)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1300,7 +1566,7 @@ TEST(MultiplexerHttp2, WindowUpdateOnIdleStreamIsProtocolError)
     EXPECT_TRUE(mux.closeAfterResponse());
 }
 
-TEST(MultiplexerHttp2, UnexpectedContinuationFrameIsProtocolError)
+TEST(HandlerInboundHttp2, UnexpectedContinuationFrameIsProtocolError)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1310,7 +1576,7 @@ TEST(MultiplexerHttp2, UnexpectedContinuationFrameIsProtocolError)
     EXPECT_TRUE(mux.closeAfterResponse());
 }
 
-TEST(MultiplexerHttp2, InitialWindowReductionPausesStreamUntilWindowUpdate)
+TEST(HandlerInboundHttp2, InitialWindowReductionPausesStreamUntilWindowUpdate)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1320,7 +1586,7 @@ TEST(MultiplexerHttp2, InitialWindowReductionPausesStreamUntilWindowUpdate)
     mux.takeFrames();
 
     // 将初始流控窗口大小缩小至 0
-    mux.push(makeFrame(FRAME_TYPE::SETTINGS, 0, 0, setting(http2::mux::kSettingInitialWindowSize, 0)));
+    mux.push(makeFrame(FRAME_TYPE::SETTINGS, 0, 0, setting(http2::settings::kInitialWindowSizeId, 0)));
     mux.takeFrames();
 
     // 向流 1 发送数据——因 sendWindow <= 0，数据应排队挂起
@@ -1339,7 +1605,7 @@ TEST(MultiplexerHttp2, InitialWindowReductionPausesStreamUntilWindowUpdate)
     EXPECT_EQ(frames[0].payload, "hello");
 }
 
-TEST(MultiplexerHttp2, StreamWithMultipleResponsesSendsAllPartsBeforeEndStream)
+TEST(HandlerInboundHttp2, StreamWithMultipleResponsesSendsAllPartsBeforeEndStream)
 {
     TwoPartMux mux;
     mux.warmUp();
@@ -1365,7 +1631,7 @@ TEST(MultiplexerHttp2, StreamWithMultipleResponsesSendsAllPartsBeforeEndStream)
     EXPECT_TRUE(frames[2].payload.empty());
 }
 
-TEST(MultiplexerHttp2, SettingsInitialWindowDeltaOverflowIsFlowControlError)
+TEST(HandlerInboundHttp2, SettingsInitialWindowDeltaOverflowIsFlowControlError)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1377,13 +1643,13 @@ TEST(MultiplexerHttp2, SettingsInitialWindowDeltaOverflowIsFlowControlError)
     frame::appendBigEndian32(increment, 1000);
     mux.push(makeFrame(FRAME_TYPE::WINDOW_UPDATE, 1, 0, increment));
 
-    mux.push(makeFrame(FRAME_TYPE::SETTINGS, 0, 0, setting(http2::mux::kSettingInitialWindowSize, 0x7fffffff)));
+    mux.push(makeFrame(FRAME_TYPE::SETTINGS, 0, 0, setting(http2::settings::kInitialWindowSizeId, 0x7fffffff)));
 
     EXPECT_EQ(mux.error, STREAM_ERROR::FLOW_CONTROL_ERROR);
     EXPECT_TRUE(mux.closeAfterResponse());
 }
 
-TEST(MultiplexerHttp2, RapidResetFloodTriggersEnhanceYourCalm)
+TEST(HandlerInboundHttp2, RapidResetFloodTriggersEnhanceYourCalm)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1403,7 +1669,7 @@ TEST(MultiplexerHttp2, RapidResetFloodTriggersEnhanceYourCalm)
     EXPECT_TRUE(mux.closeAfterResponse());
 }
 
-TEST(MultiplexerHttp2, PingFloodTriggersEnhanceYourCalm)
+TEST(HandlerInboundHttp2, PingFloodTriggersEnhanceYourCalm)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1422,7 +1688,7 @@ TEST(MultiplexerHttp2, PingFloodTriggersEnhanceYourCalm)
     EXPECT_TRUE(mux.closeAfterResponse());
 }
 
-TEST(MultiplexerHttp2, HeadersAreAssembledAcrossContinuations)
+TEST(HandlerInboundHttp2, HeadersAreAssembledAcrossContinuations)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1443,7 +1709,7 @@ TEST(MultiplexerHttp2, HeadersAreAssembledAcrossContinuations)
     EXPECT_EQ(mux.openStreams(), 1u);
 }
 
-TEST(MultiplexerHttp2, APriorityFlagSurvivesHeaderBlockFragmentation)
+TEST(HandlerInboundHttp2, APriorityFlagSurvivesHeaderBlockFragmentation)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1458,7 +1724,7 @@ TEST(MultiplexerHttp2, APriorityFlagSurvivesHeaderBlockFragmentation)
     EXPECT_EQ(mux.headers[0].second, kGetHeadersBlock);
 }
 
-TEST(MultiplexerHttp2, AnInterleavedFrameEndsTheConnection)
+TEST(HandlerInboundHttp2, AnInterleavedFrameEndsTheConnection)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1472,7 +1738,7 @@ TEST(MultiplexerHttp2, AnInterleavedFrameEndsTheConnection)
     EXPECT_NE(mux.why.find("fragmented header block"), std::string::npos);
 }
 
-TEST(MultiplexerHttp2, ContinuationOnAnotherStreamEndsTheConnection)
+TEST(HandlerInboundHttp2, ContinuationOnAnotherStreamEndsTheConnection)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1483,7 +1749,7 @@ TEST(MultiplexerHttp2, ContinuationOnAnotherStreamEndsTheConnection)
     EXPECT_TRUE(mux.closeAfterResponse());
 }
 
-TEST(MultiplexerHttp2, ContinuationFloodTriggersEnhanceYourCalm)
+TEST(HandlerInboundHttp2, ContinuationFloodTriggersEnhanceYourCalm)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1514,7 +1780,7 @@ namespace
     }
 } // namespace
 
-TEST(MultiplexerHttp2, AnOversizedFragmentedHeaderBlockResetsOnlyThatStream)
+TEST(HandlerInboundHttp2, AnOversizedFragmentedHeaderBlockResetsOnlyThatStream)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1556,7 +1822,7 @@ TEST(MultiplexerHttp2, AnOversizedFragmentedHeaderBlockResetsOnlyThatStream)
     EXPECT_EQ(mux.openStreams(), 1u);
 }
 
-TEST(MultiplexerHttp2, ThePeerHeaderListLimitBoundsResponseHeaders)
+TEST(HandlerInboundHttp2, ThePeerHeaderListLimitBoundsResponseHeaders)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1567,7 +1833,7 @@ TEST(MultiplexerHttp2, ThePeerHeaderListLimitBoundsResponseHeaders)
 
     // 对端宣告 64 字节的首部列表上限：超限的响应首部应在本地就被拒绝，
     // 而不是发出去等对方用 GOAWAY/ENHANCE_YOUR_CALM 拆连接。
-    mux.push(makeFrame(FRAME_TYPE::SETTINGS, 0, 0, setting(http2::mux::kSettingMaxHeaderListSize, 64)));
+    mux.push(makeFrame(FRAME_TYPE::SETTINGS, 0, 0, setting(http2::settings::kMaxHeaderListSizeId, 64)));
     mux.takeFrames();
 
     http::ResponseHead oversized;
@@ -1584,7 +1850,7 @@ TEST(MultiplexerHttp2, ThePeerHeaderListLimitBoundsResponseHeaders)
     EXPECT_EQ(mux.openStreams(), 0u);
 }
 
-TEST(MultiplexerHttp2, SettingsFloodTriggersEnhanceYourCalm)
+TEST(HandlerInboundHttp2, SettingsFloodTriggersEnhanceYourCalm)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1601,7 +1867,7 @@ TEST(MultiplexerHttp2, SettingsFloodTriggersEnhanceYourCalm)
     EXPECT_TRUE(mux.closeAfterResponse());
 }
 
-TEST(MultiplexerHttp2, EmptyFrameFloodTriggersEnhanceYourCalm)
+TEST(HandlerInboundHttp2, EmptyFrameFloodTriggersEnhanceYourCalm)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1621,7 +1887,7 @@ TEST(MultiplexerHttp2, EmptyFrameFloodTriggersEnhanceYourCalm)
     EXPECT_TRUE(mux.closeAfterResponse());
 }
 
-TEST(MultiplexerHttp2, WindowUpdateFloodTriggersEnhanceYourCalm)
+TEST(HandlerInboundHttp2, WindowUpdateFloodTriggersEnhanceYourCalm)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1641,7 +1907,7 @@ TEST(MultiplexerHttp2, WindowUpdateFloodTriggersEnhanceYourCalm)
     EXPECT_TRUE(mux.closeAfterResponse());
 }
 
-TEST(MultiplexerHttp2, PriorityFloodTriggersEnhanceYourCalm)
+TEST(HandlerInboundHttp2, PriorityFloodTriggersEnhanceYourCalm)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1658,7 +1924,7 @@ TEST(MultiplexerHttp2, PriorityFloodTriggersEnhanceYourCalm)
     EXPECT_TRUE(mux.closeAfterResponse());
 }
 
-TEST(MultiplexerHttp2, PaddedDataDeductsEntirePayloadFromWindow)
+TEST(HandlerInboundHttp2, PaddedDataDeductsEntirePayloadFromWindow)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1681,7 +1947,7 @@ TEST(MultiplexerHttp2, PaddedDataDeductsEntirePayloadFromWindow)
     EXPECT_EQ(streamWinBefore - mux.stream(1)->recvWindow, 15u);
 }
 
-TEST(MultiplexerHttp2, GoawayClosesStreamsAboveLastStreamId)
+TEST(HandlerInboundHttp2, GoawayClosesStreamsAboveLastStreamId)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -1722,11 +1988,11 @@ public:
     }
 };
 
-class BigReplyMux : public MultiplexerHttp2<BigReplyHandler>
+class BigReplyMux : public HandlerInboundHttp2<BigReplyHandler>
 {
 public:
-    using MultiplexerHttp2<BigReplyHandler>::connRecvWindow_;
-    using MultiplexerHttp2<BigReplyHandler>::stream;
+    using HandlerInboundHttp2<BigReplyHandler>::connRecvWindow_;
+    using HandlerInboundHttp2<BigReplyHandler>::stream;
 
     std::optional<STREAM_ERROR> error;
     std::string why;
@@ -1779,7 +2045,7 @@ public:
     }
 };
 
-TEST(MultiplexerHttp2, SlowReaderPausesStreamLevelWindowCredit)
+TEST(HandlerInboundHttp2, SlowReaderPausesStreamLevelWindowCredit)
 {
     // 本端接收上限抬到 1 MiB：测试注入 40 KiB 的 DATA 帧，超过默认 16 KiB
     // 会被（正确地）判为超长帧。对端 SETTINGS 只影响本端出站分片。
@@ -1793,7 +2059,7 @@ TEST(MultiplexerHttp2, SlowReaderPausesStreamLevelWindowCredit)
     mux.warmUp();
 
     // 对端宣告 1 MiB 的接收上限，允许本端以单帧发出 69632 字节响应。
-    mux.push(makeFrame(FRAME_TYPE::SETTINGS, 0, 0, setting(http2::mux::kSettingMaxFrameSize, 1 << 20)));
+    mux.push(makeFrame(FRAME_TYPE::SETTINGS, 0, 0, setting(http2::settings::kMaxFrameSizeId, 1 << 20)));
     mux.takeFrames();
     mux.push(makeFrame(FRAME_TYPE::HEADERS, 1, FrameFlags::kEndHeaders, kGetHeadersBlock));
     mux.takeFrames();
@@ -1813,14 +2079,14 @@ TEST(MultiplexerHttp2, SlowReaderPausesStreamLevelWindowCredit)
     // 本轮窗口信用照常恢复（对已收数据负责），流级 WINDOW_UPDATE 正常发出。
     mux.push(makeFrame(FRAME_TYPE::DATA, 1, 0, std::string(40u * 1024u, 'a')));
     ASSERT_NE(mux.stream(1), nullptr);
-    EXPECT_EQ(mux.stream(1)->recvWindow, http2::mux::kInitialWindowSize);
+    EXPECT_EQ(mux.stream(1)->recvWindow, http2::settings::kInitialWindowSize);
     EXPECT_EQ(countStreamWindowUpdates(), 1u);
 
     // 第二轮注入（readPaused 生效）：窗口跌破阈值但不再恢复、不发流级 WINDOW_UPDATE。
     // 修复前此处会恢复到 65535 并发 WINDOW_UPDATE —— 慢读放大正是从这一步开始。
     mux.push(makeFrame(FRAME_TYPE::DATA, 1, 0, std::string(40u * 1024u, 'b')));
     ASSERT_NE(mux.stream(1), nullptr);
-    EXPECT_EQ(mux.stream(1)->recvWindow, http2::mux::kInitialWindowSize - 40u * 1024u);
+    EXPECT_EQ(mux.stream(1)->recvWindow, http2::settings::kInitialWindowSize - 40u * 1024u);
     EXPECT_EQ(countStreamWindowUpdates(), 0u);
 
     // 榨干剩余流级窗口（24575）：窗口归零且依然不被恢复。
@@ -1835,7 +2101,7 @@ TEST(MultiplexerHttp2, SlowReaderPausesStreamLevelWindowCredit)
     EXPECT_EQ(mux.error, STREAM_ERROR::FLOW_CONTROL_ERROR);
 }
 
-TEST(MultiplexerHttp2, DrainingOutboundRestoresPausedStreamWindow)
+TEST(HandlerInboundHttp2, DrainingOutboundRestoresPausedStreamWindow)
 {
     // 本端接收上限抬到 1 MiB：测试注入 40 KiB 的 DATA 帧，超过默认 16 KiB
     // 会被（正确地）判为超长帧。对端 SETTINGS 只影响本端出站分片。
@@ -1848,7 +2114,7 @@ TEST(MultiplexerHttp2, DrainingOutboundRestoresPausedStreamWindow)
     mux.applyHttp2Config();
     mux.warmUp();
 
-    mux.push(makeFrame(FRAME_TYPE::SETTINGS, 0, 0, setting(http2::mux::kSettingMaxFrameSize, 1 << 20)));
+    mux.push(makeFrame(FRAME_TYPE::SETTINGS, 0, 0, setting(http2::settings::kMaxFrameSizeId, 1 << 20)));
     mux.takeFrames();
     mux.push(makeFrame(FRAME_TYPE::HEADERS, 1, FrameFlags::kEndHeaders, kGetHeadersBlock));
     mux.takeFrames();
@@ -1856,13 +2122,13 @@ TEST(MultiplexerHttp2, DrainingOutboundRestoresPausedStreamWindow)
     // 第一轮注入：出站驻留 4097 字节，readPaused 置位，流级窗口恢复到 65535。
     mux.push(makeFrame(FRAME_TYPE::DATA, 1, 0, std::string(40u * 1024u, 'a')));
     ASSERT_NE(mux.stream(1), nullptr);
-    ASSERT_EQ(mux.stream(1)->recvWindow, http2::mux::kInitialWindowSize);
+    ASSERT_EQ(mux.stream(1)->recvWindow, http2::settings::kInitialWindowSize);
     mux.takeFrames();
 
     // 第二轮注入：readPaused 生效，流级窗口停在 24575。
     mux.push(makeFrame(FRAME_TYPE::DATA, 1, 0, std::string(40u * 1024u, 'b')));
     ASSERT_NE(mux.stream(1), nullptr);
-    ASSERT_EQ(mux.stream(1)->recvWindow, http2::mux::kInitialWindowSize - 40u * 1024u);
+    ASSERT_EQ(mux.stream(1)->recvWindow, http2::settings::kInitialWindowSize - 40u * 1024u);
     mux.takeFrames();
 
     // 对端补发送侧信用（连接级先恢复 pumpAll 的推进条件，流级随后真正推进发送），
@@ -1889,12 +2155,12 @@ TEST(MultiplexerHttp2, DrainingOutboundRestoresPausedStreamWindow)
     EXPECT_EQ(increment, 40u * 1024u);
     mynet::publishMynetConfig(saved);
     ASSERT_NE(mux.stream(1), nullptr);
-    EXPECT_EQ(mux.stream(1)->recvWindow, http2::mux::kInitialWindowSize);
+    EXPECT_EQ(mux.stream(1)->recvWindow, http2::settings::kInitialWindowSize);
 }
 
-TEST(MultiplexerHttp2, LifecycleAndFd)
+TEST(HandlerInboundHttp2, LifecycleAndFd)
 {
-    MultiplexerHttp2 mux;
+    HandlerInboundHttp2 mux;
     EXPECT_EQ(mux.fd(), -1);
 
     mux.onConnect(55);
@@ -1904,7 +2170,7 @@ TEST(MultiplexerHttp2, LifecycleAndFd)
     EXPECT_EQ(mux.fd(), -1);
 }
 
-TEST(MultiplexerHttp2, SendHeadersDataAndResponse)
+TEST(HandlerInboundHttp2, SendHeadersDataAndResponse)
 {
     TwoPartMux mux;
     mux.warmUp();
@@ -1959,11 +2225,11 @@ TEST(MultiplexerHttp2, SendHeadersDataAndResponse)
     EXPECT_FALSE(mux.sendData(99, "d", false));
 }
 
-TEST(MultiplexerHttp2, DeferredResponseUsesExistingStreamUntilFinish)
+TEST(HandlerInboundHttp2, DeferredResponseUsesExistingStreamUntilFinish)
 {
     ProbeMux mux;
     http::ResponseSink deferred;
-    mux.setRequestHandler([&deferred](http::Request, http::ResponseSink response) { deferred = std::move(response); });
+    mux.setRequestHandler([&deferred](http::IncomingRequest req) { deferred = std::move(req.response); });
     mux.warmUp();
     mux.push(makeFrame(FRAME_TYPE::HEADERS, 1, FrameFlags::kEndHeaders | FrameFlags::kEndStream, kGetHeadersBlock));
     EXPECT_EQ(mux.openStreams(), 1u);
@@ -1972,8 +2238,8 @@ TEST(MultiplexerHttp2, DeferredResponseUsesExistingStreamUntilFinish)
     http::ResponseHead head;
     head.headers.push_back({"x-stream", "yes"});
     EXPECT_TRUE(deferred.begin(std::move(head)));
-    EXPECT_TRUE(deferred.write("part-1"));
-    EXPECT_TRUE(deferred.write("part-2"));
+    EXPECT_EQ(deferred.write("part-1"), http::WriteStatus::OK);
+    EXPECT_EQ(deferred.write("part-2"), http::WriteStatus::OK);
     EXPECT_TRUE(deferred.finish());
 
     const auto frames = mux.takeFrames();
@@ -1987,7 +2253,7 @@ TEST(MultiplexerHttp2, DeferredResponseUsesExistingStreamUntilFinish)
     EXPECT_EQ(mux.openStreams(), 0u);
 }
 
-TEST(MultiplexerHttp2, ConfiguredInitialWindowIsAdvertisedAndApplied)
+TEST(HandlerInboundHttp2, ConfiguredInitialWindowIsAdvertisedAndApplied)
 {
     // initialWindowSize 不是"配了就算"：它必须同时出现在 SETTINGS 里、
     // 真正提升 connection 级接收窗口、并成为新流的接收窗口初值。
@@ -2013,7 +2279,7 @@ TEST(MultiplexerHttp2, ConfiguredInitialWindowIsAdvertisedAndApplied)
         }
         for (size_t off = 0; off + 6 <= frame.payload.size(); off += 6)
         {
-            if (settingIdAt(frame.payload, off) == http2::mux::kSettingInitialWindowSize)
+            if (settingIdAt(frame.payload, off) == http2::settings::kInitialWindowSizeId)
             {
                 advertised = true;
                 EXPECT_EQ(settingValueAt(frame.payload, off), 131072u);
@@ -2031,7 +2297,7 @@ TEST(MultiplexerHttp2, ConfiguredInitialWindowIsAdvertisedAndApplied)
             const auto *p = reinterpret_cast<const unsigned char *>(frame.payload.data());
             const uint32_t increment = (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
                                        (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
-            EXPECT_EQ(increment, 131072u - http2::mux::kInitialWindowSize);
+            EXPECT_EQ(increment, 131072u - http2::settings::kInitialWindowSize);
             raisedConnectionWindow = true;
         }
     }
@@ -2041,7 +2307,7 @@ TEST(MultiplexerHttp2, ConfiguredInitialWindowIsAdvertisedAndApplied)
     mynet::publishMynetConfig(saved);
 }
 
-TEST(MultiplexerHttp2, ConfiguredInitialWindowDoesNotInflateTheSendWindow)
+TEST(HandlerInboundHttp2, ConfiguredInitialWindowDoesNotInflateTheSendWindow)
 {
     // connSendWindow_ 是对端给我们的额度，connection 级只受 WINDOW_UPDATE 影响。
     // 用本端接收配置去初始化它，会让服务器越过对端窗口直接触发 FLOW_CONTROL_ERROR。
@@ -2053,13 +2319,13 @@ TEST(MultiplexerHttp2, ConfiguredInitialWindowDoesNotInflateTheSendWindow)
 
     WindowMux mux;
     mux.applyHttp2Config();
-    EXPECT_EQ(mux.connectionSendWindow(), http2::mux::kInitialWindowSize)
+    EXPECT_EQ(mux.connectionSendWindow(), http2::settings::kInitialWindowSize)
         << "outbound credit must start from the protocol default, not our receive configuration";
 
     mynet::publishMynetConfig(saved);
 }
 
-TEST(MultiplexerHttp2, SmallInitialWindowDoesNotShrinkConnectionLevelCredit)
+TEST(HandlerInboundHttp2, SmallInitialWindowDoesNotShrinkConnectionLevelCredit)
 {
     // connection 级窗口在 RFC 9113 里无法被"缩小"：对端始终以 65535 起算，
     // SETTINGS_INITIAL_WINDOW_SIZE 只作用于 stream 级。若本端把连接级记账值
@@ -2075,7 +2341,7 @@ TEST(MultiplexerHttp2, SmallInitialWindowDoesNotShrinkConnectionLevelCredit)
     mux.handle();
     const std::vector<Frame> frames = mux.takeFrames();
 
-    EXPECT_EQ(mux.connRecvWindow_, http2::mux::kInitialWindowSize)
+    EXPECT_EQ(mux.connRecvWindow_, http2::settings::kInitialWindowSize)
         << "connection-level credit must stay at the protocol default when the configured window is smaller";
 
     // 配置值不大于 65535 时不应发连接级 WINDOW_UPDATE（没有可提升的额度）。
@@ -2095,7 +2361,7 @@ TEST(MultiplexerHttp2, SmallInitialWindowDoesNotShrinkConnectionLevelCredit)
         }
         for (size_t off = 0; off + 6 <= frame.payload.size(); off += 6)
         {
-            if (settingIdAt(frame.payload, off) == http2::mux::kSettingInitialWindowSize)
+            if (settingIdAt(frame.payload, off) == http2::settings::kInitialWindowSizeId)
             {
                 EXPECT_EQ(settingValueAt(frame.payload, off), 4096u);
                 advertised = true;
@@ -2107,7 +2373,7 @@ TEST(MultiplexerHttp2, SmallInitialWindowDoesNotShrinkConnectionLevelCredit)
     mynet::publishMynetConfig(saved);
 }
 
-TEST(MultiplexerHttp2, SmallInitialWindowDoesNotRejectCompliantPeerDataFrames)
+TEST(HandlerInboundHttp2, SmallInitialWindowDoesNotRejectCompliantPeerDataFrames)
 {
     // SETTINGS_INITIAL_WINDOW_SIZE 可以调小，但只在对端**收到并处理我们的 SETTINGS**
     // 之后生效。在此之前对端仍按协议默认 65535 发送；若本地流级窗口一开始就是
@@ -2122,7 +2388,7 @@ TEST(MultiplexerHttp2, SmallInitialWindowDoesNotRejectCompliantPeerDataFrames)
     mux.applyHttp2Config();
     mux.warmUp();
 
-    EXPECT_EQ(mux.streamRecvLimit(), http2::mux::kInitialWindowSize)
+    EXPECT_EQ(mux.streamRecvLimit(), http2::settings::kInitialWindowSize)
         << "stream credit must not drop below the protocol default before the peer sees our SETTINGS";
 
     // 打开一条流，然后推入一个超过 4096 但不超过 65535 的 DATA 帧。
@@ -2147,7 +2413,7 @@ namespace
         void handle() noexcept {}
     };
 
-    class EchoMux : public MultiplexerHttp2<QuietStream>
+    class EchoMux : public HandlerInboundHttp2<QuietStream>
     {
     public:
         std::optional<STREAM_ERROR> error;
@@ -2156,12 +2422,16 @@ namespace
         EchoMux()
         {
             setRequestHandler(
-                [](http::Request request, http::ResponseSink response)
+                [](http::IncomingRequest request)
                 {
                     http::ResponseHead head;
-                    (void)response.begin(std::move(head));
-                    (void)response.write(std::move(request.body));
-                    (void)response.finish();
+                    (void)request.response.begin(std::move(head));
+                    request.body.setEvents({
+                        .onBodyChunk =
+                            [response = request.response](std::string_view chunk)
+                        { (void)response.write(std::string(chunk)); },
+                        .onComplete = [response = request.response] { (void)response.finish(); },
+                    });
                 });
         }
 
@@ -2201,7 +2471,7 @@ namespace
     };
 } // namespace
 
-TEST(MultiplexerHttp2, ARealClientRequestGetsAnHttp2Response)
+TEST(HandlerInboundHttp2, ARealClientRequestGetsAnHttp2Response)
 {
     EchoMux mux;
 
@@ -2253,7 +2523,7 @@ TEST(MultiplexerHttp2, ARealClientRequestGetsAnHttp2Response)
     EXPECT_EQ(mux.openStreams(), 0u);
 }
 
-TEST(MultiplexerHttp2, PrefaceIsValidatedAndMayArriveInPieces)
+TEST(HandlerInboundHttp2, PrefaceIsValidatedAndMayArriveInPieces)
 {
     EchoMux mux;
     // 分两段到达的前言：仍未收齐时既不解帧也不报错
@@ -2269,7 +2539,7 @@ TEST(MultiplexerHttp2, PrefaceIsValidatedAndMayArriveInPieces)
     EXPECT_FALSE(mux.error.has_value());
 }
 
-TEST(MultiplexerHttp2, AMalformedPrefaceEndsTheConnection)
+TEST(HandlerInboundHttp2, AMalformedPrefaceEndsTheConnection)
 {
     EchoMux mux;
     std::string wire("PRI * HTTP/1.1\r\n\r\nSM\r\n\r\n", 24);
@@ -2280,7 +2550,7 @@ TEST(MultiplexerHttp2, AMalformedPrefaceEndsTheConnection)
 
 // ---- 复核回归：每流缓冲上限 / 小窗口回补 / 窗口更新进展 / 连接复用状态 ----
 
-TEST(MultiplexerHttp2, OversizedStreamRequestBodyIsRefused)
+TEST(HandlerInboundHttp2, OversizedStreamRequestBodyIsRefused)
 {
     // connection.maxRequestBytes 只管连接级 handler；HTTP/2 的请求体驻留在
     // per-stream handler 里，必须由多路复用器显式拦截，否则单个上传可吃满内存。
@@ -2306,11 +2576,11 @@ TEST(MultiplexerHttp2, OversizedStreamRequestBodyIsRefused)
     EXPECT_EQ(mux.openStreams(), 0u);
 }
 
-class BufferedProbeMux : public MultiplexerHttp2<QuietStream>
+class BufferedProbeMux : public HandlerInboundHttp2<QuietStream>
 {
 public:
-    using MultiplexerHttp2<QuietStream>::stream;
-    using MultiplexerHttp2<QuietStream>::connRecvWindow_;
+    using HandlerInboundHttp2<QuietStream>::stream;
+    using HandlerInboundHttp2<QuietStream>::connRecvWindow_;
 
     void push(const Frame &frame)
     {
@@ -2344,13 +2614,13 @@ public:
 
     void warmUp()
     {
-        this->appendRequest(MultiplexerHttp2<QuietStream>::kClientPreface);
+        this->appendRequest(HandlerInboundHttp2<QuietStream>::kClientPreface);
         this->handle();
         [[maybe_unused]] auto _ = takeFrames();
     }
 };
 
-TEST(MultiplexerHttp2, AggregateStreamRequestBodyLimitIsEnforced)
+TEST(HandlerInboundHttp2, AggregateStreamRequestBodyLimitIsEnforced)
 {
     // 验证连接级聚合上限：即使单流未达到 maxRequestBytes，多流并发累积
     // 超过连接级总配额时，超出预算的流将被 ENHANCE_YOUR_CALM 拒绝，
@@ -2392,7 +2662,7 @@ TEST(MultiplexerHttp2, AggregateStreamRequestBodyLimitIsEnforced)
     mynet::publishMynetConfig(saved);
 }
 
-TEST(MultiplexerHttp2, SetMaxRequestBytesHotReloadPropagatesToStreams)
+TEST(HandlerInboundHttp2, SetMaxRequestBytesHotReloadPropagatesToStreams)
 {
     // 验证配置热更与动态 setMaxRequestBytes 能穿透到每流处理器与聚合判定：
     // 对象池构造时是 4 MiB 默认值，动态设置为 1024 后，新开流与当前连接立即受新限约束。
@@ -2417,7 +2687,7 @@ TEST(MultiplexerHttp2, SetMaxRequestBytesHotReloadPropagatesToStreams)
     EXPECT_EQ(mux.openStreams(), 0u);
 }
 
-TEST(MultiplexerHttp2, SmallAdvertisedWindowStillGrantsCredit)
+TEST(HandlerInboundHttp2, SmallAdvertisedWindowStillGrantsCredit)
 {
     // 宣告 16 KiB 时，对端发满 16 KiB 后本端必须回补：若回补阈值仍按本地
     // 记账基准 65535 的一半计算，窗口会停在 49151 且永不再涨，上传直接挂死。
@@ -2462,7 +2732,7 @@ public:
     }
 };
 
-class LargeReplyMux : public MultiplexerHttp2<LargeReplyHandler>
+class LargeReplyMux : public HandlerInboundHttp2<LargeReplyHandler>
 {
 public:
     std::optional<STREAM_ERROR> error;
@@ -2508,13 +2778,13 @@ public:
     }
 };
 
-TEST(MultiplexerHttp2, WindowUpdatesThatMakeProgressAreNotAFlood)
+TEST(HandlerInboundHttp2, WindowUpdatesThatMakeProgressAreNotAFlood)
 {
     // 真实下载里对端每补一次信用，服务端就推进一次发送。这类 WINDOW_UPDATE
     // 连续出现数百次是正常的；把"连续帧数"当洪水判据会在约 1.6 MB 处误杀连接。
     LargeReplyMux mux;
     mux.warmUp();
-    mux.push(makeFrame(FRAME_TYPE::SETTINGS, 0, 0, setting(http2::mux::kSettingMaxFrameSize, 1 << 20)));
+    mux.push(makeFrame(FRAME_TYPE::SETTINGS, 0, 0, setting(http2::settings::kMaxFrameSizeId, 1 << 20)));
     mux.takeFrames();
     mux.push(makeFrame(FRAME_TYPE::HEADERS, 1, FrameFlags::kEndHeaders, kGetHeadersBlock));
     mux.takeFrames();
@@ -2534,13 +2804,13 @@ TEST(MultiplexerHttp2, WindowUpdatesThatMakeProgressAreNotAFlood)
     EXPECT_FALSE(mux.error.has_value()) << "window updates that advance the response are not a flood";
 }
 
-TEST(MultiplexerHttp2, ResetDropsThePeerInitialSendWindow)
+TEST(HandlerInboundHttp2, ResetDropsThePeerInitialSendWindow)
 {
     // 连接对象来自对象池，会跨连接复用：reset() 漏复位 initialSendWindow_
     // 会让新连接的流沿用上一条连接对端宣告的初始窗口。
     ProbeMux mux;
     mux.warmUp();
-    mux.push(makeFrame(FRAME_TYPE::SETTINGS, 0, 0, setting(http2::mux::kSettingInitialWindowSize, 131072)));
+    mux.push(makeFrame(FRAME_TYPE::SETTINGS, 0, 0, setting(http2::settings::kInitialWindowSizeId, 131072)));
     mux.takeFrames();
     mux.push(makeFrame(FRAME_TYPE::HEADERS, 1, FrameFlags::kEndHeaders, kGetHeadersBlock));
     mux.takeFrames();
@@ -2552,16 +2822,16 @@ TEST(MultiplexerHttp2, ResetDropsThePeerInitialSendWindow)
     mux.push(makeFrame(FRAME_TYPE::HEADERS, 1, FrameFlags::kEndHeaders, kGetHeadersBlock));
     mux.takeFrames();
     ASSERT_NE(mux.stream(1), nullptr);
-    EXPECT_EQ(mux.stream(1)->sendWindow, http2::mux::kInitialWindowSize);
+    EXPECT_EQ(mux.stream(1)->sendWindow, http2::settings::kInitialWindowSize);
 }
 
-TEST(MultiplexerHttp2, LargeResponseResumesAfterTheResponseQueueDrains)
+TEST(HandlerInboundHttp2, LargeResponseResumesAfterTheResponseQueueDrains)
 {
     // 响应 2 MiB 远超响应队列容量（64 项 × 16 KiB）。多路复用器在队列压满时停泵，
     // 必须能在连接层搬空队列后继续，否则客户端只会收到约 1 MiB 就永久停住。
     LargeReplyMux mux;
     mux.warmUp();
-    mux.push(makeFrame(FRAME_TYPE::SETTINGS, 0, 0, setting(http2::mux::kSettingMaxFrameSize, 1 << 20)));
+    mux.push(makeFrame(FRAME_TYPE::SETTINGS, 0, 0, setting(http2::settings::kMaxFrameSizeId, 1 << 20)));
     mux.takeFrames();
     mux.push(makeFrame(FRAME_TYPE::HEADERS, 1, FrameFlags::kEndHeaders, kGetHeadersBlock));
     mux.takeFrames();
@@ -2595,7 +2865,7 @@ TEST(MultiplexerHttp2, LargeResponseResumesAfterTheResponseQueueDrains)
     EXPECT_TRUE(ended) << "the terminal DATA frame must not be stranded in the outbound scratch";
 }
 
-TEST(MultiplexerHttp2, ManySmallContinuationFragmentsAreAccepted)
+TEST(HandlerInboundHttp2, ManySmallContinuationFragmentsAreAccepted)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -2630,7 +2900,7 @@ TEST(MultiplexerHttp2, ManySmallContinuationFragmentsAreAccepted)
     EXPECT_EQ(mux.headers[0].second, block);
 }
 
-TEST(MultiplexerHttp2, ARefusedFragmentedHeadersDoesNotBreakTheConnection)
+TEST(HandlerInboundHttp2, ARefusedFragmentedHeadersDoesNotBreakTheConnection)
 {
     ProbeMux mux;
     mux.setMaxConcurrentStreams(1);
@@ -2659,7 +2929,7 @@ TEST(MultiplexerHttp2, ARefusedFragmentedHeadersDoesNotBreakTheConnection)
     EXPECT_EQ(mux.openStreams(), 1u); // 流 1 不受影响
 }
 
-TEST(MultiplexerHttp2, InFlightFramesAfterARefusedStreamDoNotEndTheConnection)
+TEST(HandlerInboundHttp2, InFlightFramesAfterARefusedStreamDoNotEndTheConnection)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -2708,7 +2978,7 @@ TEST(MultiplexerHttp2, InFlightFramesAfterARefusedStreamDoNotEndTheConnection)
     EXPECT_EQ(mux.openStreams(), 1u);
 }
 
-TEST(MultiplexerHttp2, HeadersOnAClosedStreamIsAProtocolError)
+TEST(HandlerInboundHttp2, HeadersOnAClosedStreamIsAProtocolError)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -2725,7 +2995,7 @@ TEST(MultiplexerHttp2, HeadersOnAClosedStreamIsAProtocolError)
     EXPECT_NE(mux.why.find("does not increase"), std::string::npos);
 }
 
-TEST(MultiplexerHttp2, ASecondHeadersMustEndTheStreamAsTrailers)
+TEST(HandlerInboundHttp2, ASecondHeadersMustEndTheStreamAsTrailers)
 {
     ProbeMux mux;
     mux.warmUp();
@@ -2740,9 +3010,9 @@ TEST(MultiplexerHttp2, ASecondHeadersMustEndTheStreamAsTrailers)
     EXPECT_NE(mux.why.find("second HEADERS"), std::string::npos);
 }
 
-TEST(MultiplexerHttp2, TrailersEndTheStreamWithoutLookingLikeASecondRequest)
+TEST(HandlerInboundHttp2, TrailersEndTheStreamWithoutLookingLikeASecondRequest)
 {
-    class TrailerMux : public MultiplexerHttp2<Handler>
+    class TrailerMux : public HandlerInboundHttp2<Handler>
     {
     public:
         size_t requests = 0;
@@ -2774,4 +3044,1897 @@ TEST(MultiplexerHttp2, TrailersEndTheStreamWithoutLookingLikeASecondRequest)
     EXPECT_EQ(mux.requests, 1u) << "trailers must not be reported as a second request";
     EXPECT_EQ(mux.trailers, 1u);
     EXPECT_EQ(mux.openStreams(), 0u);
+}
+
+TEST(HandlerInboundHttp2, ProxyModeHandlesControlFramesAndContinuation)
+{
+    HandlerInboundHttp2<> server;
+    server.setProxyMode();
+
+    std::string wire;
+    wire.append(HandlerInboundHttp2<>::kClientPreface);
+    // Valid SETTINGS + PING
+    appendFrame(wire, FrameView{.streamId = 0, .type = FRAME_TYPE::SETTINGS, .flags = 0, .payload = {}});
+    appendFrame(wire, FrameView{.streamId = 0, .type = FRAME_TYPE::PING, .flags = 0, .payload = "12345678"});
+
+    // Fragmented CONNECT HEADERS + CONTINUATION
+    http::Request connectReq;
+    connectReq.method = "CONNECT";
+    connectReq.authority = "example.com:443";
+    connectReq.majorVersion = 2;
+    const std::string block = HpackEncoder::encode(http::requestToHeaderBlock(connectReq));
+    ASSERT_GT(block.size(), 2u);
+    const size_t split = block.size() / 2;
+    appendFrame(wire, FrameView{.streamId = 1,
+                                .type = FRAME_TYPE::HEADERS,
+                                .flags = 0,
+                                .payload = std::string_view(block).substr(0, split)});
+    appendFrame(wire, FrameView{.streamId = 1,
+                                .type = FRAME_TYPE::CONTINUATION,
+                                .flags = FrameFlags::kEndHeaders,
+                                .payload = std::string_view(block).substr(split)});
+
+    ASSERT_TRUE(server.appendRequest(wire));
+    server.handle();
+
+    EXPECT_EQ(server.inboundStage(), handler::InboundStage::STREAMING);
+    EXPECT_EQ(server.target().toString(), "example.com:443");
+
+    // Verify SETTINGS ACK, PING ACK, and 200 HEADERS were sent
+    std::string out;
+    while (server.hasResponse())
+        out += server.takeResponse();
+    RequestBuffer outBuf;
+    ASSERT_TRUE(outBuf.append(out));
+    FrameDecoder dec;
+    bool gotSettingsAck = false;
+    bool gotPingAck = false;
+    bool gotHeaders = false;
+    while (outBuf.readableBytes() >= frame::kHeaderBytes)
+    {
+        auto f = dec.next(outBuf);
+        ASSERT_TRUE(f && f->has_value());
+        if ((**f).type == FRAME_TYPE::SETTINGS && (**f).hasFlag(FrameFlags::kAck))
+            gotSettingsAck = true;
+        if ((**f).type == FRAME_TYPE::PING && (**f).hasFlag(FrameFlags::kAck) && (**f).payload == "12345678")
+            gotPingAck = true;
+        if ((**f).type == FRAME_TYPE::HEADERS && (**f).streamId == 1)
+            gotHeaders = true;
+    }
+    EXPECT_TRUE(gotSettingsAck);
+    EXPECT_TRUE(gotPingAck);
+    EXPECT_TRUE(gotHeaders);
+
+    // Post-200 control frames: PING ACK still works, RST_STREAM transitions to ERROR
+    std::string post;
+    appendFrame(post, FrameView{.streamId = 0, .type = FRAME_TYPE::PING, .flags = 0, .payload = "abcdefgh"});
+    ASSERT_TRUE(server.appendRequest(post));
+    server.handle();
+    EXPECT_EQ(server.inboundStage(), handler::InboundStage::STREAMING);
+    std::string pingOut;
+    while (server.hasResponse())
+        pingOut += server.takeResponse();
+    EXPECT_FALSE(pingOut.empty());
+
+    std::string rst;
+    std::string rstPayload;
+    frame::appendBigEndian32(rstPayload, std::to_underlying(http2::STREAM_ERROR::CANCEL));
+    appendFrame(rst, FrameView{.streamId = 1, .type = FRAME_TYPE::RESET, .flags = 0, .payload = rstPayload});
+    ASSERT_TRUE(server.appendRequest(rst));
+    server.handle();
+    EXPECT_EQ(server.inboundStage(), handler::InboundStage::ERROR);
+}
+
+TEST(HandlerInboundHttp2, ProxyModeRejectsInvalidSettingsWithGoaway)
+{
+    HandlerInboundHttp2<> server;
+    server.setProxyMode();
+
+    std::string wire;
+    wire.append(HandlerInboundHttp2<>::kClientPreface);
+    std::string badSettings;
+    badSettings.push_back(0x00);
+    badSettings.push_back(static_cast<char>(std::to_underlying(http2::SETTINGS_ID::MAX_FRAME_SIZE)));
+    frame::appendBigEndian32(badSettings, 1000); // below 16384 minimum
+    appendFrame(wire, FrameView{.streamId = 0, .type = FRAME_TYPE::SETTINGS, .flags = 0, .payload = badSettings});
+
+    ASSERT_TRUE(server.appendRequest(wire));
+    server.handle();
+
+    EXPECT_EQ(server.inboundStage(), handler::InboundStage::ERROR);
+    std::string out;
+    while (server.hasResponse())
+        out += server.takeResponse();
+    RequestBuffer outBuf;
+    ASSERT_TRUE(outBuf.append(out));
+    FrameDecoder dec;
+    bool gotGoaway = false;
+    while (outBuf.readableBytes() >= frame::kHeaderBytes)
+    {
+        auto f = dec.next(outBuf);
+        ASSERT_TRUE(f && f->has_value());
+        if ((**f).type == FRAME_TYPE::GOAWAY)
+            gotGoaway = true;
+    }
+    EXPECT_TRUE(gotGoaway);
+}
+
+TEST(HandlerOutboundHttp2, ProxyModeHandlesControlFramesAndContinuation)
+{
+    handler::HandlerOutboundHttp2 client("user", "pass", Address::fromHostPort("example.com", 443));
+    client.handle();
+    while (client.hasResponse())
+        (void)client.takeResponse();
+
+    std::string inbound;
+    appendFrame(inbound, FrameView{.streamId = 0, .type = FRAME_TYPE::SETTINGS, .flags = 0, .payload = {}});
+    appendFrame(inbound, FrameView{.streamId = 0, .type = FRAME_TYPE::PING, .flags = 0, .payload = "87654321"});
+
+    http::Response ok;
+    ok.statusCode = 200;
+    const std::string block = HpackEncoder::encode(http::responseToHeaderBlock(ok));
+    const size_t split = block.size() > 1 ? block.size() / 2 : 1;
+    appendFrame(inbound, FrameView{.streamId = 1,
+                                   .type = FRAME_TYPE::HEADERS,
+                                   .flags = 0,
+                                   .payload = std::string_view(block).substr(0, split)});
+    appendFrame(inbound, FrameView{.streamId = 1,
+                                   .type = FRAME_TYPE::CONTINUATION,
+                                   .flags = FrameFlags::kEndHeaders,
+                                   .payload = std::string_view(block).substr(split)});
+
+    ASSERT_TRUE(client.appendRequest(inbound));
+    client.handle();
+    EXPECT_EQ(client.outboundStage(), handler::OutboundStage::STREAMING);
+
+    std::string out;
+    while (client.hasResponse())
+        out += client.takeResponse();
+    RequestBuffer outBuf;
+    ASSERT_TRUE(outBuf.append(out));
+    FrameDecoder dec;
+    bool gotSettingsAck = false;
+    bool gotPingAck = false;
+    while (outBuf.readableBytes() >= frame::kHeaderBytes)
+    {
+        auto f = dec.next(outBuf);
+        ASSERT_TRUE(f && f->has_value());
+        if ((**f).type == FRAME_TYPE::SETTINGS && (**f).hasFlag(FrameFlags::kAck))
+            gotSettingsAck = true;
+        if ((**f).type == FRAME_TYPE::PING && (**f).hasFlag(FrameFlags::kAck) && (**f).payload == "87654321")
+            gotPingAck = true;
+    }
+    EXPECT_TRUE(gotSettingsAck);
+    EXPECT_TRUE(gotPingAck);
+
+    // Post-200 GOAWAY with lastStreamId=0 should error the active proxy stream
+    std::string goaway;
+    frame::appendBigEndian32(goaway, 0);
+    frame::appendBigEndian32(goaway, 0);
+    std::string wire;
+    appendFrame(wire, FrameView{.streamId = 0, .type = FRAME_TYPE::GOAWAY, .flags = 0, .payload = goaway});
+    ASSERT_TRUE(client.appendRequest(wire));
+    client.handle();
+    EXPECT_EQ(client.outboundStage(), handler::OutboundStage::ERROR);
+}
+
+TEST(HandlerOutboundHttp2, DeliversTrailersAndNotifiesErrorsOnEof)
+{
+    handler::HandlerOutboundHttp2 client;
+    bool gotTrailers = false;
+    bool completed = false;
+    bool errored = false;
+
+    http::RequestHead req;
+    req.method = "GET";
+    req.scheme = "https";
+    req.authority = "example.com";
+    req.target = "/trail";
+
+    auto req1 = client.openRequest(req);
+    ASSERT_TRUE(req1.has_value());
+    EXPECT_TRUE(req1->request.finish());
+    req1->response.setEvents({
+        .onTrailers = [&](const std::vector<http::Header> &trailers) { gotTrailers = !trailers.empty(); },
+        .onComplete = [&] { completed = true; },
+    });
+
+    http::Response resp;
+    resp.statusCode = 200;
+    std::string inbound;
+    appendFrame(inbound, FrameView{.streamId = 1,
+                                   .type = FRAME_TYPE::HEADERS,
+                                   .flags = FrameFlags::kEndHeaders,
+                                   .payload = HpackEncoder::encode(http::responseToHeaderBlock(resp))});
+    appendFrame(inbound, FrameView{.streamId = 1,
+                                   .type = FRAME_TYPE::DATA,
+                                   .flags = 0,
+                                   .payload = "hi"});
+    std::vector<http::Header> tr{{"grpc-status", "0"}};
+    appendFrame(inbound, FrameView{.streamId = 1,
+                                   .type = FRAME_TYPE::HEADERS,
+                                   .flags = FrameFlags::kEndHeaders | FrameFlags::kEndStream,
+                                   .payload = HpackEncoder::encode(tr)});
+    ASSERT_TRUE(client.appendRequest(inbound));
+    client.handle();
+    EXPECT_TRUE(gotTrailers);
+    EXPECT_TRUE(completed);
+
+    // Second request aborted by EOF
+    auto req2 = client.openRequest(req);
+    ASSERT_TRUE(req2.has_value());
+    req2->response.setEvents({.onError = [&](const char *) { errored = true; }});
+    client.onEof();
+    EXPECT_TRUE(errored);
+}
+
+TEST(HandlerOutboundHttp2, StreamHttp2ImplementsStreamAndSupportsStreamingUpload)
+{
+    static_assert(std::derived_from<handler::HandlerOutboundHttp2::OutboundStream, mynet::Stream>);
+
+    handler::HandlerOutboundHttp2 client;
+    http::RequestHead req;
+    req.method = "POST";
+    req.scheme = "https";
+    req.authority = "example.com";
+    req.target = "/stream-upload";
+
+    auto opened = client.openRequest(req);
+    ASSERT_TRUE(opened.has_value());
+
+    constexpr uint32_t kFirstStreamId = 1;
+    auto *st = client.stream(kFirstStreamId);
+    ASSERT_NE(st, nullptr);
+    EXPECT_TRUE(st->isOpen());
+    EXPECT_EQ(st->id(), kFirstStreamId);
+
+    // HEADERS must NOT carry END_STREAM yet
+    std::string out;
+    while (client.hasResponse())
+        out += client.takeResponse();
+    ASSERT_TRUE(out.starts_with(Http2Parser::kClientPreface));
+    RequestBuffer buf;
+    ASSERT_TRUE(buf.append(out.data() + Http2Parser::kClientPreface.size(),
+                           out.size() - Http2Parser::kClientPreface.size()));
+    FrameDecoder dec;
+    auto settings = dec.next(buf);
+    auto headers = dec.next(buf);
+    ASSERT_TRUE(settings && settings->has_value());
+    ASSERT_TRUE(headers && headers->has_value());
+    EXPECT_EQ((**headers).type, FRAME_TYPE::HEADERS);
+    EXPECT_FALSE((**headers).hasFlag(FrameFlags::kEndStream));
+
+    // Upload two chunks via mynet::Stream::writeBytes and finish via closeChannel()
+    const std::string c1 = "hello ";
+    const std::string c2 = "stream";
+    auto w1 = st->writeBytes(std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(c1.data()), c1.size()));
+    ASSERT_TRUE(w1.has_value());
+    EXPECT_EQ(*w1, c1.size());
+    auto w2 = st->writeBytes(std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(c2.data()), c2.size()));
+    ASSERT_TRUE(w2.has_value());
+    EXPECT_EQ(*w2, c2.size());
+    st->closeChannel();
+
+    std::string dataWire;
+    while (client.hasResponse())
+        dataWire += client.takeResponse();
+    RequestBuffer dataBuf;
+    ASSERT_TRUE(dataBuf.append(dataWire));
+    std::string uploaded;
+    bool gotEndStream = false;
+    while (dataBuf.readableBytes() >= frame::kHeaderBytes)
+    {
+        auto f = dec.next(dataBuf);
+        ASSERT_TRUE(f && f->has_value());
+        ASSERT_EQ((**f).type, FRAME_TYPE::DATA);
+        uploaded.append((**f).payload);
+        if ((**f).hasFlag(FrameFlags::kEndStream))
+            gotEndStream = true;
+    }
+    EXPECT_EQ(uploaded, "hello stream");
+    EXPECT_TRUE(gotEndStream);
+}
+
+TEST(HandlerOutboundHttp2, EnforcesPeerMaxHeaderListSize)
+{
+    handler::HandlerOutboundHttp2 client;
+    http::RequestHead warmup;
+    warmup.method = "GET";
+    warmup.scheme = "https";
+    warmup.authority = "example.com";
+    warmup.target = "/ok";
+    const auto first = client.openRequest(warmup);
+    ASSERT_TRUE(first.has_value());
+    EXPECT_TRUE(first->request.finish());
+    while (client.hasResponse())
+    {
+        (void)client.takeResponse();
+    }
+
+    // 对端宣告较小的 MAX_HEADER_LIST_SIZE 与并发上限 1
+    std::string settings;
+    appendFrame(settings,
+                FrameView{.streamId = 0,
+                          .type = FRAME_TYPE::SETTINGS,
+                          .flags = 0,
+                          .payload = setting(http2::settings::kMaxHeaderListSizeId, 256) +
+                                     setting(http2::settings::kMaxConcurrentStreamsId, 1)});
+    ASSERT_TRUE(client.appendRequest(settings));
+    client.handle();
+    while (client.hasResponse())
+    {
+        (void)client.takeResponse();
+    }
+
+    // 先让一条小请求占用并发槽位，同时排入一条超限请求
+    http::RequestHead oversized = warmup;
+    oversized.headers.push_back({"x-big", std::string(200, 'a')});
+    bool queuedErrored = false;
+    const auto queued = client.openRequest(oversized);
+    ASSERT_TRUE(queued.has_value());
+    queued->response.setEvents({.onError = [&](const char *) { queuedErrored = true; }});
+    EXPECT_FALSE(queuedErrored);
+
+    // 结束第一条流：排队的超限请求应在本地被拒绝且不会发出 HEADERS 帧
+    http::Response ok;
+    ok.statusCode = 200;
+    std::string done;
+    appendFrame(done, FrameView{.streamId = 1,
+                                .type = FRAME_TYPE::HEADERS,
+                                .flags = FrameFlags::kEndHeaders | FrameFlags::kEndStream,
+                                .payload = HpackEncoder::encode(http::responseToHeaderBlock(ok))});
+    ASSERT_TRUE(client.appendRequest(done));
+    client.handle();
+    EXPECT_TRUE(queuedErrored);
+    EXPECT_EQ(client.activeStreams(), 0u);
+    while (client.hasResponse())
+    {
+        const std::string wire = client.takeResponse();
+        RequestBuffer buf;
+        ASSERT_TRUE(buf.append(wire));
+        FrameDecoder dec;
+        while (buf.readableBytes() >= frame::kHeaderBytes)
+        {
+            auto f = dec.next(buf);
+            ASSERT_TRUE(f && f->has_value());
+            EXPECT_NE((**f).type, FRAME_TYPE::HEADERS);
+        }
+    }
+
+    // 直接提交超限请求：应立即失败，且不影响后续正常请求
+    const auto rejected = client.openRequest(oversized);
+    EXPECT_FALSE(rejected.has_value());
+    EXPECT_EQ(client.activeStreams(), 0u);
+
+    const auto nextOk = client.openRequest(warmup);
+    EXPECT_TRUE(nextOk.has_value());
+    EXPECT_EQ(client.activeStreams(), 1u);
+}
+
+TEST(HandlerOutboundHttp2, SettingsFloodTriggersEnhanceYourCalm)
+{
+    handler::HandlerOutboundHttp2 client;
+    http::RequestHead req;
+    req.method = "GET";
+    req.scheme = "https";
+    req.authority = "example.com";
+    req.target = "/";
+    ASSERT_TRUE(client.openRequest(req).has_value());
+    while (client.hasResponse())
+    {
+        (void)client.takeResponse();
+    }
+
+    std::string flood;
+    for (int i = 0; i < 20; ++i)
+    {
+        appendFrame(flood, FrameView{.streamId = 0, .type = FRAME_TYPE::SETTINGS, .flags = 0, .payload = {}});
+    }
+    ASSERT_TRUE(client.appendRequest(flood));
+    client.handle();
+
+    std::string out;
+    while (client.hasResponse())
+    {
+        out += client.takeResponse();
+    }
+    RequestBuffer buf;
+    ASSERT_TRUE(buf.append(out));
+    FrameDecoder dec;
+    bool sawEnhanceYourCalm = false;
+    while (buf.readableBytes() >= frame::kHeaderBytes)
+    {
+        auto f = dec.next(buf);
+        ASSERT_TRUE(f && f->has_value());
+        if ((**f).type == FRAME_TYPE::GOAWAY && (**f).payload.size() >= 8)
+        {
+            const uint32_t code = frame::readBigEndian32((**f).payload.data() + 4);
+            if (code == std::to_underlying(STREAM_ERROR::ENHANCE_YOUR_CALM))
+            {
+                sawEnhanceYourCalm = true;
+            }
+        }
+    }
+    EXPECT_TRUE(sawEnhanceYourCalm);
+}
+
+TEST(HandlerOutboundHttp2, EmitsConnectionWindowUpdateWhenInitialWindowExceedsDefault)
+{
+    const mynet::MynetConfig saved = mynet::getMynetConfig();
+    mynet::MynetConfig cfg = saved;
+    cfg.http2.initialWindowSize = 131072;
+    mynet::publishMynetConfig(cfg);
+
+    handler::HandlerOutboundHttp2 client;
+    http::RequestHead req;
+    req.method = "GET";
+    req.scheme = "https";
+    req.authority = "example.com";
+    req.target = "/";
+    ASSERT_TRUE(client.openRequest(req).has_value());
+
+    std::string out;
+    while (client.hasResponse())
+    {
+        out += client.takeResponse();
+    }
+    ASSERT_TRUE(out.starts_with(Http2Parser::kClientPreface));
+    RequestBuffer buf;
+    ASSERT_TRUE(buf.append(std::string_view(out).substr(Http2Parser::kClientPreface.size())));
+    FrameDecoder dec;
+    bool advertisedWindow = false;
+    bool raisedConnWindow = false;
+    while (buf.readableBytes() >= frame::kHeaderBytes)
+    {
+        auto f = dec.next(buf);
+        ASSERT_TRUE(f && f->has_value());
+        if ((**f).type == FRAME_TYPE::SETTINGS)
+        {
+            for (size_t off = 0; off + 6 <= (**f).payload.size(); off += 6)
+            {
+                if (settingIdAt((**f).payload, off) == http2::settings::kInitialWindowSizeId)
+                {
+                    advertisedWindow = true;
+                    EXPECT_EQ(settingValueAt((**f).payload, off), 131072u);
+                }
+            }
+        }
+        else if ((**f).type == FRAME_TYPE::WINDOW_UPDATE && (**f).streamId == 0)
+        {
+            raisedConnWindow = true;
+            EXPECT_EQ(frame::readBigEndian32((**f).payload.data()), 131072u - http2::settings::kInitialWindowSize);
+        }
+    }
+    EXPECT_TRUE(advertisedWindow);
+    EXPECT_TRUE(raisedConnWindow);
+
+    mynet::publishMynetConfig(saved);
+}
+
+TEST(HandlerOutboundHttp2, ReplenishesReceiveWindowByThreshold)
+{
+    handler::HandlerOutboundHttp2 client;
+    http::RequestHead req;
+    req.method = "GET";
+    req.scheme = "https";
+    req.authority = "example.com";
+    req.target = "/download";
+    const auto opened = client.openRequest(req);
+    ASSERT_TRUE(opened.has_value());
+    while (client.hasResponse())
+    {
+        (void)client.takeResponse();
+    }
+
+    http::Response ok;
+    ok.statusCode = 200;
+    std::string inbound;
+    appendFrame(inbound, FrameView{.streamId = 1,
+                                   .type = FRAME_TYPE::HEADERS,
+                                   .flags = FrameFlags::kEndHeaders,
+                                   .payload = HpackEncoder::encode(http::responseToHeaderBlock(ok))});
+    appendFrame(inbound, FrameView{.streamId = 1, .type = FRAME_TYPE::DATA, .payload = std::string(1024, 'a')});
+    ASSERT_TRUE(client.appendRequest(inbound));
+    client.handle();
+    EXPECT_FALSE(client.hasResponse()) << "small DATA frame below threshold must not emit WINDOW_UPDATE";
+
+    // 再发 3 次 12000 字节（累计 37024 > 65535/2），触发连接级与流级阈值回补
+    std::string more;
+    for (int i = 0; i < 3; ++i)
+    {
+        appendFrame(more, FrameView{.streamId = 1, .type = FRAME_TYPE::DATA, .payload = std::string(12000, 'b')});
+    }
+    ASSERT_TRUE(client.appendRequest(more));
+    client.handle();
+
+    std::string out;
+    while (client.hasResponse())
+    {
+        out += client.takeResponse();
+    }
+    RequestBuffer buf;
+    ASSERT_TRUE(buf.append(out));
+    FrameDecoder dec;
+    uint32_t connIncrement = 0;
+    uint32_t streamIncrement = 0;
+    while (buf.readableBytes() >= frame::kHeaderBytes)
+    {
+        auto f = dec.next(buf);
+        ASSERT_TRUE(f && f->has_value());
+        ASSERT_EQ((**f).type, FRAME_TYPE::WINDOW_UPDATE);
+        const uint32_t inc = frame::readBigEndian32((**f).payload.data()) & frame::kStreamIdMask;
+        if ((**f).streamId == 0)
+        {
+            connIncrement += inc;
+        }
+        else if ((**f).streamId == 1)
+        {
+            streamIncrement += inc;
+        }
+    }
+    EXPECT_EQ(connIncrement, 37024u);
+    EXPECT_EQ(streamIncrement, 37024u);
+}
+
+TEST(HandlerOutboundHttp2, InvalidSettingsSendsGoaway)
+{
+    // 1) Server sending ENABLE_PUSH=0 is allowed (RFC 9113 §6.5.2), acknowledged with ACK
+    {
+        handler::HandlerOutboundHttp2 client;
+        http::RequestHead req;
+        req.method = "GET";
+        req.scheme = "https";
+        req.authority = "example.com";
+        req.target = "/";
+        ASSERT_TRUE(client.openRequest(req).has_value());
+        while (client.hasResponse())
+            (void)client.takeResponse();
+
+        std::string inbound;
+        appendFrame(inbound, FrameView{.streamId = 0,
+                                       .type = FRAME_TYPE::SETTINGS,
+                                       .flags = 0,
+                                       .payload = setting(std::to_underlying(SETTINGS_ID::ENABLE_PUSH), 0)});
+        ASSERT_TRUE(client.appendRequest(inbound));
+        client.handle();
+
+        std::string out;
+        while (client.hasResponse())
+            out += client.takeResponse();
+        RequestBuffer buf;
+        ASSERT_TRUE(buf.append(out));
+        FrameDecoder dec;
+        auto f = dec.next(buf);
+        ASSERT_TRUE(f && f->has_value());
+        EXPECT_EQ((**f).type, FRAME_TYPE::SETTINGS);
+        EXPECT_TRUE((**f).hasFlag(FrameFlags::kAck));
+    }
+
+    // 2) Invalid MAX_FRAME_SIZE (< 16384) must send GOAWAY(PROTOCOL_ERROR)
+    {
+        handler::HandlerOutboundHttp2 client;
+        http::RequestHead req;
+        req.method = "GET";
+        req.scheme = "https";
+        req.authority = "example.com";
+        req.target = "/";
+        ASSERT_TRUE(client.openRequest(req).has_value());
+        while (client.hasResponse())
+            (void)client.takeResponse();
+
+        std::string inbound;
+        appendFrame(inbound, FrameView{.streamId = 0,
+                                       .type = FRAME_TYPE::SETTINGS,
+                                       .flags = 0,
+                                       .payload = setting(http2::settings::kMaxFrameSizeId, 1000)});
+        ASSERT_TRUE(client.appendRequest(inbound));
+        client.handle();
+
+        std::string out;
+        while (client.hasResponse())
+            out += client.takeResponse();
+        RequestBuffer buf;
+        ASSERT_TRUE(buf.append(out));
+        FrameDecoder dec;
+        bool sawGoaway = false;
+        while (buf.readableBytes() >= frame::kHeaderBytes)
+        {
+            auto f = dec.next(buf);
+            ASSERT_TRUE(f && f->has_value());
+            if ((**f).type == FRAME_TYPE::GOAWAY && (**f).payload.size() >= 8)
+            {
+                sawGoaway = frame::readBigEndian32((**f).payload.data() + 4) ==
+                            std::to_underlying(STREAM_ERROR::PROTOCOL_ERROR);
+            }
+        }
+        EXPECT_TRUE(sawGoaway);
+        EXPECT_FALSE(client.openRequest(req).has_value());
+    }
+
+    // 3) Server sending ENABLE_PUSH=1 must send GOAWAY(PROTOCOL_ERROR)
+    {
+        handler::HandlerOutboundHttp2 client;
+        http::RequestHead req;
+        req.method = "GET";
+        req.scheme = "https";
+        req.authority = "example.com";
+        req.target = "/";
+        ASSERT_TRUE(client.openRequest(req).has_value());
+        while (client.hasResponse())
+            (void)client.takeResponse();
+
+        std::string inbound;
+        appendFrame(inbound, FrameView{.streamId = 0,
+                                       .type = FRAME_TYPE::SETTINGS,
+                                       .flags = 0,
+                                       .payload = setting(std::to_underlying(SETTINGS_ID::ENABLE_PUSH), 1)});
+        ASSERT_TRUE(client.appendRequest(inbound));
+        client.handle();
+
+        std::string out;
+        while (client.hasResponse())
+            out += client.takeResponse();
+        RequestBuffer buf;
+        ASSERT_TRUE(buf.append(out));
+        FrameDecoder dec;
+        bool sawGoaway = false;
+        while (buf.readableBytes() >= frame::kHeaderBytes)
+        {
+            auto f = dec.next(buf);
+            ASSERT_TRUE(f && f->has_value());
+            if ((**f).type == FRAME_TYPE::GOAWAY && (**f).payload.size() >= 8)
+            {
+                sawGoaway = frame::readBigEndian32((**f).payload.data() + 4) ==
+                            std::to_underlying(STREAM_ERROR::PROTOCOL_ERROR);
+            }
+        }
+        EXPECT_TRUE(sawGoaway);
+    }
+}
+
+TEST(HandlerInboundHttp2, ProxyModeHandlesMaxHeaderListSizeAndSettingsFlood)
+{
+    // 1) Settings flood in proxy mode
+    {
+        HandlerInboundHttp2<> server;
+        server.setProxyMode();
+        std::string wire;
+        wire.append(HandlerInboundHttp2<>::kClientPreface);
+        for (int i = 0; i < 20; ++i)
+        {
+            appendFrame(wire, FrameView{.streamId = 0, .type = FRAME_TYPE::SETTINGS, .flags = 0, .payload = {}});
+        }
+        ASSERT_TRUE(server.appendRequest(wire));
+        server.handle();
+        EXPECT_EQ(server.inboundStage(), handler::InboundStage::ERROR);
+
+        std::string out;
+        while (server.hasResponse())
+            out += server.takeResponse();
+        RequestBuffer outBuf;
+        ASSERT_TRUE(outBuf.append(out));
+        FrameDecoder dec;
+        bool sawEnhance = false;
+        while (outBuf.readableBytes() >= frame::kHeaderBytes)
+        {
+            auto f = dec.next(outBuf);
+            ASSERT_TRUE(f && f->has_value());
+            if ((**f).type == FRAME_TYPE::GOAWAY && (**f).payload.size() >= 8 &&
+                frame::readBigEndian32((**f).payload.data() + 4) == std::to_underlying(STREAM_ERROR::ENHANCE_YOUR_CALM))
+            {
+                sawEnhance = true;
+            }
+        }
+        EXPECT_TRUE(sawEnhance);
+    }
+
+    // 2) MAX_HEADER_LIST_SIZE in proxy mode
+    {
+        HandlerInboundHttp2<> server;
+        server.setProxyMode();
+        std::string wire;
+        wire.append(HandlerInboundHttp2<>::kClientPreface);
+        appendFrame(wire, FrameView{.streamId = 0,
+                                    .type = FRAME_TYPE::SETTINGS,
+                                    .flags = 0,
+                                    .payload = setting(http2::settings::kMaxHeaderListSizeId, 16)});
+        http::Request connectReq;
+        connectReq.method = "CONNECT";
+        connectReq.authority = "example.com:443";
+        connectReq.majorVersion = 2;
+        appendFrame(wire, FrameView{.streamId = 1,
+                                    .type = FRAME_TYPE::HEADERS,
+                                    .flags = FrameFlags::kEndHeaders,
+                                    .payload = HpackEncoder::encode(http::requestToHeaderBlock(connectReq))});
+        ASSERT_TRUE(server.appendRequest(wire));
+        server.handle();
+        EXPECT_EQ(server.inboundStage(), handler::InboundStage::ERROR);
+
+        std::string out;
+        while (server.hasResponse())
+            out += server.takeResponse();
+        RequestBuffer outBuf;
+        ASSERT_TRUE(outBuf.append(out));
+        FrameDecoder dec;
+        bool sawEnhance = false;
+        while (outBuf.readableBytes() >= frame::kHeaderBytes)
+        {
+            auto f = dec.next(outBuf);
+            ASSERT_TRUE(f && f->has_value());
+            if ((**f).type == FRAME_TYPE::GOAWAY && (**f).payload.size() >= 8 &&
+                frame::readBigEndian32((**f).payload.data() + 4) == std::to_underlying(STREAM_ERROR::ENHANCE_YOUR_CALM))
+            {
+                sawEnhance = true;
+            }
+        }
+        EXPECT_TRUE(sawEnhance);
+    }
+}
+
+TEST(HandlerOutboundHttp2, EnforcesRequestBodyMemoryLimits)
+{
+    handler::HandlerOutboundHttp2 client;
+    client.setMaxRequestBytes(100);
+
+    http::RequestHead reqHead;
+    reqHead.method = "POST";
+    reqHead.scheme = "https";
+    reqHead.authority = "example.com";
+    reqHead.target = "/upload";
+
+    // 先建立连接并把对端流初始窗口设为 0，让后续写入的请求体滞留在内存队列里
+    const auto s1 = client.openRequest(reqHead);
+    ASSERT_TRUE(s1.has_value());
+    while (client.hasResponse())
+        (void)client.takeResponse();
+    std::string zeroWin;
+    appendFrame(zeroWin, FrameView{.streamId = 0,
+                                   .type = FRAME_TYPE::SETTINGS,
+                                   .flags = 0,
+                                   .payload = setting(std::to_underlying(SETTINGS_ID::INITIAL_WINDOW_SIZE), 0)});
+    ASSERT_TRUE(client.appendRequest(zeroWin));
+    client.handle();
+    while (client.hasResponse())
+        (void)client.takeResponse();
+
+    // 单流超限被拒
+    EXPECT_EQ(s1->request.write(std::string(60, 'a')), http::WriteStatus::OK);
+    EXPECT_EQ(s1->request.write(std::string(50, 'a')), http::WriteStatus::WOULD_BLOCK);
+
+    // 连接级聚合超限被拒（60 + 50 > 100），但不超限部分（60 + 40 == 100）可写
+    const auto s2 = client.openRequest(reqHead);
+    ASSERT_TRUE(s2.has_value());
+    EXPECT_EQ(s2->request.write(std::string(50, 'b')), http::WriteStatus::WOULD_BLOCK);
+    EXPECT_EQ(s2->request.write(std::string(40, 'b')), http::WriteStatus::OK);
+
+    // 取消 s1 释放 60 字节额度后，s2 可以继续写入
+    s1->request.cancel();
+    EXPECT_EQ(s2->request.write(std::string(50, 'c')), http::WriteStatus::OK);
+}
+
+TEST(HandlerOutboundHttp2, StreamsLargeResponseWithoutRetainedBodyLimit)
+{
+    handler::HandlerOutboundHttp2 client;
+    client.setMaxRequestBytes(100);
+
+    http::RequestHead req;
+    req.method = "GET";
+    req.scheme = "https";
+    req.authority = "example.com";
+    req.target = "/data";
+
+    size_t streamedBytes = 0;
+    bool completed = false;
+    auto opened = client.openRequest(req);
+    ASSERT_TRUE(opened.has_value());
+    EXPECT_TRUE(opened->request.finish());
+    opened->response.setEvents({
+        .onBodyChunk = [&](std::string_view chunk) { streamedBytes += chunk.size(); },
+        .onComplete = [&] { completed = true; },
+    });
+    while (client.hasResponse())
+        (void)client.takeResponse();
+
+    http::Response ok;
+    ok.statusCode = 200;
+    const std::string hdr = HpackEncoder::encode(http::responseToHeaderBlock(ok));
+    std::string inbound;
+    appendFrame(inbound, FrameView{.streamId = 1, .type = FRAME_TYPE::HEADERS, .flags = FrameFlags::kEndHeaders, .payload = hdr});
+    appendFrame(inbound, FrameView{.streamId = 1, .type = FRAME_TYPE::DATA, .flags = FrameFlags::kEndStream, .payload = std::string(250, '3')});
+    ASSERT_TRUE(client.appendRequest(inbound));
+    client.handle();
+
+    EXPECT_TRUE(completed);
+    EXPECT_EQ(streamedBytes, 250u);
+    EXPECT_EQ(client.activeStreams(), 0u);
+}
+
+TEST(HandlerInboundHttp2, HpackDecoderRespectsConfiguredMaxHeaderListSize)
+{
+    const mynet::MynetConfig saved = mynet::getMynetConfig();
+    struct ConfigRestore
+    {
+        mynet::MynetConfig cfg;
+        ~ConfigRestore() { mynet::publishMynetConfig(cfg); }
+    } restore{saved};
+
+    // 1) 配置更小的上限（256 B）：超过 256 B 但远小于 64 KiB 的请求头也应被 RST_STREAM(ENHANCE_YOUR_CALM) 拒绝
+    {
+        mynet::MynetConfig cfg = saved;
+        cfg.http2.maxHeaderListSize = 256;
+        mynet::publishMynetConfig(cfg);
+
+        ProbeMux mux;
+        mux.warmUp();
+
+        http::Request req;
+        req.method = "GET";
+        req.scheme = "https";
+        req.authority = "example.com";
+        req.target = "/";
+        req.headers.push_back({"x-small-overflow", std::string(200, 'a')});
+        mux.push(makeFrame(FRAME_TYPE::HEADERS, 1, FrameFlags::kEndHeaders,
+                           HpackEncoder::encode(http::requestToHeaderBlock(req))));
+
+        const auto frames = mux.takeFrames();
+        ASSERT_FALSE(frames.empty());
+        EXPECT_EQ(frames.back().type, FRAME_TYPE::RESET);
+        EXPECT_EQ(frames.back().streamId, 1u);
+        EXPECT_EQ(frame::readBigEndian32(frames.back().payload.data()),
+                  std::to_underlying(STREAM_ERROR::ENHANCE_YOUR_CALM));
+        EXPECT_FALSE(mux.error.has_value());
+    }
+
+    // 2) 配置更大的上限（128 KiB）：超过默认 64 KiB 的请求头应正常解码打开流
+    {
+        mynet::MynetConfig cfg = saved;
+        cfg.http2.maxHeaderListSize = 128 << 10;
+        mynet::publishMynetConfig(cfg);
+
+        ProbeMux mux;
+        mux.warmUp();
+
+        http::Request req;
+        req.method = "GET";
+        req.scheme = "https";
+        req.authority = "example.com";
+        req.target = "/";
+        req.headers.push_back({"x-large-ok", std::string(70000, 'b')});
+        const std::string encoded = HpackEncoder::encode(http::requestToHeaderBlock(req));
+        std::string wire;
+        Http2Serializer<http::HTTP_MODE::REQUEST>::appendHeaderBlock(wire, 1, encoded, true,
+                                                                     frame::kDefaultMaxFrameSize);
+        ASSERT_TRUE(mux.appendRequest(wire));
+        mux.handle();
+
+        EXPECT_FALSE(mux.error.has_value());
+        ASSERT_EQ(mux.requests.size(), 1u);
+        EXPECT_EQ(mux.requests.front().headers.size(), 1u);
+    }
+}
+
+TEST(HandlerOutboundHttp2, AdvertisesMaxHeaderListSizeAndDistinguishesHpackErrors)
+{
+    const mynet::MynetConfig saved = mynet::getMynetConfig();
+    struct ConfigRestore
+    {
+        mynet::MynetConfig cfg;
+        ~ConfigRestore() { mynet::publishMynetConfig(cfg); }
+    } restore{saved};
+
+    mynet::MynetConfig cfg = saved;
+    cfg.http2.maxHeaderListSize = 256;
+    mynet::publishMynetConfig(cfg);
+
+    handler::HandlerOutboundHttp2 client;
+    http::RequestHead req;
+    req.method = "GET";
+    req.scheme = "https";
+    req.authority = "example.com";
+    req.target = "/";
+
+    bool s1Errored = false;
+    bool s2Completed = false;
+    const auto s1 = client.openRequest(req);
+    const auto s2 = client.openRequest(req);
+    ASSERT_TRUE(s1.has_value());
+    ASSERT_TRUE(s2.has_value());
+    EXPECT_TRUE(s1->request.finish());
+    EXPECT_TRUE(s2->request.finish());
+    s1->response.setEvents({.onError = [&](const char *) { s1Errored = true; }});
+    s2->response.setEvents({
+        .onHeaders = [&](const http::ResponseHead &h) { EXPECT_EQ(h.statusCode, 200); },
+        .onComplete = [&] { s2Completed = true; },
+    });
+
+    // 校验客户端 SETTINGS 宣告了配置的 MAX_HEADER_LIST_SIZE
+    std::string initOut;
+    while (client.hasResponse())
+        initOut += client.takeResponse();
+    ASSERT_TRUE(initOut.starts_with(Http2Parser::kClientPreface));
+    RequestBuffer initBuf;
+    ASSERT_TRUE(initBuf.append(std::string_view(initOut).substr(Http2Parser::kClientPreface.size())));
+    FrameDecoder dec;
+    bool advertisedLimit = false;
+    while (initBuf.readableBytes() >= frame::kHeaderBytes)
+    {
+        auto f = dec.next(initBuf);
+        ASSERT_TRUE(f && f->has_value());
+        if ((**f).type == FRAME_TYPE::SETTINGS)
+        {
+            for (size_t off = 0; off + 6 <= (**f).payload.size(); off += 6)
+            {
+                if (settingIdAt((**f).payload, off) == http2::settings::kMaxHeaderListSizeId)
+                {
+                    advertisedLimit = true;
+                    EXPECT_EQ(settingValueAt((**f).payload, off), 256u);
+                }
+            }
+        }
+    }
+    EXPECT_TRUE(advertisedLimit);
+
+    // sid1 返回超限响应头 -> 仅 RST_STREAM(ENHANCE_YOUR_CALM)，不影响 sid2
+    http::Response bigResp;
+    bigResp.statusCode = 200;
+    bigResp.headers.push_back({"x-big", std::string(300, 'c')});
+    http::Response okResp;
+    okResp.statusCode = 200;
+
+    std::string inbound;
+    appendFrame(inbound, FrameView{.streamId = 1,
+                                   .type = FRAME_TYPE::HEADERS,
+                                   .flags = FrameFlags::kEndHeaders | FrameFlags::kEndStream,
+                                   .payload = HpackEncoder::encode(http::responseToHeaderBlock(bigResp))});
+    appendFrame(inbound, FrameView{.streamId = 3,
+                                   .type = FRAME_TYPE::HEADERS,
+                                   .flags = FrameFlags::kEndHeaders | FrameFlags::kEndStream,
+                                   .payload = HpackEncoder::encode(http::responseToHeaderBlock(okResp))});
+    ASSERT_TRUE(client.appendRequest(inbound));
+    client.handle();
+
+    EXPECT_TRUE(s1Errored);
+    EXPECT_TRUE(s2Completed);
+    EXPECT_EQ(client.activeStreams(), 0u);
+
+    std::string out;
+    while (client.hasResponse())
+        out += client.takeResponse();
+    RequestBuffer outBuf;
+    ASSERT_TRUE(outBuf.append(out));
+    bool sawResetOnSid1 = false;
+    while (outBuf.readableBytes() >= frame::kHeaderBytes)
+    {
+        auto f = dec.next(outBuf);
+        ASSERT_TRUE(f && f->has_value());
+        if ((**f).type == FRAME_TYPE::RESET && (**f).streamId == 1 && (**f).payload.size() == 4)
+        {
+            sawResetOnSid1 =
+                frame::readBigEndian32((**f).payload.data()) == std::to_underlying(STREAM_ERROR::ENHANCE_YOUR_CALM);
+        }
+    }
+    EXPECT_TRUE(sawResetOnSid1);
+
+    // 真正的 HPACK 解码错误 -> 连接级 GOAWAY(COMPRESSION_ERROR)
+    const auto s3 = client.openRequest(req);
+    ASSERT_TRUE(s3.has_value());
+    while (client.hasResponse())
+        (void)client.takeResponse();
+    std::string corrupt;
+    appendFrame(corrupt, FrameView{.streamId = 5,
+                                   .type = FRAME_TYPE::HEADERS,
+                                   .flags = FrameFlags::kEndHeaders | FrameFlags::kEndStream,
+                                   .payload = std::string("\xff\xff\xff", 3)});
+    ASSERT_TRUE(client.appendRequest(corrupt));
+    client.handle();
+
+    out.clear();
+    while (client.hasResponse())
+        out += client.takeResponse();
+    RequestBuffer errBuf;
+    ASSERT_TRUE(errBuf.append(out));
+    bool sawCompressionGoaway = false;
+    while (errBuf.readableBytes() >= frame::kHeaderBytes)
+    {
+        auto f = dec.next(errBuf);
+        ASSERT_TRUE(f && f->has_value());
+        if ((**f).type == FRAME_TYPE::GOAWAY && (**f).payload.size() >= 8)
+        {
+            sawCompressionGoaway =
+                frame::readBigEndian32((**f).payload.data() + 4) == std::to_underlying(STREAM_ERROR::COMPRESSION_ERROR);
+        }
+    }
+    EXPECT_TRUE(sawCompressionGoaway);
+}
+
+TEST(HandlerOutboundHttp2, HpackDecoderAcceptsResponseHeadersAboveDefaultWhenConfigured)
+{
+    const mynet::MynetConfig saved = mynet::getMynetConfig();
+    struct ConfigRestore
+    {
+        mynet::MynetConfig cfg;
+        ~ConfigRestore() { mynet::publishMynetConfig(cfg); }
+    } restore{saved};
+
+    mynet::MynetConfig cfg = saved;
+    cfg.http2.maxHeaderListSize = 128 << 10;
+    mynet::publishMynetConfig(cfg);
+
+    handler::HandlerOutboundHttp2 client;
+    http::RequestHead req;
+    req.method = "GET";
+    req.scheme = "https";
+    req.authority = "example.com";
+    req.target = "/";
+    bool completed = false;
+    auto opened = client.openRequest(req);
+    ASSERT_TRUE(opened.has_value());
+    EXPECT_TRUE(opened->request.finish());
+    opened->response.setEvents({
+        .onHeaders =
+            [](const http::ResponseHead &r)
+        {
+            EXPECT_EQ(r.statusCode, 200);
+            ASSERT_EQ(r.headers.size(), 1u);
+            EXPECT_EQ(r.headers.front().value.size(), 70000u);
+        },
+        .onComplete = [&] { completed = true; },
+    });
+    while (client.hasResponse())
+        (void)client.takeResponse();
+
+    http::Response largeResp;
+    largeResp.statusCode = 200;
+    largeResp.headers.push_back({"x-large", std::string(70000, 'd')});
+    std::string inbound;
+    Http2Serializer<http::HTTP_MODE::RESPONSE>::appendHeaderBlock(
+        inbound, 1, HpackEncoder::encode(http::responseToHeaderBlock(largeResp)), true, frame::kDefaultMaxFrameSize);
+    ASSERT_TRUE(client.appendRequest(inbound));
+    client.handle();
+
+    EXPECT_TRUE(completed);
+    EXPECT_EQ(client.activeStreams(), 0u);
+}
+
+TEST(HandlerInboundHttp2, HeaderTableSizeFollowsLocalConfigNotPeerSettings)
+{
+    const mynet::MynetConfig saved = mynet::getMynetConfig();
+    struct ConfigRestore
+    {
+        mynet::MynetConfig cfg;
+        ~ConfigRestore() { mynet::publishMynetConfig(cfg); }
+    } restore{saved};
+
+    // 构造带 HPACK 动态表大小更新（512 字节）的首部块：
+    // 0x20 | 5-bit prefix integer(512) + :method GET (0x82) + :path / (0x84)
+    std::string blockWith512;
+    hpack::encodeInteger(blockWith512, 5, 0x20, 512);
+    blockWith512.append(kGetHeadersBlock);
+
+    // 1) 对端发 SETTINGS_HEADER_TABLE_SIZE=0 不得缩小本端 HpackDecoder 上限（本端仍允许 4096）
+    {
+        ProbeMux mux;
+        mux.warmUp();
+        mux.push(makeFrame(FRAME_TYPE::SETTINGS, 0, 0,
+                           setting(std::to_underlying(SETTINGS_ID::HEADER_TABLE_SIZE), 0)));
+        mux.takeFrames();
+
+        mux.push(makeFrame(FRAME_TYPE::HEADERS, 1, FrameFlags::kEndHeaders | FrameFlags::kEndStream, blockWith512));
+        EXPECT_FALSE(mux.error.has_value());
+        ASSERT_EQ(mux.requests.size(), 1u);
+    }
+
+    // 2) 本端配置 headerTableSize=256：应宣告 256 并拒绝 512 字节的动态表大小更新（COMPRESSION_ERROR）
+    {
+        mynet::MynetConfig cfg = saved;
+        cfg.http2.headerTableSize = 256;
+        mynet::publishMynetConfig(cfg);
+
+        ProbeMux mux;
+        mux.handle();
+        const auto initFrames = mux.takeFrames();
+        bool advertised = false;
+        for (const auto &f : initFrames)
+        {
+            if (f.type != FRAME_TYPE::SETTINGS)
+                continue;
+            for (size_t off = 0; off + 6 <= f.payload.size(); off += 6)
+            {
+                if (settingIdAt(f.payload, off) == std::to_underlying(SETTINGS_ID::HEADER_TABLE_SIZE))
+                {
+                    advertised = true;
+                    EXPECT_EQ(settingValueAt(f.payload, off), 256u);
+                }
+            }
+        }
+        EXPECT_TRUE(advertised);
+
+        ASSERT_TRUE(mux.appendRequest(ProbeMux::kClientPreface));
+        mux.handle();
+        mux.takeFrames();
+        mux.push(makeFrame(FRAME_TYPE::HEADERS, 1, FrameFlags::kEndHeaders | FrameFlags::kEndStream, blockWith512));
+        EXPECT_EQ(mux.error, STREAM_ERROR::COMPRESSION_ERROR);
+    }
+}
+
+TEST(HandlerOutboundHttp2, HeaderTableSizeFollowsLocalConfigNotPeerSettings)
+{
+    const mynet::MynetConfig saved = mynet::getMynetConfig();
+    struct ConfigRestore
+    {
+        mynet::MynetConfig cfg;
+        ~ConfigRestore() { mynet::publishMynetConfig(cfg); }
+    } restore{saved};
+
+    // 构造带 HPACK 动态表大小更新（512 字节）的响应首部块：
+    // 0x20 | 5-bit prefix integer(512) + :status 200 (0x88)
+    std::string respBlock512;
+    hpack::encodeInteger(respBlock512, 5, 0x20, 512);
+    respBlock512.push_back(static_cast<char>(0x88));
+
+    http::RequestHead req;
+    req.method = "GET";
+    req.scheme = "https";
+    req.authority = "example.com";
+    req.target = "/";
+
+    // 1) 服务端发 SETTINGS_HEADER_TABLE_SIZE=0 不得缩小客户端 HpackDecoder 上限
+    {
+        handler::HandlerOutboundHttp2 client;
+        bool completed = false;
+        auto opened = client.openRequest(req);
+        ASSERT_TRUE(opened.has_value());
+        EXPECT_TRUE(opened->request.finish());
+        opened->response.setEvents({
+            .onHeaders = [](const http::ResponseHead &r) { EXPECT_EQ(r.statusCode, 200); },
+            .onComplete = [&] { completed = true; },
+        });
+        while (client.hasResponse())
+            (void)client.takeResponse();
+
+        std::string inbound;
+        appendFrame(inbound, FrameView{.streamId = 0,
+                                       .type = FRAME_TYPE::SETTINGS,
+                                       .flags = 0,
+                                       .payload = setting(std::to_underlying(SETTINGS_ID::HEADER_TABLE_SIZE), 0)});
+        appendFrame(inbound, FrameView{.streamId = 1,
+                                       .type = FRAME_TYPE::HEADERS,
+                                       .flags = FrameFlags::kEndHeaders | FrameFlags::kEndStream,
+                                       .payload = respBlock512});
+        ASSERT_TRUE(client.appendRequest(inbound));
+        client.handle();
+        EXPECT_TRUE(completed);
+    }
+
+    // 2) 客户端配置 headerTableSize=256：应宣告 256 并以 COMPRESSION_ERROR 拒绝 512 更新
+    {
+        mynet::MynetConfig cfg = saved;
+        cfg.http2.headerTableSize = 256;
+        mynet::publishMynetConfig(cfg);
+
+        handler::HandlerOutboundHttp2 client;
+        const auto opened = client.openRequest(req);
+        ASSERT_TRUE(opened.has_value());
+
+        std::string initOut;
+        while (client.hasResponse())
+            initOut += client.takeResponse();
+        ASSERT_TRUE(initOut.starts_with(Http2Parser::kClientPreface));
+        RequestBuffer initBuf;
+        ASSERT_TRUE(initBuf.append(std::string_view(initOut).substr(Http2Parser::kClientPreface.size())));
+        FrameDecoder dec;
+        bool advertised = false;
+        while (initBuf.readableBytes() >= frame::kHeaderBytes)
+        {
+            auto f = dec.next(initBuf);
+            ASSERT_TRUE(f && f->has_value());
+            if ((**f).type == FRAME_TYPE::SETTINGS)
+            {
+                for (size_t off = 0; off + 6 <= (**f).payload.size(); off += 6)
+                {
+                    if (settingIdAt((**f).payload, off) == std::to_underlying(SETTINGS_ID::HEADER_TABLE_SIZE))
+                    {
+                        advertised = true;
+                        EXPECT_EQ(settingValueAt((**f).payload, off), 256u);
+                    }
+                }
+            }
+        }
+        EXPECT_TRUE(advertised);
+
+        std::string inbound;
+        appendFrame(inbound, FrameView{.streamId = 1,
+                                       .type = FRAME_TYPE::HEADERS,
+                                       .flags = FrameFlags::kEndHeaders | FrameFlags::kEndStream,
+                                       .payload = respBlock512});
+        ASSERT_TRUE(client.appendRequest(inbound));
+        client.handle();
+
+        std::string out;
+        while (client.hasResponse())
+            out += client.takeResponse();
+        RequestBuffer outBuf;
+        ASSERT_TRUE(outBuf.append(out));
+        bool sawCompressionGoaway = false;
+        while (outBuf.readableBytes() >= frame::kHeaderBytes)
+        {
+            auto f = dec.next(outBuf);
+            ASSERT_TRUE(f && f->has_value());
+            if ((**f).type == FRAME_TYPE::GOAWAY && (**f).payload.size() >= 8)
+            {
+                sawCompressionGoaway =
+                    frame::readBigEndian32((**f).payload.data() + 4) == std::to_underlying(STREAM_ERROR::COMPRESSION_ERROR);
+            }
+        }
+        EXPECT_TRUE(sawCompressionGoaway);
+    }
+}
+
+TEST(Http2Outbound, OpenRequestSinkBackpressureAndLifecycle)
+{
+    handler::HandlerOutboundHttp2 client;
+    client.setMaxRequestBytes(100);
+
+    http::RequestHead head;
+    head.method = "POST";
+    head.scheme = "https";
+    head.authority = "example.com";
+    head.target = "/stream-upload";
+
+    bool completed = false;
+    bool errored = false;
+    int statusCode = 0;
+    std::string responseBody;
+    auto opened = client.openRequest(head);
+    ASSERT_TRUE(opened.has_value());
+    ASSERT_TRUE(opened->request);
+    opened->response.setEvents({
+        .onHeaders = [&statusCode](const http::ResponseHead &resp) { statusCode = resp.statusCode; },
+        .onBodyChunk = [&responseBody](std::string_view chunk) { responseBody.append(chunk); },
+        .onComplete = [&completed] { completed = true; },
+        .onError = [&errored](const char *) { errored = true; },
+    });
+    while (client.hasResponse())
+        (void)client.takeResponse();
+
+    // 令对端初始窗口为 0，触发内存队列背压
+    auto setting = [](uint16_t id, uint32_t value)
+    {
+        std::string payload;
+        http2::appendSetting(payload, static_cast<http2::SETTINGS_ID>(id), value);
+        return payload;
+    };
+    std::string zeroWin;
+    appendFrame(zeroWin, FrameView{.streamId = 0,
+                                   .type = FRAME_TYPE::SETTINGS,
+                                   .flags = 0,
+                                   .payload = setting(std::to_underlying(SETTINGS_ID::INITIAL_WINDOW_SIZE), 0)});
+    ASSERT_TRUE(client.appendRequest(zeroWin));
+    client.handle();
+    while (client.hasResponse())
+        (void)client.takeResponse();
+
+    // write 返回 WOULD_BLOCK 后不应永久进入 FAILED 状态，后续较小写入应仍可成功
+    EXPECT_EQ(opened->request.write(std::string(60, 'a')), http::WriteStatus::OK);
+    EXPECT_EQ(opened->request.write(std::string(50, 'b')), http::WriteStatus::WOULD_BLOCK);
+    EXPECT_EQ(opened->request.write(std::string(40, 'c')), http::WriteStatus::OK);
+    EXPECT_TRUE(opened->request.finish());
+    EXPECT_EQ(opened->request.write("after-finish"), http::WriteStatus::CLOSED);
+
+    // 服务端返回响应头和 body 后触发 ResponseReader 事件
+    const std::string respBlock = HpackEncoder::encode(std::vector<http::Header>{{":status", "201"}});
+    std::string inbound;
+    appendFrame(inbound, FrameView{.streamId = 1,
+                                   .type = FRAME_TYPE::HEADERS,
+                                   .flags = FrameFlags::kEndHeaders,
+                                   .payload = respBlock});
+    appendFrame(inbound, FrameView{.streamId = 1,
+                                   .type = FRAME_TYPE::DATA,
+                                   .flags = FrameFlags::kEndStream,
+                                   .payload = "created"});
+    ASSERT_TRUE(client.appendRequest(inbound));
+    client.handle();
+
+    EXPECT_TRUE(completed);
+    EXPECT_FALSE(errored);
+    EXPECT_EQ(statusCode, 201);
+    EXPECT_EQ(responseBody, "created");
+
+    // 取消和 reset 之后写入返回 CLOSED，不悬空访问
+    auto second = client.openRequest(head);
+    ASSERT_TRUE(second.has_value());
+    second->request.cancel();
+    EXPECT_EQ(second->request.write("x"), http::WriteStatus::CLOSED);
+
+    auto third = client.openRequest(head);
+    ASSERT_TRUE(third.has_value());
+    client.reset();
+    EXPECT_EQ(third->request.write("y"), http::WriteStatus::CLOSED);
+}
+
+TEST(Http2Outbound, OpenRequestSinkInvalidatedOnOwnerDestroy)
+{
+    http::OutgoingRequest dangling;
+    {
+        handler::HandlerOutboundHttp2 client;
+        http::RequestHead head;
+        head.method = "POST";
+        head.scheme = "https";
+        head.authority = "example.com";
+        head.target = "/destroy";
+        auto opened = client.openRequest(head);
+        ASSERT_TRUE(opened.has_value());
+        dangling = std::move(*opened);
+        EXPECT_EQ(dangling.request.write("ok"), http::WriteStatus::OK);
+    }
+    EXPECT_EQ(dangling.request.write("after-destroy"), http::WriteStatus::CLOSED);
+    EXPECT_FALSE(dangling.request.finish());
+    dangling.request.cancel();
+    dangling.response.pause();
+    dangling.response.resume();
+    dangling.response.cancel();
+}
+
+TEST(Http2Outbound, ResponseReaderEventsPauseResumeAndCancel)
+{
+    handler::HandlerOutboundHttp2 client;
+    http::RequestHead head;
+    head.method = "POST";
+    head.scheme = "https";
+    head.authority = "example.com";
+    head.target = "/reader-stream";
+
+    auto opened = client.openRequest(head);
+    ASSERT_TRUE(opened.has_value());
+    ASSERT_TRUE(opened->request);
+    ASSERT_TRUE(opened->response);
+
+    int statusCode = 0;
+    std::string body;
+    std::vector<http::Header> trailers;
+    bool completed = false;
+    bool errored = false;
+    std::vector<std::string> order;
+    bool rePauseOnce = true;
+
+    opened->response.setEvents({
+        .onHeaders =
+            [&](const http::ResponseHead &respHead)
+        {
+            statusCode = respHead.statusCode;
+            order.emplace_back("headers");
+        },
+        .onBodyChunk =
+            [&](std::string_view chunk)
+        {
+            body.append(chunk);
+            order.emplace_back("body");
+            if (rePauseOnce)
+            {
+                rePauseOnce = false;
+                opened->response.pause();
+            }
+        },
+        .onTrailers =
+            [&](const std::vector<http::Header> &hdrs)
+        {
+            trailers = hdrs;
+            order.emplace_back("trailers");
+        },
+        .onComplete =
+            [&]
+        {
+            completed = true;
+            order.emplace_back("complete");
+        },
+        .onError = [&](const char *) { errored = true; },
+    });
+
+    EXPECT_TRUE(opened->request.finish());
+    while (client.hasResponse())
+        (void)client.takeResponse();
+
+    // 1. 先发送 headers，再暂停消费
+    const std::string respHeaders = HpackEncoder::encode(std::vector<http::Header>{{":status", "200"}});
+    const std::string respTrailers = HpackEncoder::encode(std::vector<http::Header>{{"x-checksum", "abc"}});
+    std::string inbound;
+    appendFrame(inbound, FrameView{.streamId = 1,
+                                   .type = FRAME_TYPE::HEADERS,
+                                   .flags = FrameFlags::kEndHeaders,
+                                   .payload = respHeaders});
+    ASSERT_TRUE(client.appendRequest(inbound));
+    client.handle();
+    EXPECT_EQ(statusCode, 200);
+
+    opened->response.pause();
+    EXPECT_TRUE(opened->response.isPaused());
+
+    // 2. 暂停期间到达的大块 DATA（分片满足 MAX_FRAME_SIZE，总量 > 初始窗口一半）应缓冲且暂扣 stream WINDOW_UPDATE
+    const std::string largeChunk(40000, 'm');
+    auto appendDataChunks = [&](std::string &dst, uint32_t streamId, std::string_view payload)
+    {
+        constexpr size_t kMaxFrame = 16000;
+        for (size_t off = 0; off < payload.size(); off += kMaxFrame)
+        {
+            const size_t n = std::min(kMaxFrame, payload.size() - off);
+            appendFrame(dst, FrameView{.streamId = streamId,
+                                       .type = FRAME_TYPE::DATA,
+                                       .flags = 0,
+                                       .payload = payload.substr(off, n)});
+        }
+    };
+    std::string dataInbound;
+    appendDataChunks(dataInbound, 1, largeChunk);
+    appendFrame(dataInbound, FrameView{.streamId = 1,
+                                       .type = FRAME_TYPE::HEADERS,
+                                       .flags = FrameFlags::kEndHeaders | FrameFlags::kEndStream,
+                                       .payload = respTrailers});
+    ASSERT_TRUE(client.appendRequest(dataInbound));
+    client.handle();
+
+    EXPECT_TRUE(body.empty());
+    EXPECT_TRUE(trailers.empty());
+    EXPECT_FALSE(completed);
+
+    auto hasStreamWindowUpdate = [&](uint32_t targetStreamId)
+    {
+        std::string out;
+        while (client.hasResponse())
+            out += client.takeResponse();
+        RequestBuffer buf;
+        if (!buf.append(out))
+            return false;
+        FrameDecoder dec;
+        while (buf.readableBytes() >= frame::kHeaderBytes)
+        {
+            auto f = dec.next(buf);
+            if (!f || !f->has_value())
+                break;
+            if ((**f).type == FRAME_TYPE::WINDOW_UPDATE && (**f).streamId == targetStreamId)
+                return true;
+        }
+        return false;
+    };
+    EXPECT_FALSE(hasStreamWindowUpdate(1));
+
+    // 3. 首次 resume 投递 body，并在 onBodyChunk 中重入 pause()，trailers/complete 应继续等待
+    opened->response.resume();
+    EXPECT_EQ(body, largeChunk);
+    EXPECT_TRUE(opened->response.isPaused());
+    EXPECT_TRUE(trailers.empty());
+    EXPECT_FALSE(completed);
+
+    // 4. 再次 resume 完成 trailers 和 onComplete 投递
+    opened->response.resume();
+    EXPECT_FALSE(errored);
+    ASSERT_EQ(trailers.size(), 1u);
+    EXPECT_EQ(trailers[0].name, "x-checksum");
+    EXPECT_EQ(trailers[0].value, "abc");
+    EXPECT_TRUE(completed);
+    ASSERT_EQ(order.size(), 4u);
+    EXPECT_EQ(order[0], "headers");
+    EXPECT_EQ(order[1], "body");
+    EXPECT_EQ(order[2], "trailers");
+    EXPECT_EQ(order[3], "complete");
+
+    // 5. 未结束的流在 pause 期间攒满窗口，resume 时补发 stream WINDOW_UPDATE
+    auto second = client.openRequest(head);
+    ASSERT_TRUE(second.has_value());
+    EXPECT_TRUE(second->request.finish());
+    while (client.hasResponse())
+        (void)client.takeResponse();
+
+    std::string secondInbound;
+    appendFrame(secondInbound, FrameView{.streamId = 3,
+                                         .type = FRAME_TYPE::HEADERS,
+                                         .flags = FrameFlags::kEndHeaders,
+                                         .payload = respHeaders});
+    ASSERT_TRUE(client.appendRequest(secondInbound));
+    client.handle();
+    second->response.pause();
+
+    std::string secondData;
+    appendDataChunks(secondData, 3, largeChunk);
+    ASSERT_TRUE(client.appendRequest(secondData));
+    client.handle();
+    EXPECT_FALSE(hasStreamWindowUpdate(3));
+
+    second->response.resume();
+    EXPECT_TRUE(hasStreamWindowUpdate(3));
+
+    // 6. cancel() 发送 RST_STREAM 并使 request/response 均失效
+    second->response.cancel();
+    EXPECT_EQ(second->request.write("after-cancel"), http::WriteStatus::CLOSED);
+    EXPECT_EQ(client.activeStreams(), 0u);
+}
+
+TEST(HandlerInboundHttp2, RequestReaderStreamsDataTrailersAndPauseResume)
+{
+    http::RequestHead receivedHead;
+    std::string receivedBody;
+    std::vector<http::Header> receivedTrailers;
+    bool completed = false;
+    bool rePauseOnce = true;
+    http::RequestReader savedReader;
+    http::ResponseSink savedResponse;
+    std::vector<std::string> order;
+
+    HandlerInboundHttp2<> server(
+        [&](http::IncomingRequest req)
+        {
+            receivedHead = req.head;
+            savedReader = req.body;
+            savedResponse = req.response;
+            order.emplace_back("headers");
+            req.body.setEvents({
+                .onBodyChunk =
+                    [&](std::string_view chunk)
+                {
+                    receivedBody.append(chunk);
+                    order.emplace_back("body");
+                    if (rePauseOnce)
+                    {
+                        rePauseOnce = false;
+                        savedReader.pause();
+                    }
+                },
+                .onTrailers =
+                    [&](const std::vector<http::Header> &hdrs)
+                {
+                    receivedTrailers = hdrs;
+                    order.emplace_back("trailers");
+                },
+                .onComplete =
+                    [&]
+                {
+                    completed = true;
+                    order.emplace_back("complete");
+                    http::ResponseHead resp;
+                    resp.statusCode = 200;
+                    EXPECT_TRUE(savedResponse.begin(std::move(resp)));
+                    EXPECT_EQ(savedResponse.write(receivedBody), http::WriteStatus::OK);
+                    EXPECT_TRUE(savedResponse.finish());
+                },
+            });
+        });
+
+    std::string wire(HandlerInboundHttp2<>::kClientPreface);
+    const std::string reqHdr = HpackEncoder::encode(std::vector<http::Header>{
+        {":method", "POST"},
+        {":scheme", "https"},
+        {":authority", "example.com"},
+        {":path", "/upload"},
+    });
+    appendFrame(wire, FrameView{.streamId = 1, .type = FRAME_TYPE::HEADERS, .flags = FrameFlags::kEndHeaders, .payload = reqHdr});
+    ASSERT_TRUE(server.appendRequest(wire));
+    server.handle();
+
+    // HEADERS 到达时即派发 IncomingRequest，不等待 END_STREAM
+    EXPECT_EQ(receivedHead.method, "POST");
+    EXPECT_EQ(receivedHead.target, "/upload");
+    EXPECT_FALSE(completed);
+    while (server.hasResponse())
+        (void)server.takeResponse();
+
+    // pause 后发大块 DATA（超过窗口一半）和 trailers，应缓冲且暂扣 stream WINDOW_UPDATE
+    savedReader.pause();
+    EXPECT_TRUE(savedReader.isPaused());
+    const std::string payload(40000, 'r');
+    std::string dataWire;
+    constexpr size_t kMaxFrame = 16000;
+    for (size_t off = 0; off < payload.size(); off += kMaxFrame)
+    {
+        const size_t n = std::min(kMaxFrame, payload.size() - off);
+        appendFrame(dataWire, FrameView{.streamId = 1, .type = FRAME_TYPE::DATA, .flags = 0, .payload = std::string_view(payload).substr(off, n)});
+    }
+    const std::string trHdr = HpackEncoder::encode(std::vector<http::Header>{{"x-end", "1"}});
+    appendFrame(dataWire, FrameView{.streamId = 1, .type = FRAME_TYPE::HEADERS, .flags = FrameFlags::kEndHeaders | FrameFlags::kEndStream, .payload = trHdr});
+    ASSERT_TRUE(server.appendRequest(dataWire));
+    server.handle();
+
+    EXPECT_TRUE(receivedBody.empty());
+    EXPECT_TRUE(receivedTrailers.empty());
+    EXPECT_FALSE(completed);
+    while (server.hasResponse())
+    {
+        const std::string out = server.takeResponse();
+        RequestBuffer buf;
+        ASSERT_TRUE(buf.append(out));
+        FrameDecoder dec;
+        while (buf.readableBytes() >= frame::kHeaderBytes)
+        {
+            auto f = dec.next(buf);
+            ASSERT_TRUE(f && f->has_value());
+            EXPECT_FALSE((**f).type == FRAME_TYPE::WINDOW_UPDATE && (**f).streamId == 1);
+        }
+    }
+
+    // 首次 resume 消费 body，回调内重入 pause，trailers/complete 继续等待
+    savedReader.resume();
+    EXPECT_EQ(receivedBody, payload);
+    EXPECT_TRUE(savedReader.isPaused());
+    EXPECT_TRUE(receivedTrailers.empty());
+    EXPECT_FALSE(completed);
+
+    // 再次 resume 完成 trailers + onComplete 并回显响应
+    savedReader.resume();
+    EXPECT_TRUE(completed);
+    ASSERT_EQ(receivedTrailers.size(), 1u);
+    EXPECT_EQ(receivedTrailers[0].name, "x-end");
+    EXPECT_EQ(receivedTrailers[0].value, "1");
+    ASSERT_EQ(order.size(), 4u);
+    EXPECT_EQ(order[0], "headers");
+    EXPECT_EQ(order[1], "body");
+    EXPECT_EQ(order[2], "trailers");
+    EXPECT_EQ(order[3], "complete");
+}
+
+TEST(HandlerInboundHttp2, BuffersBodyTrailersAndEndStreamBeforeQueuedSetEvents)
+{
+    std::vector<std::function<void()>> queued;
+    bool inLoopThread = false;
+    std::vector<std::string> order;
+    std::string receivedBody;
+    std::vector<http::Header> receivedTrailers;
+    bool completed = false;
+    http::ResponseSink savedSink;
+
+    HandlerInboundHttp2<> server(
+        [&](http::IncomingRequest request)
+        {
+            order.push_back("headers");
+            savedSink = request.response;
+            request.body.setEvents({
+                .onBodyChunk = [&](std::string_view chunk)
+                {
+                    order.push_back("body");
+                    receivedBody.append(chunk);
+                },
+                .onTrailers = [&](const std::vector<http::Header> &trailers)
+                {
+                    order.push_back("trailers");
+                    receivedTrailers = trailers;
+                },
+                .onComplete = [&]
+                {
+                    order.push_back("complete");
+                    completed = true;
+                },
+            });
+        });
+    server.setLoopScheduler([&](std::function<void()> task) { queued.push_back(std::move(task)); }, [] {},
+                            [&]() { return inLoopThread; });
+
+    std::string wire(HandlerInboundHttp2<>::kClientPreface);
+    const std::string reqHdr = HpackEncoder::encode(std::vector<http::Header>{
+        {":method", "POST"},
+        {":scheme", "https"},
+        {":authority", "example.com"},
+        {":path", "/queued"},
+    });
+    const std::string trHdr = HpackEncoder::encode(std::vector<http::Header>{{"x-queued", "1"}});
+    appendFrame(wire, FrameView{.streamId = 1, .type = FRAME_TYPE::HEADERS, .flags = FrameFlags::kEndHeaders, .payload = reqHdr});
+    appendFrame(wire, FrameView{.streamId = 1, .type = FRAME_TYPE::DATA, .flags = 0, .payload = "hello "});
+    appendFrame(wire, FrameView{.streamId = 1, .type = FRAME_TYPE::DATA, .flags = 0, .payload = "world"});
+    appendFrame(wire, FrameView{.streamId = 1, .type = FRAME_TYPE::HEADERS, .flags = FrameFlags::kEndHeaders | FrameFlags::kEndStream, .payload = trHdr});
+    ASSERT_TRUE(server.appendRequest(wire));
+    server.handle();
+
+    // setEvents 仍在队列中时，DATA/trailers/END_STREAM 应已缓冲而非丢弃
+    EXPECT_FALSE(queued.empty());
+    EXPECT_TRUE(receivedBody.empty());
+    EXPECT_TRUE(receivedTrailers.empty());
+    EXPECT_FALSE(completed);
+
+    // 排空队列后，事件按顺序完整回放
+    while (!queued.empty())
+    {
+        auto task = std::move(queued.front());
+        queued.erase(queued.begin());
+        task();
+    }
+    EXPECT_EQ(receivedBody, "hello world");
+    ASSERT_EQ(receivedTrailers.size(), 1u);
+    EXPECT_EQ(receivedTrailers[0].name, "x-queued");
+    EXPECT_EQ(receivedTrailers[0].value, "1");
+    EXPECT_TRUE(completed);
+    ASSERT_EQ(order.size(), 4u);
+    EXPECT_EQ(order[0], "headers");
+    EXPECT_EQ(order[1], "body");
+    EXPECT_EQ(order[2], "trailers");
+    EXPECT_EQ(order[3], "complete");
+
+    // 完成后发送响应可正常关闭流
+    inLoopThread = true;
+    http::ResponseHead resp;
+    resp.statusCode = 200;
+    EXPECT_TRUE(savedSink.begin(std::move(resp)));
+    EXPECT_TRUE(savedSink.finish());
+    while (!queued.empty())
+    {
+        auto task = std::move(queued.front());
+        queued.erase(queued.begin());
+        task();
+    }
+    EXPECT_EQ(server.openStreams(), 0u);
+}
+
+TEST(HandlerInboundHttp2, IgnoringRequestBodyOnGetStillClosesStream)
+{
+    HandlerInboundHttp2<> server(
+        [](http::IncomingRequest request)
+        {
+            http::ResponseHead resp;
+            resp.statusCode = 200;
+            (void)request.response.begin(std::move(resp));
+            (void)request.response.finish();
+        });
+
+    std::string wire(HandlerInboundHttp2<>::kClientPreface);
+    const std::string reqHdr = HpackEncoder::encode(std::vector<http::Header>{
+        {":method", "GET"},
+        {":scheme", "https"},
+        {":authority", "example.com"},
+        {":path", "/models"},
+    });
+    appendFrame(wire, FrameView{.streamId = 1, .type = FRAME_TYPE::HEADERS, .flags = FrameFlags::kEndHeaders | FrameFlags::kEndStream, .payload = reqHdr});
+    ASSERT_TRUE(server.appendRequest(wire));
+    server.handle();
+
+    EXPECT_EQ(server.openStreams(), 0u);
+}
+
+TEST(Http2Outbound, LoopThreadDirectWriteAndQueuedResponseReaderBuffering)
+{
+    std::vector<std::function<void()>> queued;
+    bool inLoopThread = true;
+
+    handler::HandlerOutboundHttp2 client;
+    client.setMaxRequestBytes(64);
+    client.setLoopScheduler([&](std::function<void()> task) { queued.push_back(std::move(task)); }, [] {},
+                            [&]() { return inLoopThread; });
+
+    http::RequestHead head;
+    head.method = "POST";
+    head.scheme = "https";
+    head.authority = "example.com";
+    head.target = "/loop-and-queued";
+
+    auto opened = client.openRequest(head);
+    ASSERT_TRUE(opened.has_value());
+    while (client.hasResponse())
+        (void)client.takeResponse();
+
+    // 在 loop 线程内即使设置了 postTask，write() 也应同步返回真实的 WOULD_BLOCK
+    EXPECT_EQ(opened->request.write(std::string(80, 'x')), http::WriteStatus::WOULD_BLOCK);
+    EXPECT_TRUE(queued.empty());
+
+    // 切到非 loop 线程模拟异步注册 ResponseReader
+    inLoopThread = false;
+    std::vector<std::string> order;
+    int statusCode = 0;
+    std::string responseBody;
+    std::vector<http::Header> responseTrailers;
+    bool completed = false;
+    opened->response.setEvents({
+        .onHeaders = [&](const http::ResponseHead &resp)
+        {
+            order.push_back("headers");
+            statusCode = resp.statusCode;
+        },
+        .onBodyChunk = [&](std::string_view chunk)
+        {
+            order.push_back("body");
+            responseBody.append(chunk);
+        },
+        .onTrailers = [&](const std::vector<http::Header> &trailers)
+        {
+            order.push_back("trailers");
+            responseTrailers = trailers;
+        },
+        .onComplete = [&]
+        {
+            order.push_back("complete");
+            completed = true;
+        },
+    });
+    ASSERT_EQ(queued.size(), 1u);
+
+    // setEvents 尚未执行时响应 HEADERS/DATA/trailers/END_STREAM 到达
+    const std::string respHdr = HpackEncoder::encode(std::vector<http::Header>{{":status", "200"}});
+    const std::string trHdr = HpackEncoder::encode(std::vector<http::Header>{{"x-resp-end", "yes"}});
+    std::string inbound;
+    appendFrame(inbound, FrameView{.streamId = 1, .type = FRAME_TYPE::HEADERS, .flags = FrameFlags::kEndHeaders, .payload = respHdr});
+    appendFrame(inbound, FrameView{.streamId = 1, .type = FRAME_TYPE::DATA, .flags = 0, .payload = "abc"});
+    appendFrame(inbound, FrameView{.streamId = 1, .type = FRAME_TYPE::HEADERS, .flags = FrameFlags::kEndHeaders | FrameFlags::kEndStream, .payload = trHdr});
+    ASSERT_TRUE(client.appendRequest(inbound));
+    client.handle();
+
+    EXPECT_FALSE(completed);
+    EXPECT_EQ(statusCode, 0);
+    EXPECT_TRUE(responseBody.empty());
+
+    // 排空队列后，响应事件完整按序回放并清理流
+    while (!queued.empty())
+    {
+        auto task = std::move(queued.front());
+        queued.erase(queued.begin());
+        task();
+    }
+    EXPECT_TRUE(completed);
+    EXPECT_EQ(statusCode, 200);
+    EXPECT_EQ(responseBody, "abc");
+    ASSERT_EQ(responseTrailers.size(), 1u);
+    EXPECT_EQ(responseTrailers[0].name, "x-resp-end");
+    EXPECT_EQ(responseTrailers[0].value, "yes");
+    ASSERT_EQ(order.size(), 4u);
+    EXPECT_EQ(order[0], "headers");
+    EXPECT_EQ(order[1], "body");
+    EXPECT_EQ(order[2], "trailers");
+    EXPECT_EQ(order[3], "complete");
+    EXPECT_EQ(client.activeStreams(), 0u);
+}
+
+TEST(HandlerInboundHttp2, ResponseSinkWriteReportsWouldBlockWithoutClosingStream)
+{
+    http::ResponseSink sink;
+    HandlerInboundHttp2<> server(
+        [&](http::IncomingRequest request) { sink = std::move(request.response); });
+
+    std::string wire(HandlerInboundHttp2<>::kClientPreface);
+    auto setting = [](uint16_t id, uint32_t value)
+    {
+        std::string payload;
+        http2::appendSetting(payload, static_cast<http2::SETTINGS_ID>(id), value);
+        return payload;
+    };
+    appendFrame(wire, FrameView{.streamId = 0,
+                                .type = FRAME_TYPE::SETTINGS,
+                                .flags = 0,
+                                .payload = setting(std::to_underlying(SETTINGS_ID::INITIAL_WINDOW_SIZE), 0)});
+    const std::string reqHdr = HpackEncoder::encode(std::vector<http::Header>{
+        {":method", "GET"},
+        {":scheme", "https"},
+        {":authority", "example.com"},
+        {":path", "/backpressure"},
+    });
+    appendFrame(wire, FrameView{.streamId = 1,
+                                .type = FRAME_TYPE::HEADERS,
+                                .flags = FrameFlags::kEndHeaders | FrameFlags::kEndStream,
+                                .payload = reqHdr});
+    ASSERT_TRUE(server.appendRequest(wire));
+    server.handle();
+
+    http::ResponseHead head;
+    head.statusCode = 200;
+    ASSERT_TRUE(sink.begin(std::move(head)));
+    while (server.hasResponse())
+        (void)server.takeResponse();
+
+    // 窗口为 0 时响应块滞留在 per-stream 队列中，填满后应返回 WOULD_BLOCK 且不关流
+    bool sawWouldBlock = false;
+    for (int i = 0; i < 4096; ++i)
+    {
+        const auto st = sink.write("x");
+        if (st == http::WriteStatus::WOULD_BLOCK)
+        {
+            sawWouldBlock = true;
+            break;
+        }
+        ASSERT_EQ(st, http::WriteStatus::OK);
+    }
+    EXPECT_TRUE(sawWouldBlock);
+    EXPECT_EQ(server.openStreams(), 1u);
+
+    // 释放窗口后可继续写入并正常完成
+    std::string winUpdate;
+    std::string inc;
+    frame::appendBigEndian32(inc, 1024 * 1024);
+    appendFrame(winUpdate, FrameView{.streamId = 0, .type = FRAME_TYPE::WINDOW_UPDATE, .flags = 0, .payload = inc});
+    appendFrame(winUpdate, FrameView{.streamId = 1, .type = FRAME_TYPE::WINDOW_UPDATE, .flags = 0, .payload = inc});
+    ASSERT_TRUE(server.appendRequest(winUpdate));
+    server.handle();
+    EXPECT_EQ(sink.write("recovered"), http::WriteStatus::OK);
+    EXPECT_TRUE(sink.finish());
+    EXPECT_EQ(sink.write("after-finish"), http::WriteStatus::CLOSED);
 }

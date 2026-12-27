@@ -6,7 +6,7 @@
 namespace mynet::handler
 {
 
-class HandlerInboundSsh : public HandlerInbound
+class HandlerInboundSsh : public Handler
     {
     private:
         std::string username_{};
@@ -17,7 +17,7 @@ class HandlerInboundSsh : public HandlerInbound
 
         void reset() noexcept override
         {
-            HandlerInbound::reset();
+            Handler::reset();
             bannerDone_ = false;
         }
 

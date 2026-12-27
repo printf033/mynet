@@ -11,20 +11,21 @@ namespace mynet::handler
      *
      * 初始即处于 STREAMING 状态，建连后可直接通过 Linux splice 桥接入站。
      */
-    class HandlerOutboundDirect : public HandlerOutbound
+    class HandlerOutboundDirect : public Handler
     {
     public:
         HandlerOutboundDirect() noexcept { setStage(OutboundStage::STREAMING); }
+        [[nodiscard]] inline OutboundStage stage() const noexcept { return outboundStage(); }
 
         explicit HandlerOutboundDirect(const Address &target) noexcept
-            : HandlerOutbound(target)
+            : Handler(target)
         {
             setStage(OutboundStage::STREAMING);
         }
 
         void reset() noexcept override
         {
-            HandlerOutbound::reset();
+            Handler::reset();
             setStage(OutboundStage::STREAMING);
         }
 

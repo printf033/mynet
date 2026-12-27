@@ -6,7 +6,7 @@
 namespace mynet::handler
 {
 
-class HandlerOutboundWireGuard : public HandlerOutbound
+class HandlerOutboundWireGuard : public Handler
     {
     private:
         std::string privateKey_{};
@@ -21,7 +21,7 @@ class HandlerOutboundWireGuard : public HandlerOutbound
 
         void onConnect(int fd) noexcept override
         {
-            HandlerOutbound::onConnect(fd);
+            Handler::onConnect(fd);
             setStage(OutboundStage::STREAMING);
         }
 

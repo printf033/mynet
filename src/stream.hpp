@@ -1,11 +1,12 @@
 #pragma once
 
 /**
- * @file streamChannel.hpp
- * @brief 流式通道抽象接口 (IStreamChannel) 与 POSIX Socket 实现 (SocketStreamChannel)
+ * @file stream.hpp
+ * @brief 统一逻辑流基类 (Stream) 与 POSIX Socket 实现 (SocketStream)
  *
- * 将数据平面的读取/写入能力从内核 `int fd` 解耦，使得 Socket、TLS 内存流、WebSocket 流、
- * HTTP/2 逻辑流与 HTTP/3 QUIC 流都能通过同一套接口交由 Connection 与 Forwarder 桥接与中继。
+ * 将数据平面的读取/写入能力从内核 `int fd` 与物理 `Connection` 解耦，使得 Socket、
+ * TLS 内存流、WebSocket 流、HTTP/2 逻辑流与 HTTP/3 QUIC 流都能继承同一套基类，
+ * 交由业务处理器与 Forwarder 桥接与中继。
  */
 
 #include "error.hpp"
@@ -21,10 +22,10 @@
 namespace mynet
 {
 
-    class IStreamChannel
+    class Stream
     {
     public:
-        virtual ~IStreamChannel() noexcept = default;
+        virtual ~Stream() noexcept = default;
 
         [[nodiscard]] virtual int fd() const noexcept { return -1; }
         [[nodiscard]] virtual bool isOpen() const noexcept = 0;
@@ -37,9 +38,9 @@ namespace mynet
     };
 
     /**
-     * @brief 基于 POSIX 非阻塞描述符的 IStreamChannel 实现
+     * @brief 基于 POSIX 非阻塞描述符的 Stream 实现
      */
-    class SocketStreamChannel final : public IStreamChannel
+    class SocketStream final : public Stream
     {
     private:
         int fd_{-1};
@@ -47,14 +48,14 @@ namespace mynet
         bool closed_{false};
 
     public:
-        explicit SocketStreamChannel(int fd = -1, bool ownsFd = false) noexcept
+        explicit SocketStream(int fd = -1, bool ownsFd = false) noexcept
             : fd_(fd),
               ownsFd_(ownsFd),
               closed_(fd < 0)
         {
         }
 
-        ~SocketStreamChannel() noexcept override
+        ~SocketStream() noexcept override
         {
             if (ownsFd_ && fd_ >= 0)
             {

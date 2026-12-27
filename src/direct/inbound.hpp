@@ -9,7 +9,7 @@ namespace mynet::handler
 /**
      * @brief 广义代理协议：直连入站直通处理器 (Direct Inbound Proxy Handler)
      */
-    class HandlerInboundDirect : public HandlerInbound
+    class HandlerInboundDirect : public Handler
     {
     public:
         using DirectRequestCallback = std::function<void(const Address &target)>;
@@ -37,11 +37,11 @@ namespace mynet::handler
         void setTarget(const Address &target) { targetAddress_ = target; }
         void setOnDirectRequest(DirectRequestCallback cb) noexcept { directCallback_ = std::move(cb); }
         void setOnRequest(DirectRequestCallback cb) noexcept { directCallback_ = std::move(cb); }
-        using HandlerInbound::setOnRequest;
+        using Handler::setOnRequest;
 
         void reset() noexcept override
         {
-            HandlerInbound::reset();
+            Handler::reset();
             setStage(InboundStage::STREAMING);
             triggered_ = false;
         }

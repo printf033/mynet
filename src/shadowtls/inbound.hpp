@@ -9,7 +9,7 @@ namespace mynet::handler
 /**
      * @brief ShadowTLS 服务端入站处理器
      */
-    class HandlerInboundShadowTls : public HandlerInbound
+    class HandlerInboundShadowTls : public Handler
     {
     public:
         using ShadowTlsRequestCallback = std::function<void(bool authenticated, const Address &target)>;
@@ -60,7 +60,7 @@ namespace mynet::handler
 
         void reset() noexcept override
         {
-            HandlerInbound::reset();
+            Handler::reset();
             shadowTlsStage_ = ShadowTlsStage::INSPECT_CLIENT_HELLO;
             clientAuthenticated_ = false;
             sni_.clear();

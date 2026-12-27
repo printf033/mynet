@@ -14,9 +14,10 @@
 
 #include "../quic/quic.hpp"
 #include "../quic/varint.hpp"
+#include "../connection.hpp"
 #include "../streamTable.hpp"
-#include "http/common.hpp"
-#include "connection.hpp"
+#include "http/message.hpp"
+#include "control.hpp"
 #include "frame.hpp"
 #include "objectPool.hpp"
 #include "qpack.hpp"
@@ -72,6 +73,7 @@ namespace mynet
             std::atomic<Handler *> owner{nullptr};
             std::atomic<bool> active{true};
             std::function<void(std::function<void()>)> postTask{};
+            std::function<bool()> isInLoopThread{};
             sockaddr_in peer{};
             ConnectionId dcid{};
             uint64_t streamId{0};
@@ -102,6 +104,12 @@ namespace mynet
             std::string pendingResponse{};
             uint64_t pendingOffset = 0;
             bool pendingFin = false;
+            http::MessageEvents<http::RequestHead> requestEvents{};
+            std::string requestRxBuffer{};
+            bool requestEventsRegistered{false};
+            bool requestPaused{false};
+            bool requestPendingEndStream{false};
+            bool requestCompleted{false};
             std::shared_ptr<ResponseContext> responseContext{};
 
             StreamSlot() noexcept = default;
@@ -112,6 +120,12 @@ namespace mynet
 
             void reset() noexcept
             {
+                requestEvents = {};
+                requestRxBuffer.clear();
+                requestEventsRegistered = false;
+                requestPaused = false;
+                requestPendingEndStream = false;
+                requestCompleted = false;
                 if (responseContext)
                 {
                     responseContext->active.store(false, std::memory_order_release);
@@ -448,18 +462,24 @@ namespace mynet
             }
 
             /**
-             * @brief Handle a complete request using the shared asynchronous response contract.
+             * @brief Handle an inbound HTTP/3 request using the unified IncomingRequest abstraction.
              */
-            virtual void onHttpRequestStream([[maybe_unused]] uint64_t streamId, http::Request request,
-                                             http::ResponseSink response)
+            virtual void onHttpRequestStream([[maybe_unused]] uint64_t streamId, http::IncomingRequest request)
             {
-                http::ResponseHead head;
-                head.headers.push_back({"server", "mynet-http3"});
-                head.headers.push_back({"content-type", "text/plain; charset=utf-8"});
-                (void)response.begin(std::move(head));
-                std::string body = request.body.empty() ? "Hello from mynet HTTP/3!" : std::move(request.body);
-                (void)response.write(std::move(body));
-                (void)response.finish();
+                http::collectRequestBody(request.body,
+                                         [response = std::move(request.response)](std::string body) mutable
+                                         {
+                                             http::ResponseHead head;
+                                             head.headers.push_back({"server", "mynet-http3"});
+                                             head.headers.push_back({"content-type", "text/plain; charset=utf-8"});
+                                             (void)response.begin(std::move(head));
+                                             if (body.empty())
+                                             {
+                                                 body = "Hello from mynet HTTP/3!";
+                                             }
+                                             (void)response.write(std::move(body));
+                                             (void)response.finish();
+                                         });
             }
 
             /**
@@ -610,87 +630,156 @@ namespace mynet
             }
 
         private:
+            struct RequestReaderTraits
+            {
+                static void setEvents(HandlerHttp3 &owner, ResponseContext &context,
+                                      http::MessageEvents<http::RequestHead> events)
+                {
+                    owner.setRequestReaderEvents(context, std::move(events));
+                }
+                static void pause(HandlerHttp3 &owner, ResponseContext &context) { owner.pauseRequest(context); }
+                static void resume(HandlerHttp3 &owner, ResponseContext &context) { owner.resumeRequest(context); }
+                static void cancel(HandlerHttp3 &owner, ResponseContext &context) { owner.cancelResponse(context); }
+            };
+
+            void setRequestReaderEvents(ResponseContext &context, http::MessageEvents<http::RequestHead> events)
+            {
+                if (!responseContextActive(context))
+                {
+                    return;
+                }
+                QuicSession *session = findSession(context);
+                if (StreamSlotType *slot = session == nullptr ? nullptr : session->streamTable.find(context.streamId);
+                    slot != nullptr && !slot->requestCompleted)
+                {
+                    slot->requestEvents = std::move(events);
+                    slot->requestEventsRegistered = true;
+                    if (!slot->requestPaused)
+                    {
+                        flushPendingRequestEvents(context, *slot);
+                    }
+                }
+            }
+
+            void pauseRequest(ResponseContext &context)
+            {
+                if (!responseContextActive(context))
+                {
+                    return;
+                }
+                QuicSession *session = findSession(context);
+                if (StreamSlotType *slot = session == nullptr ? nullptr : session->streamTable.find(context.streamId);
+                    slot != nullptr)
+                {
+                    slot->requestPaused = true;
+                }
+            }
+
+            void resumeRequest(ResponseContext &context)
+            {
+                if (!responseContextActive(context))
+                {
+                    return;
+                }
+                QuicSession *session = findSession(context);
+                StreamSlotType *slot = session == nullptr ? nullptr : session->streamTable.find(context.streamId);
+                if (slot == nullptr)
+                {
+                    return;
+                }
+                slot->requestPaused = false;
+                flushPendingRequestEvents(context, *slot);
+            }
+
+            void flushPendingRequestEvents(ResponseContext &context, StreamSlotType &slot)
+            {
+                if (!responseContextActive(context) || slot.requestPaused)
+                {
+                    return;
+                }
+                if (!slot.requestRxBuffer.empty())
+                {
+                    std::string buffered = std::move(slot.requestRxBuffer);
+                    slot.requestRxBuffer.clear();
+                    auto onBody = slot.requestEvents.onBodyChunk;
+                    if (onBody)
+                    {
+                        onBody(buffered);
+                        if (!responseContextActive(context) || slot.requestPaused)
+                        {
+                            return;
+                        }
+                    }
+                }
+                if (slot.requestPendingEndStream && !slot.requestCompleted)
+                {
+                    slot.requestPendingEndStream = false;
+                    slot.requestCompleted = true;
+                    auto onComplete = slot.requestEvents.onComplete;
+                    slot.requestEvents = {};
+                    if (onComplete)
+                    {
+                        onComplete();
+                    }
+                }
+            }
+
             void startRequestResponse(const sockaddr_in &peer, QuicSession &session, uint64_t streamId,
                                       StreamSlotType &slot, bool direct, http::Request request)
             {
+                std::string initialBody = std::move(request.body);
+                http::RequestHead head = http::requestHeadFromRequest(request);
                 auto context = std::make_shared<ResponseContext>();
                 context->owner.store(this, std::memory_order_release);
                 context->postTask = loopSchedulerPost();
+                context->isInLoopThread = loopSchedulerInThread();
                 context->peer = peer;
                 context->dcid = session.dcid;
                 context->streamId = streamId;
                 context->direct = direct;
                 slot.responseContext = context;
-                const std::weak_ptr<ResponseContext> weakContext = context;
-                http::ResponseSink sink(
-                    [weakContext](http::ResponseHead head) mutable {
-                        return dispatchResponse(
-                            weakContext, [head = std::move(head)](HandlerHttp3 &owner, ResponseContext &active) mutable {
-                                owner.beginResponse(active, std::move(head));
-                            });
-                    },
-                    [weakContext](std::string chunk) mutable {
-                        return dispatchResponse(
-                            weakContext, [chunk = std::move(chunk)](HandlerHttp3 &owner, ResponseContext &active) mutable {
-                                owner.writeResponse(active, std::move(chunk));
-                            });
-                    },
-                    [weakContext] {
-                        return dispatchResponse(
-                            weakContext, [](HandlerHttp3 &owner, ResponseContext &active) {
-                                owner.finishResponse(active);
-                            });
-                    },
-                    [weakContext](std::string reason) mutable {
-                        (void)dispatchResponse(
-                            weakContext, [reason = std::move(reason)](HandlerHttp3 &owner,
-                                                                      ResponseContext &active) mutable {
-                                owner.failResponse(active, std::move(reason));
-                            });
-                    },
-                    [weakContext] {
-                        (void)dispatchResponse(
-                            weakContext, [](HandlerHttp3 &owner, ResponseContext &active) {
-                                owner.cancelResponse(active);
-                            });
-                    });
-                onHttpRequestStream(streamId, std::move(request), std::move(sink));
-            }
-
-            template <typename F>
-            static bool dispatchResponse(const std::weak_ptr<ResponseContext> &weakContext, F &&fn)
-            {
-                auto context = weakContext.lock();
-                if (!context || !context->active.load(std::memory_order_acquire))
+                auto bodyReader = http::MessageReaderAdapter<HandlerHttp3, ResponseContext, http::RequestHead,
+                                                             RequestReaderTraits>::create(context);
+                auto sink = http::MessageSinkAdapter<HandlerHttp3, ResponseContext, http::ResponseHead,
+                                                     ResponseSinkTraits>::create(context);
+                onHttpRequestStream(streamId, http::IncomingRequest{
+                                                  .head = std::move(head),
+                                                  .body = std::move(bodyReader),
+                                                  .response = std::move(sink),
+                                              });
+                if (!responseContextActive(*context))
                 {
-                    return false;
+                    return;
                 }
-                Handler *base = context->owner.load(std::memory_order_acquire);
-                if (base == nullptr)
+                if (!initialBody.empty())
                 {
-                    return false;
-                }
-                auto postTask = context->postTask;
-                auto task = [context = std::move(context), fn = std::forward<F>(fn)]() mutable {
-                    if (!context->active.load(std::memory_order_acquire))
+                    if (slot.requestPaused || !slot.requestEventsRegistered)
                     {
-                        return;
+                        slot.requestRxBuffer.append(initialBody);
                     }
-                    Handler *base = context->owner.load(std::memory_order_acquire);
-                    if (base != nullptr)
+                    else if (auto onBody = slot.requestEvents.onBodyChunk; onBody)
                     {
-                        fn(*static_cast<HandlerHttp3 *>(base), *context);
+                        onBody(initialBody);
                     }
-                };
-                if (postTask)
-                {
-                    postTask(std::move(task));
                 }
-                else
+                if (!responseContextActive(*context))
                 {
-                    task();
+                    return;
                 }
-                return true;
+                if (slot.requestPaused || !slot.requestEventsRegistered)
+                {
+                    slot.requestPendingEndStream = true;
+                }
+                else if (!slot.requestCompleted)
+                {
+                    slot.requestCompleted = true;
+                    auto onComplete = slot.requestEvents.onComplete;
+                    slot.requestEvents = {};
+                    if (onComplete)
+                    {
+                        onComplete();
+                    }
+                }
             }
 
             [[nodiscard]] QuicSession *findSession(const ResponseContext &context) noexcept
@@ -707,23 +796,30 @@ namespace mynet
                        session->streamTable.find(context.streamId) != nullptr;
             }
 
-            bool sendResponseBytes(ResponseContext &context, std::string_view bytes, bool fin)
+            [[nodiscard]] http::WriteStatus sendResponseBytesStatus(ResponseContext &context, std::string_view bytes,
+                                                                    bool fin)
             {
                 QuicSession *session = findSession(context);
                 StreamSlotType *slot = session == nullptr ? nullptr : session->streamTable.find(context.streamId);
                 if (session == nullptr || slot == nullptr)
                 {
-                    return false;
+                    return http::WriteStatus::CLOSED;
                 }
                 const size_t maxPending = maxStreamBufferBytes();
                 if (bytes.size() > maxPending - std::min(maxPending, slot->pendingResponse.size()))
                 {
                     LOG_WARN("HandlerHttp3: pending response exceeds the per-stream buffer limit");
-                    return false;
+                    return http::WriteStatus::WOULD_BLOCK;
                 }
                 slot->pendingResponse.append(bytes);
                 slot->pendingFin = slot->pendingFin || fin;
-                return flushPendingResponse(context, *session, *slot);
+                return flushPendingResponse(context, *session, *slot) ? http::WriteStatus::OK
+                                                                      : http::WriteStatus::CLOSED;
+            }
+
+            bool sendResponseBytes(ResponseContext &context, std::string_view bytes, bool fin)
+            {
+                return sendResponseBytesStatus(context, bytes, fin) == http::WriteStatus::OK;
             }
 
             bool flushPendingResponse(ResponseContext &context, QuicSession &session, StreamSlotType &slot)
@@ -818,6 +914,28 @@ namespace mynet
                 }
             }
 
+            struct ResponseSinkTraits
+            {
+                static void begin(HandlerHttp3 &owner, ResponseContext &context, http::ResponseHead head)
+                {
+                    owner.beginResponse(context, std::move(head));
+                }
+                static http::WriteStatus write(HandlerHttp3 &owner, ResponseContext &context, std::string chunk)
+                {
+                    return owner.writeResponse(context, std::move(chunk));
+                }
+                static bool finish(HandlerHttp3 &owner, ResponseContext &context)
+                {
+                    owner.finishResponse(context);
+                    return true;
+                }
+                static void fail(HandlerHttp3 &owner, ResponseContext &context, std::string reason)
+                {
+                    owner.failResponse(context, std::move(reason));
+                }
+                static void cancel(HandlerHttp3 &owner, ResponseContext &context) { owner.cancelResponse(context); }
+            };
+
             void beginResponse(ResponseContext &context, http::ResponseHead head)
             {
                 if (!responseContextActive(context) || head.statusCode < 100 || head.statusCode > 599)
@@ -849,18 +967,24 @@ namespace mynet
                 }
             }
 
-            void writeResponse(ResponseContext &context, std::string chunk)
+            [[nodiscard]] http::WriteStatus writeResponse(ResponseContext &context, std::string chunk)
             {
-                if (!responseContextActive(context) || !context.started || chunk.empty())
+                if (!responseContextActive(context) || !context.started)
                 {
-                    return;
+                    return http::WriteStatus::CLOSED;
+                }
+                if (chunk.empty())
+                {
+                    return http::WriteStatus::OK;
                 }
                 std::string frameBytes;
                 http3::appendFrame(frameBytes, std::to_underlying(http3::FRAME_TYPE::DATA), chunk);
-                if (!sendResponseBytes(context, frameBytes, false))
+                const http::WriteStatus status = sendResponseBytesStatus(context, frameBytes, false);
+                if (status == http::WriteStatus::CLOSED)
                 {
                     failResponse(context, "failed to send response data");
                 }
+                return status;
             }
 
             void finishResponse(ResponseContext &context)

@@ -13,7 +13,7 @@ namespace mynet::handler
      *
      * 自动处理与上游 SOCKS5 代理服务器的握手与 CONNECT 建连指令。
      */
-    class HandlerOutboundSocks5 : public HandlerOutbound
+    class HandlerOutboundSocks5 : public Handler
     {
     private:
         enum class Step : uint8_t
@@ -27,8 +27,9 @@ namespace mynet::handler
 
     public:
         HandlerOutboundSocks5() noexcept = default;
+        [[nodiscard]] inline OutboundStage stage() const noexcept { return outboundStage(); }
         explicit HandlerOutboundSocks5(const Address &target) noexcept
-            : HandlerOutbound(target)
+            : Handler(target)
         {
         }
 
@@ -44,7 +45,7 @@ namespace mynet::handler
 
         void reset() noexcept override
         {
-            HandlerOutbound::reset();
+            Handler::reset();
             step_ = Step::SEND_GREETING;
         }
 

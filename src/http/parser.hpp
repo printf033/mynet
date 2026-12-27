@@ -26,8 +26,21 @@ namespace mynet::http
             bool failed{false};
         };
 
+        struct Callbacks
+        {
+            void *ctx{nullptr};
+            void (*onHeadersComplete)(void *) noexcept {nullptr};
+            void (*onBodyChunk)(void *, std::string_view) noexcept {nullptr};
+            void (*onMessageComplete)(void *) noexcept {nullptr};
+            void (*onParseError)(void *, const char *) noexcept {nullptr};
+            void (*onUpgrade)(void *) noexcept {nullptr};
+        };
+
         HttpParser() noexcept { init(); }
+        explicit HttpParser(Callbacks callbacks) noexcept : callbacks_(callbacks) { init(); }
         virtual ~HttpParser() noexcept = default;
+
+        void setCallbacks(Callbacks callbacks) noexcept { callbacks_ = callbacks; }
 
         HttpParser(const HttpParser &) = delete;
         HttpParser &operator=(const HttpParser &) = delete;
@@ -90,7 +103,7 @@ namespace mynet::http
                 break;
             case HPE_PAUSED_UPGRADE:
                 llhttp_resume_after_upgrade(&parser_);
-                onUpgrade();
+                dispatchUpgrade();
                 result.upgraded = true;
                 break;
             default:
@@ -98,7 +111,7 @@ namespace mynet::http
                 const char *reason = llhttp_get_error_reason(&parser_);
                 parseFailed_ = true;
                 result.failed = true;
-                onParseError(reason);
+                dispatchParseError(reason);
                 break;
             }
             }
@@ -113,7 +126,7 @@ namespace mynet::http
                 if (err != HPE_OK && err != HPE_PAUSED)
                 {
                     parseFailed_ = true;
-                    onParseError(llhttp_get_error_reason(&parser_));
+                    dispatchParseError(llhttp_get_error_reason(&parser_));
                 }
             }
         }
@@ -176,6 +189,53 @@ namespace mynet::http
         bool parseFailed_{false};
         bool headersComplete_{false};
         bool messageComplete_{false};
+        Callbacks callbacks_{};
+
+        void dispatchHeadersComplete() noexcept
+        {
+            if (callbacks_.onHeadersComplete != nullptr)
+            {
+                callbacks_.onHeadersComplete(callbacks_.ctx);
+                return;
+            }
+            onHeadersComplete();
+        }
+        void dispatchBodyChunk(std::string_view chunk) noexcept
+        {
+            if (callbacks_.onBodyChunk != nullptr)
+            {
+                callbacks_.onBodyChunk(callbacks_.ctx, chunk);
+                return;
+            }
+            onBodyChunk(chunk);
+        }
+        void dispatchMessageComplete() noexcept
+        {
+            if (callbacks_.onMessageComplete != nullptr)
+            {
+                callbacks_.onMessageComplete(callbacks_.ctx);
+                return;
+            }
+            onMessageComplete();
+        }
+        void dispatchParseError(const char *reason) noexcept
+        {
+            if (callbacks_.onParseError != nullptr)
+            {
+                callbacks_.onParseError(callbacks_.ctx, reason);
+                return;
+            }
+            onParseError(reason);
+        }
+        void dispatchUpgrade() noexcept
+        {
+            if (callbacks_.onUpgrade != nullptr)
+            {
+                callbacks_.onUpgrade(callbacks_.ctx);
+                return;
+            }
+            onUpgrade();
+        }
 
         void init() noexcept
         {
@@ -302,7 +362,7 @@ namespace mynet::http
                 self->currentValue_.clear();
             }
             self->headersComplete_ = true;
-            self->onHeadersComplete();
+            self->dispatchHeadersComplete();
             return self->pauseAfterHeaders_ ? HPE_PAUSED : HPE_OK;
         }
 
@@ -320,7 +380,7 @@ namespace mynet::http
                     return HPE_USER;
                 }
                 self->streamedBodyBytes_ += len;
-                self->onBodyChunk(std::string_view(at, len));
+                self->dispatchBodyChunk(std::string_view(at, len));
                 return HPE_OK;
             }
             if (self->body_.size() + len > http1Config().maxBodyLength)
@@ -337,7 +397,7 @@ namespace mynet::http
             if (self != nullptr)
             {
                 self->messageComplete_ = true;
-                self->onMessageComplete();
+                self->dispatchMessageComplete();
             }
             return HPE_PAUSED;
         }

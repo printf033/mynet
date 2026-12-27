@@ -6,7 +6,7 @@
 namespace mynet::handler
 {
 
-class HandlerOutboundNaive : public HandlerOutbound
+class HandlerOutboundNaive : public Handler
     {
     private:
         std::string username_{};
@@ -22,13 +22,13 @@ class HandlerOutboundNaive : public HandlerOutbound
 
         void reset() noexcept override
         {
-            HandlerOutbound::reset();
+            Handler::reset();
             sent_ = false;
         }
 
         void onConnect(int fd) noexcept override
         {
-            HandlerOutbound::onConnect(fd);
+            Handler::onConnect(fd);
             if (!sent_)
             {
                 sent_ = true;

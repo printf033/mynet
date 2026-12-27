@@ -6,7 +6,7 @@
 namespace mynet::handler
 {
 
-class HandlerOutboundOpenVpn : public HandlerOutbound
+class HandlerOutboundOpenVpn : public Handler
     {
     private:
         Address target_{};
@@ -16,7 +16,7 @@ class HandlerOutboundOpenVpn : public HandlerOutbound
 
         void onConnect(int fd) noexcept override
         {
-            HandlerOutbound::onConnect(fd);
+            Handler::onConnect(fd);
             setStage(OutboundStage::STREAMING);
         }
 

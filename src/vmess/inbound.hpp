@@ -9,7 +9,7 @@ namespace mynet::handler
 /**
      * @brief VMess 协议服务端入站状态机处理器
      */
-    class HandlerInboundVmess : public HandlerInbound
+    class HandlerInboundVmess : public Handler
     {
     public:
         using AuthCallback = std::function<bool(const std::array<uint8_t, 16> &authId)>;
@@ -56,7 +56,7 @@ namespace mynet::handler
 
         void reset() noexcept override
         {
-            HandlerInbound::reset();
+            Handler::reset();
             vmessStage_ = VmessStage::AUTH;
             std::memset(authId_.data(), 0, 16);
         }

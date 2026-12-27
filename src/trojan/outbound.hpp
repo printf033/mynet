@@ -12,7 +12,7 @@ namespace mynet::handler
      * 建立四元组连接后，在流首部自动填充并推送 Trojan 鉴权报文头：
      * [SHA-224 Hex Key (56B)][CRLF][CMD (0x01)][SOCKS5 Target Address][CRLF]
      */
-    class HandlerOutboundTrojan : public HandlerOutbound
+    class HandlerOutboundTrojan : public Handler
     {
     private:
         std::string hexKey_{};
@@ -20,8 +20,9 @@ namespace mynet::handler
 
     public:
         HandlerOutboundTrojan() noexcept = default;
+        [[nodiscard]] inline OutboundStage stage() const noexcept { return outboundStage(); }
         HandlerOutboundTrojan(std::string_view password, const Address &target)
-            : HandlerOutbound(target),
+            : Handler(target),
               hexKey_(digest::sha224Hex(password))
         {
         }
@@ -30,7 +31,7 @@ namespace mynet::handler
 
         void reset() noexcept override
         {
-            HandlerOutbound::reset();
+            Handler::reset();
             headerSent_ = false;
         }
 

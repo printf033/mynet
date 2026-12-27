@@ -6,7 +6,7 @@
 namespace mynet::handler
 {
 
-class HandlerOutboundTuic : public HandlerOutbound
+class HandlerOutboundTuic : public Handler
     {
     private:
         std::array<uint8_t, 16> uuid_{};
@@ -22,13 +22,13 @@ class HandlerOutboundTuic : public HandlerOutbound
 
         void reset() noexcept override
         {
-            HandlerOutbound::reset();
+            Handler::reset();
             sentHeader_ = false;
         }
 
         void onConnect(int fd) noexcept override
         {
-            HandlerOutbound::onConnect(fd);
+            Handler::onConnect(fd);
             if (!sentHeader_)
             {
                 sentHeader_ = true;

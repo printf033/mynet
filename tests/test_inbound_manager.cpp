@@ -79,7 +79,7 @@ TEST(InboundManagerTest, HandlerFactoryProduction)
     AcceptorSocks5 socks("s5", "127.0.0.1", 1080, "admin", "secret");
     auto hSocks = socks.createHandler();
     ASSERT_NE(hSocks, nullptr);
-    EXPECT_EQ(hSocks->stage(), InboundStage::HANDSHAKE);
+    EXPECT_EQ(hSocks->inboundStage(), InboundStage::HANDSHAKE);
 
     AcceptorVless vless("vless", "127.0.0.1", 1080, "de04add9-5c1a-4b08-8e65-244e45cf5483");
     auto hVless = vless.createHandler();
@@ -96,12 +96,12 @@ TEST(InboundManagerTest, HandlerFactoryProduction)
     AcceptorDirect direct("direct", "127.0.0.1", 9000);
     auto hDirect = direct.createHandler();
     ASSERT_NE(hDirect, nullptr);
-    EXPECT_EQ(hDirect->stage(), InboundStage::STREAMING);
+    EXPECT_EQ(hDirect->inboundStage(), InboundStage::STREAMING);
 
     AcceptorShadowsocks ssIn("ss", "127.0.0.1", 8388, "aes-128-gcm", "pass");
     auto hSs = ssIn.createHandler();
     ASSERT_NE(hSs, nullptr);
-    EXPECT_EQ(hSs->stage(), InboundStage::HANDSHAKE);
+    EXPECT_EQ(hSs->inboundStage(), InboundStage::HANDSHAKE);
 }
 
 // =============================================================================

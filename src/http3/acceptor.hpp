@@ -1,7 +1,7 @@
 #pragma once
 
 #include "../acceptor.hpp"
-#include "native.hpp"
+#include "inbound.hpp"
 #include <memory>
 #include <string>
 #include <string_view>
@@ -16,7 +16,7 @@ namespace mynet
     {
     private:
         std::string password_{};
-        std::function<bool(const http::Request &, std::shared_ptr<IStreamChannel>)> connectHandler_{};
+        std::function<bool(const http::Request &, std::shared_ptr<Stream>)> connectHandler_{};
 
     public:
         AcceptorHttp3(std::string tag = "http3", std::string host = "0.0.0.0", uint16_t port = 443,
@@ -29,7 +29,7 @@ namespace mynet
         [[nodiscard]] inline std::string_view password() const noexcept { return password_; }
 
         void setConnectHandler(
-            std::function<bool(const http::Request &, std::shared_ptr<IStreamChannel>)> handler)
+            std::function<bool(const http::Request &, std::shared_ptr<Stream>)> handler)
         {
             connectHandler_ = std::move(handler);
         }

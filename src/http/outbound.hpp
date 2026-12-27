@@ -16,6 +16,7 @@
 #include "parser.hpp"
 #include "serializer.hpp"
 #include <arpa/inet.h>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -35,8 +36,24 @@
 namespace mynet::handler
 {
 
-    class HandlerOutboundHttp : public HandlerOutbound, public http::HttpParser<http::HTTP_MODE::RESPONSE>
+    class HandlerOutboundHttp : public Handler
     {
+    public:
+        struct RequestContext
+        {
+            std::atomic<HandlerOutboundHttp *> owner{nullptr};
+            std::atomic<bool> active{true};
+            uint64_t detachToken{0};
+            std::function<void(std::function<void()>)> postTask{};
+            std::function<bool()> isInLoopThread{};
+            http::MessageEvents<http::ResponseHead> responseEvents{};
+            http::ResponseHead responseHead{};
+            std::string pendingResponseBody{};
+            bool responseHeadersReceived{false};
+            bool responsePaused{false};
+            bool responseCompleted{false};
+        };
+
     private:
         enum class Step : uint8_t
         {
@@ -45,57 +62,342 @@ namespace mynet::handler
             DONE
         };
         Step step_{Step::SEND_CONNECT};
+        bool proxyMode_{false};
         std::string username_{};
         std::string password_{};
         size_t parserBytes_{0};
+        http::HttpParser<http::HTTP_MODE::RESPONSE> parser_{};
+        std::shared_ptr<RequestContext> requestContext_{};
+        bool interimResponse_{false};
 
-    public:
-        HandlerOutboundHttp() noexcept { pauseAfterHeadersComplete(); }
-        HandlerOutboundHttp(std::string_view username, std::string_view password, const Address &target)
-            : HandlerOutbound(target),
-              username_(username),
-              password_(password)
+        struct RequestSinkTraits
         {
-            pauseAfterHeadersComplete();
-        }
-        explicit HandlerOutboundHttp(const Address &target)
-            : HandlerOutbound(target)
-        {
-            pauseAfterHeadersComplete();
-        }
-
-        void reset() noexcept override
-        {
-            HandlerOutbound::reset();
-            http::HttpParser<http::HTTP_MODE::RESPONSE>::resetParser();
-            pauseAfterHeadersComplete();
-            step_ = Step::SEND_CONNECT;
-            parserBytes_ = 0;
-        }
-
-        void onHeadersComplete() noexcept override
-        {
-            step_ = Step::DONE;
-            if (statusCode() != 200)
+            static void begin(HandlerOutboundHttp &, RequestContext &, http::RequestHead) {}
+            static http::WriteStatus write(HandlerOutboundHttp &owner, RequestContext &context, std::string chunk)
             {
-                HandlerOutbound::onParseError("HandlerOutboundHttp: CONNECT rejected by upstream HTTP proxy");
+                return owner.writeRequestBody(context, std::move(chunk), false);
+            }
+            static bool finish(HandlerOutboundHttp &owner, RequestContext &context)
+            {
+                return owner.writeRequestBody(context, {}, true) == http::WriteStatus::OK;
+            }
+            static void fail(HandlerOutboundHttp &owner, RequestContext &context, std::string reason)
+            {
+                LOG_WARN("HandlerOutboundHttp: request failed: {}", reason);
+                owner.cancelRequest(context);
+            }
+            static void cancel(HandlerOutboundHttp &owner, RequestContext &context) { owner.cancelRequest(context); }
+        };
+
+        struct ResponseReaderTraits
+        {
+            static void setEvents(HandlerOutboundHttp &owner, RequestContext &context,
+                                  http::MessageEvents<http::ResponseHead> events)
+            {
+                owner.setResponseEvents(context, std::move(events));
+            }
+            static void pause(HandlerOutboundHttp &, RequestContext &context) { context.responsePaused = true; }
+            static void resume(HandlerOutboundHttp &owner, RequestContext &context)
+            {
+                context.responsePaused = false;
+                owner.flushResponseEvents(context);
+            }
+            static void cancel(HandlerOutboundHttp &owner, RequestContext &context) { owner.cancelRequest(context); }
+        };
+
+        void setResponseEvents(RequestContext &context, http::MessageEvents<http::ResponseHead> events)
+        {
+            context.responseEvents = std::move(events);
+            flushResponseEvents(context);
+        }
+
+        void flushResponseEvents(RequestContext &context)
+        {
+            if (context.responsePaused || (!context.responseEvents.onHeaders && !context.responseEvents.onBodyChunk &&
+                                           !context.responseEvents.onComplete && !context.responseEvents.onError))
+            {
+                return;
+            }
+            if (!context.responseHeadersReceived)
+            {
+                return;
+            }
+            if (context.responseEvents.onHeaders)
+            {
+                context.responseEvents.onHeaders(context.responseHead);
+                context.responseEvents.onHeaders = {};
+            }
+            if (!context.pendingResponseBody.empty() && context.responseEvents.onBodyChunk)
+            {
+                auto body = std::move(context.pendingResponseBody);
+                context.pendingResponseBody.clear();
+                context.responseEvents.onBodyChunk(body);
+            }
+            if (context.responseCompleted)
+            {
+                if (context.responseEvents.onComplete)
+                {
+                    context.responseEvents.onComplete();
+                }
+                context.responseEvents = {};
+            }
+        }
+
+        void completeRequest()
+        {
+            if (requestContext_ == nullptr)
+            {
+                return;
+            }
+            requestContext_->responseCompleted = true;
+            flushResponseEvents(*requestContext_);
+            detachRequestContext(*requestContext_);
+            requestContext_.reset();
+        }
+
+        void detachRequestContext(RequestContext &context) noexcept
+        {
+            context.active.store(false, std::memory_order_release);
+            context.owner.store(nullptr, std::memory_order_release);
+            removeExternalDetachHook(context.detachToken);
+            context.detachToken = 0;
+        }
+
+        [[nodiscard]] http::WriteStatus writeRequestBody(RequestContext &context, std::string chunk, bool endStream)
+        {
+            if (proxyMode_ || requestContext_.get() != &context || step_ != Step::DONE)
+            {
+                return http::WriteStatus::CLOSED;
+            }
+            if (!chunk.empty())
+            {
+                std::string encoded = http::HttpSerializer<http::HTTP_MODE::REQUEST>::serializeChunk(chunk);
+                if (encoded.empty() || !pushResponse(std::move(encoded)))
+                {
+                    return http::WriteStatus::CLOSED;
+                }
+            }
+            if (endStream)
+            {
+                if (!pushResponse(
+                        std::string(http::HttpSerializer<http::HTTP_MODE::REQUEST>::serializeChunkTerminator())))
+                {
+                    return http::WriteStatus::CLOSED;
+                }
+            }
+            return http::WriteStatus::OK;
+        }
+
+        void cancelRequest(RequestContext &context)
+        {
+            if (requestContext_.get() != &context)
+            {
+                return;
+            }
+            detachRequestContext(context);
+            requestContext_.reset();
+            setCloseAfterResponse(true);
+        }
+
+        void initParser() noexcept
+        {
+            parser_.setCallbacks({
+                .ctx = this,
+                .onHeadersComplete = [](void *ctx) noexcept
+                { static_cast<HandlerOutboundHttp *>(ctx)->onParserHeadersComplete(); },
+                .onBodyChunk = [](void *ctx, std::string_view chunk) noexcept
+                { static_cast<HandlerOutboundHttp *>(ctx)->onParserBodyChunk(chunk); },
+                .onMessageComplete = [](void *ctx) noexcept
+                { static_cast<HandlerOutboundHttp *>(ctx)->onParserMessageComplete(); },
+                .onParseError = [](void *ctx, const char *reason) noexcept
+                { static_cast<HandlerOutboundHttp *>(ctx)->onParserError(reason); },
+                .onUpgrade = [](void *ctx) noexcept { static_cast<HandlerOutboundHttp *>(ctx)->Handler::onUpgrade(); },
+            });
+            parser_.pauseAfterHeadersComplete(proxyMode_);
+        }
+
+        void onParserBodyChunk(std::string_view chunk) noexcept
+        {
+            if (proxyMode_ || requestContext_ == nullptr || chunk.empty())
+            {
+                return;
+            }
+            auto &context = *requestContext_;
+            if (context.responseEvents.onBodyChunk && !context.responsePaused)
+            {
+                context.responseEvents.onBodyChunk(chunk);
+            }
+            else
+            {
+                context.pendingResponseBody.append(chunk);
+            }
+        }
+
+        void onParserMessageComplete() noexcept
+        {
+            interimResponse_ =
+                !proxyMode_ && parser_.statusCode() >= 100 && parser_.statusCode() < 200 && parser_.statusCode() != 101;
+            if (!proxyMode_ && !interimResponse_ && requestContext_ != nullptr)
+            {
+                requestContext_->responseCompleted = true;
+                flushResponseEvents(*requestContext_);
+            }
+            Handler::onMessageComplete();
+        }
+
+        void onParserHeadersComplete() noexcept
+        {
+            if (!proxyMode_)
+            {
+                if (parser_.statusCode() >= 100 && parser_.statusCode() < 200 && parser_.statusCode() != 101)
+                {
+                    return;
+                }
+                if (requestContext_ != nullptr)
+                {
+                    requestContext_->responseHeadersReceived = true;
+                    requestContext_->responseHead.statusCode = parser_.statusCode();
+                    requestContext_->responseHead.headers.clear();
+                    for (const auto &[name, value] : parser_.headers())
+                    {
+                        requestContext_->responseHead.headers.push_back({name, value});
+                    }
+                    flushResponseEvents(*requestContext_);
+                }
+                return;
+            }
+            step_ = Step::DONE;
+            if (parser_.statusCode() != 200)
+            {
+                Handler::onParseError("HandlerOutboundHttp: CONNECT rejected by upstream HTTP proxy");
                 setCloseAfterResponse(true);
                 return;
             }
             setStage(OutboundStage::STREAMING);
         }
 
-        void onMessageComplete() noexcept override { HandlerOutbound::onMessageComplete(); }
-        void onParseError(const char *reason) noexcept override
+        void onParserError(const char *reason) noexcept
         {
             step_ = Step::DONE;
-            HandlerOutbound::onParseError(reason);
+            if (!proxyMode_ && requestContext_ != nullptr)
+            {
+                if (requestContext_->responseEvents.onError)
+                {
+                    requestContext_->responseEvents.onError(reason);
+                }
+                detachRequestContext(*requestContext_);
+                requestContext_.reset();
+            }
+            Handler::onParseError(reason);
             setCloseAfterResponse(true);
         }
-        void onUpgrade() noexcept override { HandlerOutbound::onUpgrade(); }
+
+    public:
+        HandlerOutboundHttp() noexcept
+        {
+            step_ = Step::DONE;
+            parser_.enableStreamingBody();
+            initParser();
+        }
+        HandlerOutboundHttp(std::string_view username, std::string_view password, const Address &target)
+            : Handler(target),
+              proxyMode_(true),
+              username_(username),
+              password_(password)
+        {
+            initParser();
+        }
+        explicit HandlerOutboundHttp(const Address &target)
+            : Handler(target),
+              proxyMode_(true)
+        {
+            initParser();
+        }
+
+        void reset() noexcept override
+        {
+            if (requestContext_ != nullptr)
+            {
+                detachRequestContext(*requestContext_);
+                requestContext_.reset();
+            }
+            Handler::reset();
+            parser_.resetParser();
+            parser_.pauseAfterHeadersComplete(proxyMode_);
+            parser_.enableStreamingBody(!proxyMode_);
+            step_ = proxyMode_ ? Step::SEND_CONNECT : Step::DONE;
+            parserBytes_ = 0;
+            interimResponse_ = false;
+        }
+
+        void onEof() noexcept override { parser_.onEof(); }
+
+        [[nodiscard]] Result<http::OutgoingRequest> openRequest(http::RequestHead head)
+        {
+            if (proxyMode_ || step_ != Step::DONE || requestContext_ != nullptr || parser_.parseFailed())
+            {
+                return std::unexpected(ERR::NOT_INITIALISED);
+            }
+            auto context = std::make_shared<RequestContext>();
+            context->owner.store(this, std::memory_order_release);
+            context->postTask = loopSchedulerPost();
+            context->isInLoopThread = loopSchedulerInThread();
+            const std::weak_ptr<RequestContext> weakContext = context;
+            context->detachToken = addExternalDetachHook(
+                [weakContext]
+                {
+                    if (auto active = weakContext.lock())
+                    {
+                        active->active.store(false, std::memory_order_release);
+                        active->owner.store(nullptr, std::memory_order_release);
+                    }
+                });
+            http::Request request = http::requestFromHead(std::move(head));
+            std::string wireHead = http::HttpSerializer<http::HTTP_MODE::REQUEST>::serializeHead(request, true);
+            if (!pushResponse(std::move(wireHead)))
+            {
+                detachRequestContext(*context);
+                return std::unexpected(ERR::CONNECT_FAILED);
+            }
+            requestContext_ = context;
+            auto requestSink = http::MessageSinkAdapter<HandlerOutboundHttp, RequestContext, http::RequestHead,
+                                                        RequestSinkTraits>::createStarted(context);
+            auto responseReader = http::MessageReaderAdapter<HandlerOutboundHttp, RequestContext, http::ResponseHead,
+                                                             ResponseReaderTraits>::create(context);
+            return http::OutgoingRequest{.request = std::move(requestSink), .response = std::move(responseReader)};
+        }
 
         void handle() override
         {
+            if (!proxyMode_)
+            {
+                while (requestContext_ != nullptr && !requestContext_->responsePaused && requestBytes() > parserBytes_)
+                {
+                    const std::string_view pending(requestBegin() + parserBytes_, requestBytes() - parserBytes_);
+                    const auto result = parser_.parse(pending);
+                    parserBytes_ += result.consumed;
+                    if (result.messageComplete)
+                    {
+                        requestConsume(parserBytes_);
+                        parserBytes_ = 0;
+                        parser_.resetParser();
+                        parser_.enableStreamingBody();
+                        if (interimResponse_)
+                        {
+                            interimResponse_ = false;
+                            continue;
+                        }
+                        completeRequest();
+                    }
+                    if (parserBytes_ > 0)
+                    {
+                        requestConsume(parserBytes_);
+                        parserBytes_ = 0;
+                    }
+                    return;
+                }
+                return;
+            }
             switch (step_)
             {
             case Step::SEND_CONNECT:
@@ -127,7 +429,7 @@ namespace mynet::handler
                     return;
                 }
                 const std::string_view pending(requestBegin() + parserBytes_, requestBytes() - parserBytes_);
-                const auto result = http::HttpParser<http::HTTP_MODE::RESPONSE>::parse(pending);
+                const auto result = parser_.parse(pending);
                 parserBytes_ += result.consumed;
                 if (result.headersComplete)
                 {
@@ -140,6 +442,7 @@ namespace mynet::handler
                 break;
             }
         }
+
     public:
         struct ParsedUrl
         {

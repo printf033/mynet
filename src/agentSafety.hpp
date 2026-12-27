@@ -357,7 +357,7 @@ namespace mynet::agent::safety
         }
         envp.push_back(nullptr);
 
-        const char *argv[] = {"/bin/sh", "-c", cmdStr.c_str(), nullptr};
+        const char *argv[] = {"/bin/bash", "-c", cmdStr.c_str(), nullptr};
 
         const pid_t pid = ::fork();
         if (pid < 0)
@@ -378,7 +378,7 @@ namespace mynet::agent::safety
             {
                 (void)::chdir(cwdStr.c_str());
             }
-            ::execve("/bin/sh", const_cast<char *const *>(argv), envp.data());
+            ::execve("/bin/bash", const_cast<char *const *>(argv), envp.data());
             ::_exit(127);
         }
 

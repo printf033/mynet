@@ -6,7 +6,7 @@
 namespace mynet::handler
 {
 
-class HandlerOutboundSnell : public HandlerOutbound
+class HandlerOutboundSnell : public Handler
     {
     private:
         uint8_t version_{5};
@@ -21,13 +21,13 @@ class HandlerOutboundSnell : public HandlerOutbound
 
         void reset() noexcept override
         {
-            HandlerOutbound::reset();
+            Handler::reset();
             sentHeader_ = false;
         }
 
         void onConnect(int fd) noexcept override
         {
-            HandlerOutbound::onConnect(fd);
+            Handler::onConnect(fd);
             if (!sentHeader_)
             {
                 sentHeader_ = true;

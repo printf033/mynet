@@ -367,6 +367,44 @@ TEST(HandlerHttpProxyTest, OutboundConnectUsesLlhttpAndPreservesTunnelBytes)
     EXPECT_EQ(std::string(handler.requestBegin(), handler.requestBytes()), "TLS");
 }
 
+TEST(HandlerHttpProxyTest, OutboundHttp1ExposesStreamingOutgoingRequest)
+{
+    HandlerOutboundHttp handler;
+    http::RequestHead head;
+    head.method = "POST";
+    head.target = "/upload";
+    head.authority = "example.com";
+    auto opened = handler.openRequest(std::move(head));
+    ASSERT_TRUE(opened);
+
+    ASSERT_TRUE(handler.hasResponse());
+    EXPECT_EQ(handler.takeResponse(),
+              "POST /upload HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n");
+    EXPECT_EQ(opened->request.write("abc"), http::WriteStatus::OK);
+    EXPECT_EQ(handler.takeResponse(), "3\r\nabc\r\n");
+    ASSERT_TRUE(opened->request.finish());
+    EXPECT_EQ(handler.takeResponse(), "0\r\n\r\n");
+
+    bool headersReceived = false;
+    std::string responseBody;
+    bool completed = false;
+    opened->response.setEvents({
+        .onHeaders = [&headersReceived](const http::ResponseHead &response)
+        { headersReceived = response.statusCode == 201; },
+        .onBodyChunk = [&responseBody](std::string_view chunk) { responseBody.append(chunk); },
+        .onComplete = [&completed] { completed = true; },
+    });
+    ASSERT_TRUE(
+        handler.appendRequest("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok"));
+    handler.handle();
+    EXPECT_TRUE(headersReceived);
+    EXPECT_EQ(responseBody, "ok");
+    EXPECT_TRUE(completed);
+
+    auto next = handler.openRequest(http::RequestHead{.method = "GET", .target = "/next"});
+    EXPECT_TRUE(next);
+}
+
 // =============================================================================
 // 4. Trojan 代理协议 (HandlerInboundTrojan) 测试
 // =============================================================================

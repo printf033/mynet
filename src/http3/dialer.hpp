@@ -2,7 +2,6 @@
 
 #include "../connection.hpp"
 #include "../dialer.hpp"
-#include "client.hpp"
 #include "outbound.hpp"
 #include <cstdint>
 #include <string>

@@ -24,7 +24,7 @@
 #include "dialer.hpp"
 #include "ebpf.hpp"
 #include "error.hpp"
-#include "streamChannel.hpp"
+#include "stream.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -276,7 +276,7 @@ namespace mynet
     };
 
     /**
-     * @brief 传输层无关字节流通道抽象 (IStreamChannel)
+     * @brief 传输层无关逻辑流抽象 (Stream)
      *
     /**
      * @brief 双向流式转发会话 (Stream Forwarding Session)
@@ -302,8 +302,8 @@ namespace mynet
         Handler *outbound_{nullptr};
         std::unique_ptr<Handler> ownedInbound_{nullptr};
         std::unique_ptr<Handler> ownedOutbound_{nullptr};
-        std::shared_ptr<IStreamChannel> inboundChannel_{nullptr};
-        std::shared_ptr<IStreamChannel> outboundChannel_{nullptr};
+        std::shared_ptr<Stream> inboundChannel_{nullptr};
+        std::shared_ptr<Stream> outboundChannel_{nullptr};
         bool inboundChannelDriven_{false};
         int sockmapFd_{-1};
         int pipeUp_[2]{-1, -1};
@@ -432,12 +432,12 @@ namespace mynet
         inline void setOutboundTag(std::string tag) noexcept { outboundTag_ = std::move(tag); }
         inline void setInboundFd(int fd) noexcept
         {
-            inboundChannel_ = (fd >= 0) ? std::make_shared<SocketStreamChannel>(fd, false) : nullptr;
+            inboundChannel_ = (fd >= 0) ? std::make_shared<SocketStream>(fd, false) : nullptr;
             inboundChannelDriven_ = false;
         }
         inline void setOutboundFd(int fd) noexcept
         {
-            outboundChannel_ = (fd >= 0) ? std::make_shared<SocketStreamChannel>(fd, false) : nullptr;
+            outboundChannel_ = (fd >= 0) ? std::make_shared<SocketStream>(fd, false) : nullptr;
         }
         inline void setOutboundConnectState(bool connecting, bool deferred, const sockaddr_in &targetAddr) noexcept
         {
@@ -445,37 +445,29 @@ namespace mynet
             outboundConnectDeferred_ = deferred;
             outboundTargetAddr_ = targetAddr;
         }
-        inline void setInboundChannel(std::shared_ptr<IStreamChannel> ch) noexcept
+        inline void setInboundChannel(std::shared_ptr<Stream> ch) noexcept
         {
             inboundChannel_ = std::move(ch);
             inboundChannelDriven_ = (inboundChannel_ != nullptr);
         }
-        inline void setOutboundChannel(std::shared_ptr<IStreamChannel> ch) noexcept
+        inline void setOutboundChannel(std::shared_ptr<Stream> ch) noexcept
         {
             outboundChannel_ = std::move(ch);
         }
 
         inline void setInboundConnection(const Connection &conn)
         {
-            if (conn.channel())
+            if (conn.fd() >= 0)
             {
-                setInboundChannel(conn.channel());
-            }
-            else if (conn.fd() >= 0)
-            {
-                setInboundChannel(std::make_shared<SocketStreamChannel>(conn.fd(), false));
+                setInboundChannel(std::make_shared<SocketStream>(conn.fd(), false));
             }
         }
 
         inline void setOutboundConnection(const Connection &conn)
         {
-            if (conn.channel())
+            if (conn.fd() >= 0)
             {
-                setOutboundChannel(conn.channel());
-            }
-            else if (conn.fd() >= 0)
-            {
-                setOutboundChannel(std::make_shared<SocketStreamChannel>(conn.fd(), false));
+                setOutboundChannel(std::make_shared<SocketStream>(conn.fd(), false));
             }
         }
         inline void setLoopHooks(ForwarderLoopHooks hooks) noexcept { loopHooks_ = std::move(hooks); }
@@ -617,8 +609,8 @@ namespace mynet
             return attachChannels(in, nullptr, out, nullptr, inFd, outFd, userSslActive);
         }
 
-        size_t attachChannels(Handler &in, std::shared_ptr<IStreamChannel> inCh, Handler &out,
-                              std::shared_ptr<IStreamChannel> outCh, int inFd = -1, int outFd = -1,
+        size_t attachChannels(Handler &in, std::shared_ptr<Stream> inCh, Handler &out,
+                              std::shared_ptr<Stream> outCh, int inFd = -1, int outFd = -1,
                               bool userSslActive = false)
         {
             inbound_ = &in;
@@ -632,7 +624,7 @@ namespace mynet
             {
                 const int resolvedInFd = (inFd >= 0) ? inFd : in.fd();
                 inboundChannel_ =
-                    (resolvedInFd >= 0) ? std::make_shared<SocketStreamChannel>(resolvedInFd, false) : nullptr;
+                    (resolvedInFd >= 0) ? std::make_shared<SocketStream>(resolvedInFd, false) : nullptr;
             }
             if (outCh != nullptr)
             {
@@ -642,7 +634,7 @@ namespace mynet
             {
                 const int resolvedOutFd = (outFd >= 0) ? outFd : out.fd();
                 outboundChannel_ =
-                    (resolvedOutFd >= 0) ? std::make_shared<SocketStreamChannel>(resolvedOutFd, false) : nullptr;
+                    (resolvedOutFd >= 0) ? std::make_shared<SocketStream>(resolvedOutFd, false) : nullptr;
             }
             if (inboundChannel_ != nullptr)
             {
@@ -767,7 +759,7 @@ namespace mynet
         }
 
     private:
-        inline void flushSideResponses(Handler *h, IStreamChannel *ch, PendingSlice &pending, bool isOutbound) noexcept
+        inline void flushSideResponses(Handler *h, Stream *ch, PendingSlice &pending, bool isOutbound) noexcept
         {
             const bool &closedFlag = isOutbound ? outboundClosed_ : inboundClosed_;
             if (h == nullptr || closedFlag || ch == nullptr)
@@ -1782,7 +1774,7 @@ namespace mynet
 
             PumpResult result{};
 
-            auto readSideAndDrive = [&](Handler *h, IStreamChannel *ch, bool &closedFlag, bool isOutbound) noexcept
+            auto readSideAndDrive = [&](Handler *h, Stream *ch, bool &closedFlag, bool isOutbound) noexcept
             {
                 if (h == nullptr || closedFlag)
                 {
@@ -2504,8 +2496,8 @@ namespace mynet
         bridgeDispatched(Handler &inbound, std::unique_ptr<Handler> outbound, int inFd, int outFd, bool ownsOutboundFd,
                          bool connecting, bool connectDeferred, const sockaddr_in &peerAddr, const Address &target,
                          std::string outboundTag, std::optional<ForwarderConfig> cfg = std::nullopt,
-                         std::shared_ptr<IStreamChannel> outboundChannel = nullptr,
-                         std::shared_ptr<IStreamChannel> inboundChannel = nullptr,
+                         std::shared_ptr<Stream> outboundChannel = nullptr,
+                         std::shared_ptr<Stream> inboundChannel = nullptr,
                          std::unique_ptr<Handler> ownedInbound = nullptr)
         {
             const ForwarderConfig actualConfig = cfg.value_or(defaultConfig_);
@@ -2536,10 +2528,10 @@ namespace mynet
         }
 
         /**
-         * @brief 桥接基于 IStreamChannel 的通用异步流通道（支持 QUIC 流 / 内存管道 / 用户态多路复用子流等非 fd 流）
+         * @brief 桥接基于 Stream 的通用异步逻辑流（支持 QUIC 流 / 内存管道 / 用户态多路复用子流等非 fd 流）
          */
-        std::shared_ptr<ForwarderStreamSession> bridgeChannels(Handler &inbound, std::shared_ptr<IStreamChannel> inCh,
-                                                               Handler &outbound, std::shared_ptr<IStreamChannel> outCh,
+        std::shared_ptr<ForwarderStreamSession> bridgeChannels(Handler &inbound, std::shared_ptr<Stream> inCh,
+                                                               Handler &outbound, std::shared_ptr<Stream> outCh,
                                                                std::optional<ForwarderConfig> cfg = std::nullopt)
         {
             const ForwarderConfig actualConfig = cfg.value_or(defaultConfig_);

@@ -6,7 +6,7 @@
 namespace mynet::handler
 {
 
-class HandlerOutboundTailscale : public HandlerOutbound
+class HandlerOutboundTailscale : public Handler
     {
     private:
         Address target_{};
@@ -16,7 +16,7 @@ class HandlerOutboundTailscale : public HandlerOutbound
 
         void onConnect(int fd) noexcept override
         {
-            HandlerOutbound::onConnect(fd);
+            Handler::onConnect(fd);
             setStage(OutboundStage::STREAMING);
         }
 

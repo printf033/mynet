@@ -9,7 +9,7 @@ namespace mynet::handler
 /**
      * @brief Linux Redirect 透明代理入站处理器 (iptables -j REDIRECT)
      */
-    class HandlerInboundRedirect : public HandlerInbound
+    class HandlerInboundRedirect : public Handler
     {
     protected:
         TransparentStage transparentStage_{TransparentStage::RESOLVING};
@@ -39,13 +39,13 @@ namespace mynet::handler
 
         void onConnect(int fd) noexcept override
         {
-            HandlerInbound::onConnect(fd);
+            Handler::onConnect(fd);
             clientFd_ = fd;
         }
 
         void reset() noexcept override
         {
-            HandlerInbound::reset();
+            Handler::reset();
             transparentStage_ = TransparentStage::RESOLVING;
             clientFd_ = -1;
         }
@@ -208,7 +208,7 @@ namespace mynet::handler
      * 负责解析带有 IP_RECVORIGDSTADDR 原始目的地址控制消息的 UDP 报文，
      * 联动 QUIC Initial 与 DNS 嗅探器还原目标域名。
      */
-    class HandlerInboundDatagramTProxy : public HandlerInbound
+    class HandlerInboundDatagramTProxy : public Handler
     {
     public:
         using TProxyPacketCallback =
@@ -230,7 +230,7 @@ namespace mynet::handler
         void setSniffing(bool enable) noexcept { sniffingEnabled_ = enable; }
         [[nodiscard]] bool isSniffingEnabled() const noexcept { return sniffingEnabled_; }
 
-        void reset() noexcept override { HandlerInbound::reset(); }
+        void reset() noexcept override { Handler::reset(); }
 
         /**
          * @brief 处理带有原始目的地址的入站 UDP 报文

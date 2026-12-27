@@ -24,7 +24,7 @@ namespace mynet
      * 与 DialerVless / DialerHttp 对等：
      *  - 复用 Dialer/Connector 完成非阻塞 TCP 建连、SO_MARK / bindInterface / StickyIpCache；
      *  - 复用 TransportPipeline (TlsTransport) 完成 HTTPS/TLS 握手；
-     *  - 复用 HandlerOutboundOpenAi (HandlerOutbound + llhttp + SseDecoder) 与 Reactor<>
+     *  - 复用 HandlerOutboundOpenAi (Handler + llhttp + SseDecoder) 与 Reactor<>
      *    实现流式与非流式 Chat Completions 调用。
      */
     class DialerOpenAi : public Dialer

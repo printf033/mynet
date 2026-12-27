@@ -12,10 +12,10 @@ namespace mynet::handler
 /**
      * @brief OpenAI 兼容协议入站状态机处理器 (HandlerInboundOpenAi)
      *
-     * 使用 HandlerInbound 与 HTTP/1 llhttp parser，支持 Bearer 鉴权、/v1/models、/v1/chat/completions
+     * 使用 Handler 与 HTTP/1 llhttp parser，支持 Bearer 鉴权、/v1/models、/v1/chat/completions
      * 本地回调响应与上游透明转发。
      */
-    class HandlerInboundOpenAi : public HandlerInbound, public http::HttpParser<http::HTTP_MODE::REQUEST>
+    class HandlerInboundOpenAi : public Handler, public http::HttpParser<http::HTTP_MODE::REQUEST>
     {
     public:
         using AuthCallback = std::function<bool(std::string_view token)>;
@@ -194,7 +194,7 @@ namespace mynet::handler
         void reset() noexcept override
         {
             invalidateSink();
-            HandlerInbound::reset();
+            Handler::reset();
             http::HttpParser<http::HTTP_MODE::REQUEST>::resetParser();
             hasPendingChatRequest_ = false;
             keepAliveRequest_ = false;
@@ -205,7 +205,7 @@ namespace mynet::handler
 
         void onConnect(int fd) noexcept override
         {
-            HandlerInbound::onConnect(fd);
+            Handler::onConnect(fd);
             if (detachHookTok_ == 0)
             {
                 auto ctrl = sinkCtrl_;
@@ -216,7 +216,7 @@ namespace mynet::handler
             }
         }
 
-        void onUpgrade() noexcept override { HandlerInbound::onUpgrade(); }
+        void onUpgrade() noexcept override { Handler::onUpgrade(); }
 
         void handle() override
         {

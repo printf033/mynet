@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../handler.hpp"
+#include "../multiplexer.hpp"
 #include "socks4_protocol.hpp"
 #include "socks5_protocol.hpp"
 #include "socks_protocol.hpp"
@@ -12,7 +13,7 @@ namespace mynet::handler
 /**
      * @brief SOCKS4 / SOCKS4a 协议入站状态机处理器
      */
-    class HandlerInboundSocks4 : public HandlerInbound
+    class HandlerInboundSocks4 : public Handler
     {
     public:
         using AuthCallback = std::function<bool(std::string_view userId)>;
@@ -49,7 +50,7 @@ namespace mynet::handler
 
         void reset() noexcept override
         {
-            HandlerInbound::reset();
+            Handler::reset();
             socks4Stage_ = Socks4Stage::REQUEST;
             userId_.clear();
             autoReplyConnectSuccess_ = getProxyConfig().autoReplyConnectSuccess;
@@ -202,7 +203,7 @@ namespace mynet::handler
      *
      * 派生自 HandlerInboundConnectionBase，满足 HandlerConstraint 与 MandatoryMethodConnection。
      */
-    class HandlerInboundSocks5 : public HandlerInbound
+    class HandlerInboundSocks5 : public Handler
     {
     public:
         using AuthCallback = std::function<bool(std::string_view username, std::string_view password)>;
@@ -239,7 +240,7 @@ namespace mynet::handler
 
         void reset() noexcept override
         {
-            HandlerInbound::reset();
+            Handler::reset();
             socks5Stage_ = Socks5Stage::METHOD_SELECT;
             selectedMethod_ = socks5::kMethodNoAcceptable;
         }
@@ -532,7 +533,7 @@ namespace mynet::handler
      * - 0x04: 路由至 SOCKS4 / SOCKS4a 处理逻辑
      * - 0x05: 路由至 SOCKS5 (RFC 1928 / RFC 1929) 处理逻辑
      */
-    class HandlerInboundSocks : public MuxInboundHandler<HandlerInboundSocks4, HandlerInboundSocks5>
+    class HandlerInboundSocks : public Multiplexer<HandlerInboundSocks4, HandlerInboundSocks5>
     {
     public:
         using AuthCallback = std::function<bool(std::string_view user, std::string_view pass)>;
@@ -600,7 +601,7 @@ namespace mynet::handler
 
         void reset() noexcept override
         {
-            MuxInboundHandler::reset();
+            Multiplexer::reset();
             version_ = SocksProtocolVersion::UNKNOWN;
             s4Ptr_ = nullptr;
             s5Ptr_ = nullptr;
@@ -653,7 +654,7 @@ namespace mynet::handler
 /**
          * @brief 混合代理入站状态机 (自动自适应 SOCKS4 / SOCKS5 与 HTTP Proxy)
          */
-        class HandlerInboundMixed : public MuxInboundHandler<HandlerInboundSocks, HandlerInboundHttp>
+        class HandlerInboundMixed : public Multiplexer<HandlerInboundSocks, HandlerInboundHttp>
         {
         public:
             using AuthCallback = std::function<bool(std::string_view user, std::string_view pass)>;
@@ -686,7 +687,7 @@ namespace mynet::handler
 
             void reset() noexcept override
             {
-                MuxInboundHandler::reset();
+                Multiplexer::reset();
                 mode_ = Mode::UNKNOWN;
             }
 

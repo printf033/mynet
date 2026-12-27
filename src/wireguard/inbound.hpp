@@ -6,7 +6,7 @@
 namespace mynet::handler
 {
 
-class HandlerInboundWireGuard : public HandlerInbound
+class HandlerInboundWireGuard : public Handler
     {
     private:
         std::string privateKey_{};

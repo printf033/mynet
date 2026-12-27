@@ -68,12 +68,16 @@ namespace mynet::example
         HttpEchoHandler()
         {
             setRequestHandler(
-                [](http::Request request, http::ResponseSink response)
+                [](http::IncomingRequest request)
                 {
                     http::ResponseHead head;
-                    (void)response.begin(std::move(head));
-                    (void)response.write(std::move(request.body));
-                    (void)response.finish();
+                    (void)request.response.begin(std::move(head));
+                    request.body.setEvents({
+                        .onBodyChunk =
+                            [response = request.response](std::string_view chunk)
+                        { (void)response.write(std::string(chunk)); },
+                        .onComplete = [response = request.response] { (void)response.finish(); },
+                    });
                 });
         }
     };

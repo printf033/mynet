@@ -9,7 +9,7 @@ namespace mynet::handler
 /**
      * @brief Shadowsocks AEAD 协议入站状态机处理器
      */
-    class HandlerInboundShadowsocks : public HandlerInbound
+    class HandlerInboundShadowsocks : public Handler
     {
     public:
         [[nodiscard]] bool canSplice() const noexcept override { return false; }
@@ -44,7 +44,7 @@ namespace mynet::handler
 
         void reset() noexcept override
         {
-            HandlerInbound::reset();
+            Handler::reset();
             codec_.reset();
             setCodecMode(codec_.cipherType != ShadowsocksCipher::NONE);
             targetResolved_ = false;

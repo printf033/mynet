@@ -391,7 +391,7 @@ TEST(ForwarderTest, ShadowsocksCodecSymmetricRelayViaPump)
 
 namespace
 {
-    class MemoryStreamChannel final : public IStreamChannel
+    class MemoryStreamChannel final : public Stream
     {
     public:
         std::string rxQueue{};

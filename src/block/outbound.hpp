@@ -9,9 +9,10 @@ namespace mynet::handler
 /**
      * @brief 广义代理协议：拦截阻断出站处理器 (Block Outbound Proxy Handler)
      */
-    class HandlerOutboundBlock : public HandlerOutbound
+    class HandlerOutboundBlock : public Handler
     {
     public:
+        [[nodiscard]] inline OutboundStage stage() const noexcept { return outboundStage(); }
         [[nodiscard]] bool canSplice() const noexcept override { return false; }
 
         HandlerOutboundBlock() noexcept
@@ -22,7 +23,7 @@ namespace mynet::handler
 
         void reset() noexcept override
         {
-            HandlerOutbound::reset();
+            Handler::reset();
             setCloseAfterResponse(true);
             setStage(OutboundStage::ERROR);
         }

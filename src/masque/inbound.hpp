@@ -6,7 +6,7 @@
 namespace mynet::handler
 {
 
-class HandlerInboundMasque : public HandlerInbound
+class HandlerInboundMasque : public Handler
     {
     public:
         void handle() override

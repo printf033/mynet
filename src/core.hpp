@@ -188,7 +188,7 @@ namespace mynet
                     const bool enableSniffing = inCfg.enableSniffing;
                     http3Acceptor->setConnectHandler(
                         [this, inboundTag, enableSniffing](const http::Request &request,
-                                                           std::shared_ptr<IStreamChannel> channel)
+                                                           std::shared_ptr<Stream> channel)
                         {
                             if (request.method != "CONNECT" || request.authority.empty() || channel == nullptr)
                             {
@@ -320,7 +320,7 @@ namespace mynet
                     }
                     if (inCfg.transport.alpnProtocols.find("h2") != std::string::npos)
                     {
-                        openaiAcc->useHttpInbound<handler::HandlerInboundHttp2>();
+                        openaiAcc->useHttpInbound<handler::HandlerInboundHttp2<>>();
                         if (openaiAcc->apiKey().empty() && agentGroup_ != nullptr)
                         {
                             if (auto def = agentGroup_->defaultRuntime(); def != nullptr && !def->apiKey.empty())
@@ -1177,7 +1177,7 @@ namespace mynet
          */
         CoreDispatchResult dispatch(Handler &inbound, int inFd = -1, std::string_view inboundTag = "",
                                     bool enableSniffing = true, bool ownsOutboundFd = false,
-                                    std::shared_ptr<IStreamChannel> inboundChannel = nullptr,
+                                    std::shared_ptr<Stream> inboundChannel = nullptr,
                                     std::unique_ptr<Handler> ownedInbound = nullptr)
         {
             CoreDispatchResult result;
@@ -1490,7 +1490,8 @@ namespace mynet
                                     {
                                         h->setLoopScheduler(
                                             [this](std::function<void()> task) { engine_.loop().queueInLoop(std::move(task)); },
-                                            [this, clientFd]() { engine_.flushConnection(clientFd); });
+                                            [this, clientFd]() { engine_.flushConnection(clientFd); },
+                                            [this]() { return engine_.loop().isInLoopThread(); });
                                     }
                                     const std::string inboundTag = acc->tag();
                                     const uint16_t inboundPort = acc->port();

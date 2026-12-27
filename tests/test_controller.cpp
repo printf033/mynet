@@ -2,6 +2,7 @@
 #include "core.hpp"
 #include "geo.hpp"
 #include "process.hpp"
+#include "test_config_support.hpp"
 #include <arpa/inet.h>
 #include <chrono>
 #include <filesystem>
@@ -21,8 +22,15 @@ namespace
     std::string httpExchange(Controller<> &controller, const std::string &request)
     {
         handler::HandlerInboundHttp inbound(
-            [&controller](http::Request req, http::ResponseSink sink) {
-                controller.handleRequest(std::move(req), std::move(sink));
+            [&controller](http::IncomingRequest incoming) {
+                http::collectRequestBody(incoming.body,
+                                         [&controller, head = std::move(incoming.head),
+                                          sink = std::move(incoming.response)](std::string body) mutable
+                                         {
+                                             http::Request req = http::requestFromHead(std::move(head));
+                                             req.body = std::move(body);
+                                             controller.handleRequest(std::move(req), std::move(sink));
+                                         });
             });
         [[maybe_unused]] auto appendResult = inbound.appendRequest(request);
         inbound.handle();
