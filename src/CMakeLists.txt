@@ -82,8 +82,7 @@ target_link_libraries(mynet INTERFACE
 )
 
 if(ANDROID)
-    find_library(ANDROID_LOG_LIB log REQUIRED)
-    target_link_libraries(mynet INTERFACE ${ANDROID_LOG_LIB})
+    target_link_libraries(mynet INTERFACE log)
 endif()
 
 find_package(PkgConfig QUIET)
