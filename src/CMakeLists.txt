@@ -16,18 +16,17 @@ target_compile_options(mynet INTERFACE
 )
 
 if(ANDROID)
-    find_library(CRYPTO_LIB crypto)
-    find_library(SSL_LIB ssl)
-    if(NOT TARGET OpenSSL::SSL)
-        add_library(OpenSSL::SSL INTERFACE IMPORTED)
-        target_link_libraries(OpenSSL::SSL INTERFACE ${SSL_LIB} ${CRYPTO_LIB})
-    endif()
     option(MYNET_ENABLE_URING "Enable Linux io_uring Proactor engine" OFF)
+    # NDK defines ANDROID (which conflicts with the TLS fingerprint enum) and
+    # gates libc++ stop_token/jthread behind its experimental feature switch.
+    target_compile_options(mynet INTERFACE $<$<CXX_COMPILER_ID:Clang>:-UANDROID>)
+    target_compile_definitions(mynet INTERFACE
+        $<$<CXX_COMPILER_ID:Clang>:_LIBCPP_ENABLE_EXPERIMENTAL>
+    )
 else()
-    find_package(OpenSSL REQUIRED)
-    find_package(ZLIB REQUIRED)
     option(MYNET_ENABLE_URING "Enable Linux io_uring Proactor engine" ON)
 endif()
+find_package(ZLIB REQUIRED)
 find_package(Threads REQUIRED)
 
 # -----------------------------------------------------------------------------
@@ -78,12 +77,17 @@ target_link_libraries(mynet INTERFACE
     ZLIB::ZLIB
     Threads::Threads
     $<$<BOOL:${MYNET_ENABLE_URING}>:uring>
-    llhttp
+    mynet_llhttp
     ${MYNET_QUIC_LIBRARIES}
 )
 
+if(ANDROID)
+    find_library(ANDROID_LOG_LIB log REQUIRED)
+    target_link_libraries(mynet INTERFACE ${ANDROID_LOG_LIB})
+endif()
+
 find_package(PkgConfig QUIET)
-if(PKG_CONFIG_FOUND)
+if(PKG_CONFIG_FOUND AND NOT ANDROID)
     pkg_check_modules(LIBBPF QUIET IMPORTED_TARGET libbpf)
     if(TARGET PkgConfig::LIBBPF)
         target_link_libraries(mynet INTERFACE PkgConfig::LIBBPF)
@@ -99,7 +103,7 @@ find_program(CLANG_BPF_EXE clang)
 # eBPF 内核态字节码的编译依赖 <bpf/bpf_helpers.h>（libbpf 头文件）。
 # 缺少该头文件（未安装 libbpf-dev）时跳过 BPF 目标，避免无条件触发 clang -target bpf 编译失败。
 find_path(MYNET_BPF_HELPER_HEADER bpf/bpf_helpers.h)
-if(CLANG_BPF_EXE AND MYNET_BPF_HELPER_HEADER)
+if(NOT ANDROID AND CLANG_BPF_EXE AND MYNET_BPF_HELPER_HEADER)
     set(MYNET_BPF_SRC "${CMAKE_CURRENT_SOURCE_DIR}/ebpf.bpf.c")
     set(MYNET_BPF_OBJ "${CMAKE_CURRENT_BINARY_DIR}/ebpf.bpf.o")
     set(MYNET_BPF_EMBED "${CMAKE_CURRENT_SOURCE_DIR}/ebpfEmbedded.hpp")
@@ -116,7 +120,7 @@ if(CLANG_BPF_EXE AND MYNET_BPF_HELPER_HEADER)
         VERBATIM
     )
     add_custom_target(mynet_bpf ALL DEPENDS "${MYNET_BPF_OBJ}")
-elseif(NOT MYNET_BPF_HELPER_HEADER)
+elseif(NOT ANDROID AND NOT MYNET_BPF_HELPER_HEADER)
     message(STATUS "mynet: bpf/bpf_helpers.h not found; skipping eBPF bytecode target")
 endif()
 
@@ -144,6 +148,9 @@ if(MYNET_ENABLE_LUA)
 
     add_library(mynet_lua INTERFACE)
     add_library(mynet::mynet_lua ALIAS mynet_lua)
+    if(ANDROID)
+        target_link_directories(mynet_lua INTERFACE ${LUAJIT_LIBRARY_DIRS})
+    endif()
     target_link_libraries(mynet_lua INTERFACE
         mynet::mynet
         mylog::mylog_lua

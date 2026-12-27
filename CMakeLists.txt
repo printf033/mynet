@@ -92,6 +92,22 @@ add_subdirectory(thirdparty/mylog)
 # -----------------------------------------------------------------------------
 enable_language(C)
 
+# Make OpenSSL's imported targets visible to all subdirectories. ngtcp2 also
+# requires OpenSSL, and mynet links against the same targets on Linux/Android.
+find_package(OpenSSL 1.1.1 REQUIRED)
+
+# Build the pinned llhttp sources in-tree so Linux and Android use the same
+# parser implementation without requiring a separately installed package.
+add_library(mynet_llhttp STATIC
+    thirdparty/llhttp/src/llhttp.c
+    thirdparty/llhttp/src/http.c
+    thirdparty/llhttp/src/api.c
+)
+set_target_properties(mynet_llhttp PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(mynet_llhttp PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/llhttp/include>
+)
+
 # Subproject options (static, library-only, OpenSSL backend)
 set(ENABLE_LIB_ONLY ON)
 set(ENABLE_STATIC_LIB ON)
