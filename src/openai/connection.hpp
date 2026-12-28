@@ -7,7 +7,7 @@ namespace mynet::openai
     /**
      * @brief OpenAI 兼容协议专属流式连接会话实现
      *
-     * 继承自统一的 Connection。
+     * 继承自统一的 Connection，与 vless::ConnectionVless 对齐。
      */
     class ConnectionOpenAi : public Connection
     {

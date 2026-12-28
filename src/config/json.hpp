@@ -419,22 +419,98 @@ namespace mynet::json
                         break;
                     case 'u':
                     {
-                        // 4 字节十六进制 unicode 字符转义 (简易 UTF-8 拼接)
-                        if (cursor_ + 4 > src_.size())
+                        // 4 字节十六进制 unicode 字符转义，按 JSON 规范解码为 UTF-8（含代理对处理）
+                        const auto hexDigit = [](char h) noexcept -> int
                         {
-                            return std::unexpected(errorAt("Truncated \\u unicode escape"));
+                            if (h >= '0' && h <= '9')
+                                return h - '0';
+                            if (h >= 'a' && h <= 'f')
+                                return h - 'a' + 10;
+                            if (h >= 'A' && h <= 'F')
+                                return h - 'A' + 10;
+                            return -1;
+                        };
+                        auto readHex4 = [&]() -> std::expected<uint32_t, std::string>
+                        {
+                            uint32_t cp = 0;
+                            for (int i = 0; i < 4; ++i)
+                            {
+                                if (eof())
+                                    return std::unexpected(errorAt("Truncated \\u unicode escape"));
+                                const int v = hexDigit(advance());
+                                if (v < 0)
+                                    return std::unexpected(errorAt("Invalid hex digit in \\u unicode escape"));
+                                cp = (cp << 4) | static_cast<uint32_t>(v);
+                            }
+                            return cp;
+                        };
+                        const auto cpRes = readHex4();
+                        if (!cpRes.has_value())
+                        {
+                            return std::unexpected(cpRes.error());
                         }
-                        cursor_ += 4;
-                        out.push_back('?');
+                        uint32_t scalar = *cpRes;
+                        // 高代理项后跟随 \uDC00-\uDFFF 低代理项时合并为码点
+                        if (scalar >= 0xD800 && scalar <= 0xDBFF && cursor_ + 6 <= src_.size() &&
+                            src_[cursor_] == '\\' && src_[cursor_ + 1] == 'u')
+                        {
+                            const size_t saved = cursor_;
+                            cursor_ += 2;
+                            uint32_t lo = 0;
+                            bool ok = true;
+                            for (int i = 0; i < 4 && ok; ++i)
+                            {
+                                const int v = hexDigit(src_[cursor_++]);
+                                ok = v >= 0;
+                                lo = (lo << 4) | static_cast<uint32_t>(v);
+                            }
+                            if (ok && lo >= 0xDC00 && lo <= 0xDFFF)
+                            {
+                                scalar = 0x10000 + ((scalar - 0xD800) << 10) + (lo - 0xDC00);
+                            }
+                            else
+                            {
+                                cursor_ = saved; // 非法低代理项，回退按孤立高代理项处理
+                            }
+                        }
+                        // RFC 8259: 孤立代理项非法，拒绝以避免产生非法 UTF-8
+                        if (scalar >= 0xD800 && scalar <= 0xDFFF)
+                        {
+                            return std::unexpected(errorAt("Unpaired surrogate escape in string"));
+                        }
+                        // 标准 UTF-8 编码
+                        if (scalar < 0x80)
+                        {
+                            out.push_back(static_cast<char>(scalar));
+                        }
+                        else if (scalar < 0x800)
+                        {
+                            out.push_back(static_cast<char>(0xC0 | (scalar >> 6)));
+                            out.push_back(static_cast<char>(0x80 | (scalar & 0x3F)));
+                        }
+                        else if (scalar < 0x10000)
+                        {
+                            out.push_back(static_cast<char>(0xE0 | (scalar >> 12)));
+                            out.push_back(static_cast<char>(0x80 | ((scalar >> 6) & 0x3F)));
+                            out.push_back(static_cast<char>(0x80 | (scalar & 0x3F)));
+                        }
+                        else
+                        {
+                            out.push_back(static_cast<char>(0xF0 | (scalar >> 18)));
+                            out.push_back(static_cast<char>(0x80 | ((scalar >> 12) & 0x3F)));
+                            out.push_back(static_cast<char>(0x80 | ((scalar >> 6) & 0x3F)));
+                            out.push_back(static_cast<char>(0x80 | (scalar & 0x3F)));
+                        }
                         break;
                     }
                     default:
-                        out.push_back(esc);
-                        break;
+                        return std::unexpected(errorAt("Invalid escape sequence in string"));
                     }
                 }
                 else
                 {
+                    if (static_cast<unsigned char>(c) < 0x20)
+                        return std::unexpected(errorAt("Unescaped control character in string"));
                     out.push_back(c);
                 }
             }
@@ -472,6 +548,16 @@ namespace mynet::json
             if (peek() == '-')
             {
                 advance();
+                // RFC 8259: '-' 后必须紧跟数字
+                if (eof() || !std::isdigit(static_cast<unsigned char>(peek())))
+                    return std::unexpected(errorAt("Malformed number: '-' must be followed by a digit"));
+            }
+            // 前导零检查：不允许 "01"、"012"
+            if (peek() == '0')
+            {
+                advance();
+                if (!eof() && std::isdigit(static_cast<unsigned char>(peek())))
+                    return std::unexpected(errorAt("Malformed number: leading zero not allowed"));
             }
             while (!eof() && std::isdigit(static_cast<unsigned char>(peek())))
             {
@@ -483,6 +569,9 @@ namespace mynet::json
             {
                 isFloat = true;
                 advance();
+                // RFC 8259: '.' 后必须紧跟至少一位数字
+                if (eof() || !std::isdigit(static_cast<unsigned char>(peek())))
+                    return std::unexpected(errorAt("Malformed number: '.' must be followed by a digit"));
                 while (!eof() && std::isdigit(static_cast<unsigned char>(peek())))
                 {
                     advance();
@@ -492,10 +581,13 @@ namespace mynet::json
             {
                 isFloat = true;
                 advance();
+                // RFC 8259: 指数符号后必须紧跟至少一位数字
                 if (!eof() && (peek() == '+' || peek() == '-'))
                 {
                     advance();
                 }
+                if (eof() || !std::isdigit(static_cast<unsigned char>(peek())))
+                    return std::unexpected(errorAt("Malformed number: exponent must contain digits"));
                 while (!eof() && std::isdigit(static_cast<unsigned char>(peek())))
                 {
                     advance();
@@ -517,6 +609,18 @@ namespace mynet::json
 
             int64_t val = 0;
             auto [ptr, ec] = std::from_chars(numStr.data(), numStr.data() + numStr.size(), val);
+            if (ec == std::errc::result_out_of_range)
+            {
+                // RFC 8259 允许任意精度数字：超出 int64 范围时回退为 double（与 JS/cJSON 行为一致）
+                std::string s(numStr);
+                char *end = nullptr;
+                double d = std::strtod(s.c_str(), &end);
+                if (end != s.c_str() + s.size())
+                {
+                    return std::unexpected(errorAt("Malformed integer number"));
+                }
+                return Value(d);
+            }
             if (ec != std::errc())
             {
                 return std::unexpected(errorAt("Malformed integer number"));

@@ -19,6 +19,7 @@
 #include "connection.hpp"
 #include "http/inbound.hpp"
 #include "http/outbound.hpp"
+#include "openai/acceptor.hpp"
 #include "socks/socks4_protocol.hpp"
 #include "socks/inbound.hpp"
 #include "socks/socks5_protocol.hpp"
@@ -105,6 +106,8 @@ namespace
         auto registerExternalAcceptors = [&](const mynet::MynetConfig &currentCfg)
         {
             apiController.reset();
+            core.acceptors().registerAcceptor(
+                std::make_shared<mynet::AcceptorOpenAi>("openai-api", currentCfg.server.host, 4222));
             if (currentCfg.controller.enabled)
             {
                 apiController = std::make_shared<ControllerT>(&core, currentCfg.controller);

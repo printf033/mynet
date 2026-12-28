@@ -155,10 +155,6 @@ namespace mynet::clash
                 else
                     respond(200, "application/json", handleAgentEvents(query));
             }
-            else if (path == "/v1/models" && request.method == http::method::kGet)
-                respond(200, "application/json", handleV1Models());
-            else if (path == "/v1/chat/completions" && request.method == http::method::kPost)
-                handleV1ChatCompletions(request.body, request.keepAlive, std::move(sink), h);
             else
                 respond(404, "application/json", R"({"error":"Not Found"})");
         }
@@ -437,71 +433,6 @@ namespace mynet::clash
                 return R"({"sessions":[]})";
             }
             return core_->agentGroup()->snapshotRunsJson();
-        }
-
-        [[nodiscard]] std::string handleV1Models() const
-        {
-            std::vector<std::string> models;
-            if (core_ != nullptr && core_->agentGroup() != nullptr && core_->agentGroup()->enabled())
-            {
-                models = core_->agentGroup()->listModelIds();
-            }
-            std::string body = R"({"object":"list","data":[)";
-            for (size_t i = 0; i < models.size(); ++i)
-            {
-                if (i != 0)
-                    body.push_back(',');
-                body += R"({"id":")" + models[i] + R"(","object":"model","created":0,"owned_by":"mynet")";
-                if (core_ != nullptr && core_->agentGroup() != nullptr)
-                {
-                    const size_t contextWindow =
-                        core_->agentGroup()->modelContextWindow(models[i]);
-                    if (contextWindow > 0)
-                    {
-                        body += R"(,"context_window":)" + std::to_string(contextWindow);
-                    }
-                }
-                body.push_back('}');
-            }
-            body += "]}";
-            return body;
-        }
-
-        void handleV1ChatCompletions(std::string_view body, bool keepAlive, http::ResponseSink responseSink,
-                                     Handler *h = nullptr)
-        {
-            auto parsed = mynet::json::parse(body);
-            if (!parsed.has_value() || !parsed->isObject())
-            {
-                sendJsonResponse(responseSink, keepAlive, 400,
-                                 openai::renderErrorJson("invalid JSON request body", "invalid_request_error"));
-                return;
-            }
-
-            auto reqRes = openai::parseChatRequestJson(*parsed);
-            if (!reqRes.has_value())
-            {
-                sendJsonResponse(responseSink, keepAlive, 400,
-                                 openai::renderErrorJson(reqRes.error(), "invalid_request_error"));
-                return;
-            }
-
-            const auto &req = *reqRes;
-            if (core_ == nullptr || core_->agentGroup() == nullptr ||
-                !core_->agentGroup()->canHandleRequest("", req.model))
-            {
-                sendJsonResponse(responseSink, keepAlive, 503,
-                                 openai::renderErrorJson("no active agent or route available", "service_unavailable"));
-                return;
-            }
-
-            auto ctrl = std::make_shared<handler::OpenAiResponseSink::ControlBlock>();
-            ctrl->keepAlive = keepAlive;
-            // 绑定入站 handler：使 hasLoopScheduler() 为 true，agent 回合被派发到
-            // AgentWorkerPool 工作线程执行，reactor 线程保持空闲以逐块 flush SSE。
-            ctrl->handler = h;
-            ctrl->responseSink = std::move(responseSink);
-            core_->agentGroup()->handleOpenAiRequest("", req, handler::OpenAiResponseSink(ctrl));
         }
 
         static void sendJsonResponse(const http::ResponseSink &sink, bool keepAlive, int status, std::string body)

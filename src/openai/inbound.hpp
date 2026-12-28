@@ -218,6 +218,12 @@ namespace mynet::handler
 
         void onUpgrade() noexcept override { Handler::onUpgrade(); }
 
+        void onParseError(const char *reason) noexcept override
+        {
+            Handler::onParseError(reason);
+            sendJsonError(400, "Bad Request", reason != nullptr ? reason : "malformed HTTP request");
+        }
+
         void handle() override
         {
             if (requestBytes() == 0)

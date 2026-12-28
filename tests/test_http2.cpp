@@ -259,6 +259,24 @@ TEST(OpenAiLogging, LogsLocalRequestAndResponseBodiesAtTrace)
     EXPECT_NE(captured.find("OpenAI upstream response body"), std::string::npos);
 }
 
+TEST(OpenAiInbound, MalformedHttpRequestReturnsBadRequestAndClosesConnection)
+{
+    handler::HandlerInboundOpenAi inbound;
+    ASSERT_TRUE(inbound.appendRequest("GET / HTTP/1.1\r\nBad Header\r\n\r\n"));
+
+    inbound.handle();
+
+    EXPECT_TRUE(inbound.parseFailed());
+    EXPECT_TRUE(inbound.closeAfterResponse());
+    std::string response;
+    while (inbound.hasResponse())
+    {
+        response += inbound.takeResponse();
+    }
+    EXPECT_TRUE(response.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+    EXPECT_NE(response.find("Connection: close"), std::string::npos);
+}
+
 TEST(OpenAiDialer, Http2OptionControlsAlpnAndCanBeDisabled)
 {
     auto dialer = DialerOpenAi::fromUrl("test", "https://api.example:8443/v1");

@@ -14,6 +14,13 @@
 #include "proactor.hpp"
 #endif
 
+#include <arpa/inet.h>
+#include <cerrno>
+#include <cstring>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+
 #include <gtest/gtest.h>
 
 namespace mynet::agent
@@ -2045,4 +2052,161 @@ TEST_F(AgentTest, AgentApiAndToolUseSeparateProxyOutbounds)
     EXPECT_NE(badOut.error.find("unknown outbound tag"), std::string::npos) << badOut.error;
     EXPECT_FALSE(blkOut.ok());
     EXPECT_NE(blkOut.error.find("blocked"), std::string::npos) << blkOut.error;
+}
+
+
+// 同一 keep-alive 连接上的第二个 OpenAI chat 请求应得到独立响应。
+namespace
+{
+    void setRecvTimeout(int fd, int ms)
+    {
+        timeval tv{};
+        tv.tv_sec = ms / 1000;
+        tv.tv_usec = (ms % 1000) * 1000;
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    }
+
+    // 阻塞读到包含 marker 为止，超时返回 false
+    bool readUntilMarkerWithDeadline(int fd, std::string &out, const std::string &marker, int deadlineMs)
+    {
+        const auto start = std::chrono::steady_clock::now();
+        while (out.find(marker) == std::string::npos)
+        {
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now() - start)
+                                     .count();
+            if (elapsed > deadlineMs)
+                return false;
+            setRecvTimeout(fd, 100);
+            char buf[4096];
+            const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+            if (n > 0)
+            {
+                out.append(buf, static_cast<size_t>(n));
+            }
+            else if (n < 0 && (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    std::string makeChatPostBody(const std::string &question)
+    {
+        return R"({"model":"m","stream":false,"messages":[{"role":"user","content":")" + question + R"("}]})";
+    }
+
+    std::string makeChatPost(const std::string &body)
+    {
+        return "POST /v1/chat/completions HTTP/1.1\r\n"
+               "Host: 127.0.0.1\r\n"
+               "Content-Type: application/json\r\n"
+               "Content-Length: " + std::to_string(body.size()) + "\r\n"
+               "Connection: keep-alive\r\n\r\n" + body;
+    }
+}
+
+TEST_F(AgentTest, OpenAiKeepAliveSecondRequestOnSameConnectionIsHandled)
+{
+    mynet::MynetConfig cfg = testMynetConfig();
+    mynet::InboundConfig agCfg;
+    agCfg.tag = "ka-in";
+    agCfg.protocol = "openai";
+    agCfg.host = "127.0.0.1";
+    agCfg.port = 0;
+    cfg.inbounds.push_back(agCfg);
+
+    mynet::Core<> core(cfg);
+    ASSERT_TRUE(core.start().has_value());
+
+    // 按 tag 找到本测试的 openai acceptor，不依赖顺序
+    uint16_t agPort = 0;
+    for (const auto &acc : core.acceptors().acceptors())
+    {
+        if (acc && acc->tag() == "ka-in")
+        {
+            agPort = acc->port();
+            break;
+        }
+    }
+    ASSERT_GT(agPort, 0u);
+
+    // Mock 模型：为两次请求各排一个确定性响应
+    auto model = std::make_shared<MockModel>();
+    ChatOutcome c1;
+    c1.text = "first-response-payload";
+    c1.finishReason = "stop";
+    model->enqueue(c1);
+    ChatOutcome c2;
+    c2.text = "second-response-payload";
+    c2.finishReason = "stop";
+    model->enqueue(c2);
+    core.agentRuntime()->customModel = model;
+
+    bool allOk = false;
+    std::thread cli(
+        [&]()
+        {
+            struct QuitOnExit
+            {
+                mynet::Core<> &core;
+                ~QuitOnExit() { core.quit(); }
+            } quitOnExit{core};
+
+            int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            if (fd < 0)
+            {
+                return;
+            }
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = htons(agPort);
+            if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0)
+            {
+                ::close(fd);
+                return;
+            }
+
+            // 第一个请求：必须收到响应
+            const std::string post1 = makeChatPost(makeChatPostBody("q1"));
+            if (::send(fd, post1.data(), post1.size(), 0) != static_cast<ssize_t>(post1.size()))
+            {
+                ::close(fd);
+                return;
+            }
+            std::string resp1;
+            const bool ok1 = readUntilMarkerWithDeadline(fd, resp1, "first-response-payload", 5000);
+            if (!ok1)
+            {
+                fprintf(stderr, "resp1 got %zu bytes: %.*s\n", resp1.size(), (int)resp1.size(), resp1.data());
+            }
+
+            // 第二个请求（同一 TCP 连接、连接复用）：必须也被处理
+            bool ok2 = false;
+            if (ok1)
+            {
+                const std::string post2 = makeChatPost(makeChatPostBody("q2"));
+                if (::send(fd, post2.data(), post2.size(), 0) == static_cast<ssize_t>(post2.size()))
+                {
+                    std::string resp2;
+                    ok2 = readUntilMarkerWithDeadline(fd, resp2, "second-response-payload", 5000);
+                    if (!ok2)
+                    {
+                        fprintf(stderr, "resp2 got %zu bytes: %.*s\n", resp2.size(), (int)resp2.size(), resp2.data());
+                    }
+                }
+            }
+            ::close(fd);
+            allOk = ok1 && ok2;
+        });
+
+    core.engine().loop().runAfter(std::chrono::milliseconds(15000), [&]() { core.quit(); });
+    const auto runResult = core.run();
+    cli.join();
+    core.stop();
+
+    ASSERT_TRUE(runResult.has_value());
+    EXPECT_TRUE(allOk) << "second keep-alive request was not handled";
 }

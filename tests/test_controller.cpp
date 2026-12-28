@@ -125,6 +125,17 @@ TEST(ControllerTest, RestApiEndpoints)
         EXPECT_NE(resp.find("Access-Control-Allow-Methods:"), std::string::npos);
     }
 
+    // OpenAI-compatible requests are handled by the dedicated OpenAI listener, not the controller API.
+    {
+        const std::string models = httpExchange(ctrl, "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        EXPECT_NE(models.find("404 Not Found"), std::string::npos);
+
+        const std::string completions =
+            httpExchange(ctrl, "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                               "Content-Length: 2\r\n\r\n{}");
+        EXPECT_NE(completions.find("404 Not Found"), std::string::npos);
+    }
+
 }
 
 // =============================================================================
