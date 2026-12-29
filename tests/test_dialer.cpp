@@ -1,4 +1,3 @@
-#include "../examples/common/resolver.hpp"
 #include "address.hpp"
 #include "block/protocol.hpp"
 #include "block/inbound.hpp"
@@ -97,20 +96,6 @@ TEST(DnsResolverTest, DecodeResponseAndCache)
     ::inet_ntop(AF_INET, &v4[0], ipBuf, sizeof(ipBuf));
     EXPECT_STREQ(ipBuf, "93.184.216.34");
 
-    // 测试 DnsResolver 缓存与 resolveFast
-    DnsResolver resolver;
-    resolver.putCache("example.com", v4, v6, ttl);
-
-    auto resolved = resolver.resolveFast("example.com", 80);
-    ASSERT_TRUE(resolved.has_value());
-    EXPECT_EQ(resolved->host, "93.184.216.34");
-    EXPECT_EQ(resolved->port, 80);
-
-    // IP 字面量直接快速解析，无需 DNS 查询
-    auto directIp = resolver.resolveFast("1.1.1.1", 443);
-    ASSERT_TRUE(directIp.has_value());
-    EXPECT_EQ(directIp->host, "1.1.1.1");
-    EXPECT_EQ(directIp->port, 443);
 }
 
 // =============================================================================

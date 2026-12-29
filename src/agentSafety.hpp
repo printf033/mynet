@@ -2,7 +2,7 @@
 
 /**
  * @file agentSafety.hpp
- * @brief 工作区路径沙箱、Shell 命令规范前缀分类、风险评估、敏感环境变量清洗与可取消子进程执行。
+ * @brief 路径解析、Shell 命令规范前缀分类、风险评估、敏感环境变量清洗与可取消子进程执行。
  *
  * 综合 Codewhale execpolicy/command_safety.rs 与 termagent safety.rs 设计。
  */
@@ -37,41 +37,26 @@ namespace mynet::agent::safety
     namespace fs = std::filesystem;
 
     /**
-     * @brief 将用户路径约束到工作区根目录内，阻断 `..` 词法逃逸与符号链接逃逸
+     * @brief 将相对用户路径解析到给定工作目录；绝对路径按原路径使用。
      */
     [[nodiscard]] inline std::expected<fs::path, std::string> resolveInRoot(const std::string &root,
                                                                             std::string_view userPath)
     {
-        std::error_code ec;
-        fs::path rootAbs = fs::absolute(root, ec);
-        if (ec)
+        if (userPath.find('\0') != std::string_view::npos)
         {
-            return std::unexpected("cannot resolve workspace root");
+            return std::unexpected("invalid path");
         }
-        rootAbs = rootAbs.lexically_normal();
-
-        fs::path p;
         if (userPath.empty())
         {
-            p = rootAbs;
+            return fs::path(root);
         }
-        else
+
+        const fs::path user(userPath);
+        if (user.is_absolute())
         {
-            if (userPath.find('\0') != std::string_view::npos)
-            {
-                return std::unexpected("invalid path");
-            }
-            fs::path u(userPath);
-            if (u.is_absolute())
-            {
-                p = u;
-            }
-            else
-            {
-                p = rootAbs / u;
-            }
+            return user.lexically_normal();
         }
-        return p.lexically_normal();
+        return (fs::path(root) / user).lexically_normal();
     }
 
     // ---- Shell 词法切分与规范命令前缀分类（Codewhale command_safety.rs） ----

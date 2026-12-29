@@ -129,7 +129,7 @@ namespace mynet::agent
         [[nodiscard]] static inline std::string defaultSystemPrompt(std::string_view root)
         {
             std::string s = "You are Mynet Agent, a concise and rigorous software engineering assistant "
-                            "operating inside workspace root: ";
+                            "working with files from the configured working directory: ";
             s.append(root);
             s += ". Inspect files before editing, use read-only tools in parallel when gathering "
                  "context, avoid repeating identical failing tool calls, and keep final answers grounded "

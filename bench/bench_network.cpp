@@ -1,9 +1,8 @@
-#include "../examples/common/handlers.hpp"
-#include "../examples/common/http2.hpp"
 #include "config/log.hpp"
 #include "config/tls.hpp"
 #include "connection.hpp"
 #include "error.hpp"
+#include "http/inbound.hpp"
 #include "http2/inbound.hpp"
 #include "http3/inbound_.hpp"
 #include "proactor.hpp"
@@ -37,6 +36,69 @@ using namespace mynet;
 
 namespace
 {
+
+    class BenchTcpEchoHandler : public Handler
+    {
+    public:
+        void handle() override
+        {
+            const size_t n = requestBytes();
+            if (n > 0)
+            {
+                if (auto result = pushResponse(std::string_view(requestBegin(), n)); !result)
+                {
+                    LOG_WARN("BenchTcpEchoHandler: failed to queue echo response");
+                }
+                requestClear();
+            }
+        }
+    };
+
+    class BenchUdpEchoHandler : public Handler
+    {
+    public:
+        static constexpr TransportType transport = TransportType::UDP;
+
+        void onDatagram(const sockaddr_in &peer, const char *data, size_t n) noexcept override
+        {
+            if (data != nullptr && n > 0)
+            {
+                sendTo(peer, data, n);
+            }
+        }
+    };
+
+    class BenchHttpEchoHandler : public handler::HandlerInboundHttp
+    {
+    public:
+        BenchHttpEchoHandler()
+        {
+            setRequestHandler(
+                [](http::IncomingRequest request)
+                {
+                    http::collectRequestBody(
+                        request.body,
+                        [response = std::move(request.response)](std::string body) mutable
+                        {
+                            http::ResponseHead head;
+                            if (!response.begin(std::move(head)))
+                            {
+                                LOG_WARN("BenchHttpEchoHandler: failed to begin response");
+                                return;
+                            }
+                            if (response.write(std::move(body)) != http::WriteStatus::OK)
+                            {
+                                LOG_WARN("BenchHttpEchoHandler: failed to write response body");
+                                return;
+                            }
+                            if (!response.finish())
+                            {
+                                LOG_WARN("BenchHttpEchoHandler: failed to finish response");
+                            }
+                        });
+                });
+        }
+    };
 
     inline bool checkIoUringAvailable()
     {
@@ -309,8 +371,8 @@ namespace
             return;
         }
 
-        example::UdpEchoHandler handler;
-        auto server = std::make_unique<EngineType<AcceptorBase<example::UdpEchoHandler>>>();
+        BenchUdpEchoHandler handler;
+        auto server = std::make_unique<EngineType<AcceptorBase<BenchUdpEchoHandler>>>();
         std::atomic<bool> srvFailed = false;
         std::thread srvThread(
             [&]()
@@ -423,7 +485,7 @@ namespace
         auto [certPath, keyPath] = findCertFiles();
         (void)certPath;
         (void)keyPath;
-        auto server = std::make_unique<EngineType<AcceptorBase<example::SpliceEchoHandler>>>();
+        auto server = std::make_unique<EngineType<AcceptorBase<BenchTcpEchoHandler>>>();
         std::atomic<bool> srvFailed = false;
         std::thread srvThread(
             [&]()
@@ -549,7 +611,7 @@ namespace
             return;
         }
 
-        using Handler = example::HttpEchoHandler;
+        using Handler = BenchHttpEchoHandler;
         auto server = std::make_unique<EngineType<AcceptorBase<Handler>>>();
         std::atomic<bool> srvFailed = false;
         std::thread srvThread(
@@ -898,12 +960,12 @@ int main()
 
     std::printf("[1/11] 正在测量 Reactor TCP (epoll)...          ");
     std::fflush(stdout);
-    benchTcp<Reactor<AcceptorBase<example::SpliceEchoHandler>>>("Reactor (epoll)", 19101);
+    benchTcp<Reactor<AcceptorBase<BenchTcpEchoHandler>>>("Reactor (epoll)", 19101);
     std::printf("完成\n");
 
     std::printf("[2/11] 正在测量 Proactor TCP (io_uring)...       ");
     std::fflush(stdout);
-    benchTcp<Proactor<AcceptorBase<example::SpliceEchoHandler>>>("Proactor (io_uring)", 19102);
+    benchTcp<Proactor<AcceptorBase<BenchTcpEchoHandler>>>("Proactor (io_uring)", 19102);
     std::printf("完成\n");
 
     std::printf("[3/11] 正在测量 Reactor UDP (epoll)...          ");
