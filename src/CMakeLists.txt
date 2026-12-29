@@ -158,13 +158,3 @@ if(MYNET_ENABLE_LUA)
     target_compile_definitions(mynet_lua INTERFACE MYNET_HAVE_LUA=1)
 endif()
 
-# -----------------------------------------------------------------------------
-# Standalone Proxy Kernel Executable (mynetd)
-# -----------------------------------------------------------------------------
-add_executable(mynetd mynetd.cpp)
-if(MYNET_ENABLE_LUA)
-    target_link_libraries(mynetd PRIVATE mynet::mynet_lua mynet::mynet_sanitized)
-else()
-    target_link_libraries(mynetd PRIVATE mynet::mynet mynet::mynet_sanitized)
-endif()
-

@@ -6,6 +6,7 @@
 #include "../forwarder.hpp"
 #include "frame.hpp"
 #include "qpack.hpp"
+#include "stream.hpp"
 
 #include <nghttp3/nghttp3.h>
 #include <ngtcp2/ngtcp2.h>
@@ -26,7 +27,7 @@
 
 namespace mynet::http3
 {
-    class HandlerNativeHttp3 final : public Handler
+    class HandlerInboundHttp3 final : public Handler
     {
     public:
         static constexpr mynet::TransportType transport = mynet::TransportType::UDP;
@@ -59,8 +60,17 @@ namespace mynet::http3
             size_t responseReadOffset{0};
             bool requestFinished{false};
             bool responseFinished{false};
+            bool responseHeadSent{false};
             std::function<void()> readReady{};
             bool channelClosed{false};
+
+            // 服务端模式：用户接管请求体读取与响应写回时使用的状态。
+            bool userMode{false};
+            std::shared_ptr<void> channel{}; // 实际类型 Session::StreamChannel，由 StreamChannel 侧持有强引用
+            http::RequestEvents requestEvents{};
+            std::function<bool(http::ResponseHead)> responseHeadHandler{};
+            std::function<mynet::http::WriteStatus(std::string)> responseWrite{};
+            std::function<bool()> responseFinish{};
 
             RequestState() { request.majorVersion = 3; }
         };
@@ -68,7 +78,11 @@ namespace mynet::http3
         class Session : public std::enable_shared_from_this<Session>
         {
         public:
-            HandlerNativeHttp3 *owner{};
+            class StreamChannel;
+
+        public:
+            HandlerInboundHttp3 *owner{};
+            std::shared_ptr<Session> selfPtr{}; // 由 onDatagram 创建后回填，供 StreamChannel 构造使用
             sockaddr_in peer{};
             sockaddr_in local{};
             ngtcp2_path path{};
@@ -80,7 +94,7 @@ namespace mynet::http3
             std::unordered_map<int64_t, std::shared_ptr<RequestState>> requests{};
             bool closed{false};
 
-            Session(HandlerNativeHttp3 *owner, const sockaddr_in &peer, const sockaddr_in &local)
+            Session(HandlerInboundHttp3 *owner, const sockaddr_in &peer, const sockaddr_in &local)
                 : owner(owner), peer(peer), local(local)
             {
                 path.local = {reinterpret_cast<ngtcp2_sockaddr *>(&this->local), sizeof(this->local)};
@@ -136,25 +150,112 @@ namespace mynet::http3
                 return 0;
             }
 
-            class StreamChannel final : public Stream
+            class StreamChannel final : public StreamHttp3Base, public std::enable_shared_from_this<StreamChannel>
             {
+            public:
                 std::shared_ptr<Session> session_{};
-                int64_t streamId_{-1};
+
+            private:
+                std::shared_ptr<RequestState> statePtr_{};
 
                 RequestState *state() const noexcept
                 {
-                    if (!session_)
+                    return statePtr_.get();
+                }
+
+                /// @brief 服务端模式：把用户侧请求体事件泵到 QUIC 线程。
+                void pumpRequestEvents() const noexcept
+                {
+                    auto *s = state();
+                    if (s == nullptr || !s->requestEvents.onBodyChunk)
                     {
-                        return nullptr;
+                        return;
                     }
-                    auto it = session_->requests.find(streamId_);
-                    return it == session_->requests.end() ? nullptr : it->second.get();
+                    std::weak_ptr<StreamChannel> weakChannel =
+                        const_cast<StreamChannel *>(this)->shared_from_this();
+                    std::weak_ptr<Session> sessionPtr{session_};
+                    const int64_t streamId = streamId_;
+                    auto pumpTask = [weakChannel, sessionPtr, streamId,
+                                     events = s->requestEvents]() mutable
+                    {
+                        auto self = weakChannel.lock();
+                        auto session = sessionPtr.lock();
+                        if (self == nullptr || session == nullptr)
+                        {
+                            return;
+                        }
+                        auto it = session->requests.find(streamId);
+                        if (it == session->requests.end())
+                        {
+                            return;
+                        }
+                        auto &state = *it->second;
+                        if (events.onHeaders)
+                        {
+                            events.onHeaders(http::requestHeadFromRequest(state.request));
+                            events.onHeaders = {};
+                        }
+                        if (events.onBodyChunk)
+                        {
+                            const std::string body = std::move(state.receivedBody);
+                            state.receivedBody.clear();
+                            state.bodyReadOffset = 0;
+                            events.onBodyChunk(std::string_view(body));
+                        }
+                        if (events.onComplete)
+                        {
+                            if (state.requestFinished)
+                            {
+                                auto onComplete = std::move(events.onComplete);
+                                onComplete();
+                            }
+                        }
+                        else if (state.requestFinished && !state.responseHeadSent)
+                        {
+                            // 用户从未提交响应：默认 404 结束该流。
+                            session->submitStatus(streamId, 404);
+                        }
+                    };
+                    auto post = session_->owner->loopSchedulerPost();
+                    if (post)
+                    {
+                        post(std::move(pumpTask));
+                    }
+                    else
+                    {
+                        pumpTask();
+                    }
                 }
 
             public:
-                StreamChannel(std::shared_ptr<Session> session, int64_t streamId)
-                    : session_(std::move(session)), streamId_(streamId)
+                StreamChannel(const std::shared_ptr<Session> &session, int64_t streamId)
+                    : session_(std::move(session))
                 {
+                    this->streamId_ = streamId;
+                    auto &requests = session_->requests;
+                    auto it = requests.find(streamId_);
+                    if (it != requests.end())
+                    {
+                        statePtr_ = it->second;
+                    }
+                }
+
+                mynet::http::WriteStatus appendUserResponseBody(std::string body) const noexcept
+                {
+                    auto *st = state();
+                    if (st == nullptr || st->channelClosed || session_ == nullptr ||
+                        st->responseBody.size() + body.size() > 16 * 1024 * 1024)
+                    {
+                        return mynet::http::WriteStatus::CLOSED;
+                    }
+                    st->responseBody.append(body);
+                    if (session_->http == nullptr ||
+                        nghttp3_conn_resume_stream(session_->http, streamId_) != 0 || !session_->flush())
+                    {
+                        return mynet::http::WriteStatus::CLOSED;
+                    }
+                    session_->owner->flushAsyncWrite();
+                    return mynet::http::WriteStatus::OK;
                 }
 
                 bool acceptTunnel()
@@ -251,12 +352,168 @@ namespace mynet::http3
                     }
                     s->channelClosed = true;
                     s->responseFinished = true;
+                    s->requestEvents.onComplete = {};
+                    s->requestEvents.onBodyChunk = {};
                     if (session_->http != nullptr)
                     {
                         (void)nghttp3_conn_resume_stream(session_->http, streamId_);
                         (void)session_->flush();
                         session_->owner->flushAsyncWrite();
                     }
+                }
+
+            public:
+                // ---- 服务端模式：将用户回调接到 HTTP 语义的响应/请求体接口上 ----
+
+                /// @brief 注册用户请求体事件（onHeaders/onBodyChunk/onComplete/onError）。
+                void setUserRequestEvents(http::RequestEvents events) const noexcept
+                {
+                    auto *s = state();
+                    if (s != nullptr && events.onBodyChunk)
+                    {
+                        s->requestEvents = std::move(events);
+                        pumpRequestEvents();
+                    }
+                }
+
+                /**
+                 * @brief 注册响应头（HTTP/2 对齐：sink.begin(head) 即提交状态与头）。
+                 * @return 成功注册返回 true；流已失效返回 false。
+                 */
+                bool setUserResponseHeadHandler(std::function<bool(http::ResponseHead)> handler) const noexcept
+                {
+                    auto *s = state();
+                    if (s == nullptr)
+                    {
+                        return false;
+                    }
+                    if (handler)
+                    {
+                        s->responseHeadHandler = std::move(handler);
+                        return true;
+                    }
+                    return false;
+                }
+
+                /**
+                 * @brief 注册响应体写出/完成接口（对齐 MessageSink 的 write/finish 语义）。
+                 * @return 成功注册返回 true。
+                 */
+                bool setUserResponseBodyHandler(std::function<mynet::http::WriteStatus(std::string)> write,
+                                               std::function<bool()> finish) const noexcept                {
+                    auto *s = state();
+                    if (s == nullptr)
+                    {
+                        return false;
+                    }
+                    s->responseWrite = std::move(write);
+                    s->responseFinish = std::move(finish);
+                    return true;
+                }
+
+                /**
+                 * @brief 构造与 http2 对齐的 http::ResponseSink 句柄（begin 提交状态与头，write/finish 写出体）。
+                 */
+                http::MessageSink<http::ResponseHead> userResponseSink() const
+                {
+                    auto channel = const_cast<StreamChannel *>(this)->shared_from_this();
+                    auto *s = state();
+                    http::MessageSink<http::ResponseHead> sink;
+                    if (s == nullptr)
+                    {
+                        return sink;
+                    }
+                    const int64_t streamId = streamId_;
+                    // begin：用户提交响应头（:status + 常规头）。
+                    sink = http::MessageSink<http::ResponseHead>(
+                        [weakChannel = std::weak_ptr<StreamChannel>(channel), streamId](http::ResponseHead head) mutable
+                        {
+                            auto self = weakChannel.lock();
+                            auto *st = self ? self->state() : nullptr;
+                            if (self == nullptr || st == nullptr)
+                            {
+                                return false;
+                            }
+                            const bool ok =
+                                self->session_->submitResponseHead(streamId, static_cast<unsigned>(head.statusCode),
+                                                                   head.statusText, head.headers);
+                            if (ok)
+                            {
+                                st->responseHeadSent = true;
+                            }
+                            return ok;
+                        },
+                        [weakChannel = std::weak_ptr<StreamChannel>(channel)](std::string chunk) mutable
+                        {
+                            auto self = weakChannel.lock();
+                            auto *st = self ? self->state() : nullptr;
+                            if (st == nullptr || st->responseWrite)
+                            {
+                                return mynet::http::WriteStatus::CLOSED;
+                            }
+                            return self->appendUserResponseBody(std::move(chunk));
+                        },
+                        [weakChannel = std::weak_ptr<StreamChannel>(channel), streamId]() mutable
+                        {
+                            auto self = weakChannel.lock();
+                            auto *st = self ? self->state() : nullptr;
+                            if (st == nullptr || st->responseFinish)
+                            {
+                                return false;
+                            }
+                            st->responseFinished = true;
+                            if (self != nullptr && self->session_ != nullptr)
+                            {
+                                self->session_->closeRequestStream(streamId);
+                            }
+                            return true;
+                        },
+                        [weakChannel = std::weak_ptr<StreamChannel>(channel)](std::string reason) mutable
+                        {
+                            auto self = weakChannel.lock();
+                            if (self != nullptr)
+                            {
+                                self->closeChannel();
+                            }
+                            (void)reason;
+                        },
+                        [weakChannel = std::weak_ptr<StreamChannel>(channel)]() mutable
+                        {
+                            auto self = weakChannel.lock();
+                            if (self != nullptr)
+                            {
+                                self->closeChannel();
+                            }
+                        });
+                    return sink;
+                }
+
+                /**
+                 * @brief 构造与 http2 对齐的 http::RequestReader 句柄（推送式请求体事件）。
+                 */
+                http::MessageReader<http::RequestHead> userRequestReader() const
+                {
+                    auto channel = const_cast<StreamChannel *>(this)->shared_from_this();
+                    const int64_t streamId = streamId_;
+                    return http::MessageReader<http::RequestHead>(
+                        [weakChannel = std::weak_ptr<StreamChannel>(channel), streamId](http::RequestEvents events) mutable
+                        {
+                            auto self = weakChannel.lock();
+                            if (self != nullptr)
+                            {
+                                self->setUserRequestEvents(std::move(events));
+                            }
+                        },
+                        [] {},
+                        [] {},
+                        [weakChannel = std::weak_ptr<StreamChannel>(channel)]() mutable
+                        {
+                            auto self = weakChannel.lock();
+                            if (self != nullptr)
+                            {
+                                self->closeChannel();
+                            }
+                        });
                 }
             };
 
@@ -313,14 +570,29 @@ namespace mynet::http3
             {
                 auto &self = *static_cast<Session *>(connData);
                 auto it = self.requests.find(streamId);
-                if (it != self.requests.end() && it->second->isConnect && !it->second->responseSubmitted)
+                if (it == self.requests.end())
                 {
-                    auto channel = std::make_shared<StreamChannel>(self.shared_from_this(), streamId);
-                    const bool accepted = self.owner->connectHandler_ &&
-                                          self.owner->connectHandler_(it->second->request, channel);
-                    if (accepted)
+                    return 0;
+                }
+                auto &state = *it->second;
+                if (state.isConnect)
+                {
+                    if (state.responseSubmitted)
                     {
-                        if (!channel->acceptTunnel())
+                        return 0;
+                    }
+                    if (self.owner->connectHandler_)
+                    {
+                        auto channel = std::make_shared<StreamChannel>(self.selfPtr, streamId);
+                        const bool accepted = self.owner->connectHandler_(state.request, channel);
+                        if (accepted)
+                        {
+                            if (!channel->acceptTunnel())
+                            {
+                                return NGHTTP3_ERR_CALLBACK_FAILURE;
+                            }
+                        }
+                        else if (!self.submitStatus(streamId, 501))
                         {
                             return NGHTTP3_ERR_CALLBACK_FAILURE;
                         }
@@ -329,6 +601,20 @@ namespace mynet::http3
                     {
                         return NGHTTP3_ERR_CALLBACK_FAILURE;
                     }
+                    // 服务端模式：请求头即请求，体由用户回调异步消费。
+                    else if (self.owner->requestHandler_)
+                    {
+                        state.userMode = true;
+                        state.channel = std::static_pointer_cast<void>(std::make_shared<StreamChannel>(self.selfPtr, streamId));
+                        self.owner->startUserRequest(streamId, std::static_pointer_cast<RequestState>(state.channel));
+                    }
+                }
+                else if (self.owner->requestHandler_)
+                {
+                    // 服务端模式：头帧到达即回调用户（与 http2 的 startRequestStream 对齐）。
+                    state.userMode = true;
+                    state.channel = std::static_pointer_cast<void>(std::make_shared<StreamChannel>(self.selfPtr, streamId));
+                    self.owner->startUserRequest(streamId, std::static_pointer_cast<RequestState>(state.channel));
                 }
                 if (fin)
                 {
@@ -343,14 +629,19 @@ namespace mynet::http3
                 auto it = self.requests.find(streamId);
                 if (it != self.requests.end())
                 {
-                    it->second->requestFinished = true;
-                    if (it->second->readReady)
+                    auto &state = *it->second;
+                    state.requestFinished = true;
+                    // 服务端模式下由用户的 onComplete 负责提交响应，这里不再默认 501。
+                    if (!state.userMode)
                     {
-                        it->second->readReady();
-                    }
-                    if (!it->second->responseSubmitted && !self.submitStatus(streamId, 501))
-                    {
-                        return NGHTTP3_ERR_CALLBACK_FAILURE;
+                        if (state.readReady)
+                        {
+                            state.readReady();
+                        }
+                        if (!state.responseSubmitted && !self.submitStatus(streamId, 501))
+                        {
+                            return NGHTTP3_ERR_CALLBACK_FAILURE;
+                        }
                     }
                 }
                 return 0;
@@ -367,7 +658,15 @@ namespace mynet::http3
                     return NGHTTP3_ERR_CALLBACK_FAILURE;
                 }
                 it->second->receivedBody.append(reinterpret_cast<const char *>(data), len);
-                if (it->second->readReady)
+                if (it->second->userMode)
+                {
+                    auto events = it->second->requestEvents.onBodyChunk;
+                    if (events)
+                    {
+                        events(std::string_view(reinterpret_cast<const char *>(data), len));
+                    }
+                }
+                else if (it->second->readReady)
                 {
                     it->second->readReady();
                 }
@@ -390,12 +689,21 @@ namespace mynet::http3
                     return NGHTTP3_ERR_CALLBACK_FAILURE;
                 }
                 auto &state = *it->second;
+                if (state.responseBody.empty() && state.responseFinished)
+                {
+                    // EOF 已交付，流生命周期结束。
+                    self.requests.erase(streamId);
+                    return 0;
+                }
                 const size_t available = state.responseBody.size() - state.responseReadOffset;
                 if (available == 0)
                 {
                     if (state.responseFinished)
                     {
                         *flags |= NGHTTP3_DATA_FLAG_EOF;
+                        state.responseReadOffset = 0; // 体已交付，归零以便状态机安全释放
+                        state.responseBody.clear();
+                        self.requests.erase(streamId);
                         return 0;
                     }
                     return NGHTTP3_ERR_WOULDBLOCK;
@@ -433,6 +741,68 @@ namespace mynet::http3
                 }
                 it->second->responseSubmitted = true;
                 return true;
+            }
+
+            /// @brief 服务端模式：提交响应头（status + 常规头），可选携带 DATA 体。
+            bool submitResponseHead(int64_t streamId, unsigned status, std::string_view statusText,
+                                    std::span<const http::Header> headers)
+            {
+                auto it = requests.find(streamId);
+                if (it == requests.end() || it->second->responseHeadSent || it->second->responseSubmitted ||
+                    http == nullptr)
+                {
+                    return false;
+                }
+                std::string statusValue = statusText.empty() ? std::to_string(status)
+                                                             : std::to_string(status) + " " + std::string(statusText);
+                std::string statusName{":status"};
+                // nghttp3 在 submit_response 期间即拷贝头字段，这里的存储可安全放在栈上。
+                std::vector<std::string> ownedNames;
+                ownedNames.reserve(headers.size() * 2 + 1);
+                ownedNames.push_back(std::move(statusName));
+                std::vector<nghttp3_nv> fields;
+                fields.reserve(headers.size() + 1);
+                fields.push_back(makeNv(ownedNames.back(), statusValue));
+                for (const auto &header : headers)
+                {
+                    ownedNames.emplace_back(header.name);
+                    ownedNames.emplace_back(header.value);
+                    fields.push_back(makeNv(ownedNames[ownedNames.size() - 2],
+                                           ownedNames[ownedNames.size() - 1]));
+                }
+                nghttp3_data_reader reader{.read_data = readResponse};
+                if (nghttp3_conn_submit_response(http, streamId, fields.data(), fields.size(), &reader) != 0)
+                {
+                    return false;
+                }
+                it->second->responseHeadSent = true;
+                it->second->responseSubmitted = true;
+                return true;
+            }
+
+            void closeRequestStream(int64_t streamId)
+            {
+                auto it = requests.find(streamId);
+                if (it == requests.end())
+                {
+                    return;
+                }
+                it->second->responseFinished = true;
+                it->second->requestEvents.onComplete = {};
+                it->second->requestEvents.onBodyChunk = {};
+                if (http != nullptr)
+                {
+                    (void)nghttp3_conn_resume_stream(http, streamId);
+                    (void)flush();
+                    owner->flushAsyncWrite();
+                }
+            }
+
+            static nghttp3_nv makeNv(std::string &name, std::string &value) noexcept
+            {
+                return nghttp3_nv{reinterpret_cast<uint8_t *>(name.data()),
+                                  reinterpret_cast<uint8_t *>(value.data()), name.size(), value.size(),
+                                  NGHTTP3_NV_FLAG_NONE};
             }
 
             bool setupHttp3()
@@ -668,14 +1038,43 @@ namespace mynet::http3
         SSL_CTX *sslContext_{};
         std::unordered_map<PeerKey, std::shared_ptr<Session>, PeerHash> sessions_{};
         std::function<bool(const http::Request &, std::shared_ptr<Stream>)> connectHandler_{};
+        // 服务端模式回调：与 http2 的 RequestHandler 对齐，签名 void(http::IncomingRequest)。
+        std::function<void(http::IncomingRequest)> requestHandler_{};
 
     public:
-        HandlerNativeHttp3() noexcept = default;
-        explicit HandlerNativeHttp3(SSL_CTX *sslContext) noexcept : sslContext_(sslContext) {}
+        HandlerInboundHttp3() noexcept = default;
+        explicit HandlerInboundHttp3(SSL_CTX *sslContext) noexcept : sslContext_(sslContext) {}
 
         void setConnectHandler(std::function<bool(const http::Request &, std::shared_ptr<Stream>)> handler)
         {
             connectHandler_ = std::move(handler);
+        }
+
+        void setRequestHandler(std::function<void(http::IncomingRequest)> handler)
+        {
+            requestHandler_ = std::move(handler);
+        }
+
+    private:
+        /**
+         * @brief 服务端模式：把一个请求流以 http::IncomingRequest（与 http2 同款结构）交给用户回调。
+         *
+         * - head：请求元数据（method/authority/target/headers）；
+         * - body：请求体推送事件句柄（onBodyChunk/onComplete，onHeaders 在首个体事件前触发）；
+         * - response：响应句柄（begin 提交状态与头，write/finish 写出体）。
+         */
+        void startUserRequest(int64_t streamId, std::shared_ptr<RequestState> state) const
+        {
+            (void)streamId;
+            // channel 在 RequestState 里以 void 类型擦除存储（前向声明限制），此处还原具体类型。
+            auto channel = std::static_pointer_cast<Session::StreamChannel>(state->channel);
+            auto sink = channel->userResponseSink();
+            auto reader = channel->userRequestReader();
+            requestHandler_(http::IncomingRequest{
+                .head = http::requestHeadFromRequest(state->request),
+                .body = std::move(reader),
+                .response = std::move(sink),
+            });
         }
 
         void onDatagram(const sockaddr_in &peer, const char *data, size_t len) noexcept override
@@ -721,6 +1120,7 @@ namespace mynet::http3
                 }
 
                 auto session = std::make_shared<Session>(this, peer, local);
+                session->selfPtr = session; // StreamChannel 构造需要 shared_ptr<Session>
                 ngtcp2_cid clientDcid{};
                 ngtcp2_cid clientScid{};
                 clientDcid.datalen = versionCid.dcidlen;
@@ -762,95 +1162,3 @@ namespace mynet::http3
         }
     };
 } // namespace mynet::http3
-
-namespace mynet::handler
-{
-    /**
-     * @brief HTTP/3 代理协议服务端入站状态机处理器 (HTTP/3 Proxy Inbound)
-     *
-     * 接收客户端的 HTTP/3 CONNECT / CONNECT-UDP 隧道建立请求，
-     * 解析目标 ProxyAddress，并回复 200 响应后进入 STREAMING 状态。
-     */
-    class HandlerInboundHttp3Proxy : public Handler
-    {
-    public:
-        [[nodiscard]] bool canSplice() const noexcept override { return false; }
-
-    private:
-        enum class Step : uint8_t
-        {
-            REQUEST,
-            STREAMING,
-            ERROR
-        };
-        Step step_{Step::REQUEST};
-
-    public:
-        HandlerInboundHttp3Proxy() noexcept = default;
-        ~HandlerInboundHttp3Proxy() noexcept override = default;
-
-        void reset() noexcept override
-        {
-            Handler::reset();
-            step_ = Step::REQUEST;
-        }
-
-        void handle() override
-        {
-            switch (step_)
-            {
-            case Step::REQUEST:
-            {
-                if (requestBytes() < 2)
-                {
-                    return;
-                }
-                http3::FrameDecoder decoder;
-                while (requestBytes() > 0)
-                {
-                    auto fRes = decoder.nextView(requestBuffer_);
-                    if (!fRes.has_value() || !fRes->has_value())
-                    {
-                        break;
-                    }
-                    const auto &f = **fRes;
-
-                    if (f.type == std::to_underlying(http3::FRAME_TYPE::HEADERS))
-                    {
-                        auto decRes = http3::decodeHeaders(f.payload);
-                        if (decRes.has_value())
-                        {
-                            auto request = http::requestFromHeaderBlock(3, *decRes);
-                            if (request.method == "CONNECT" && !request.authority.empty())
-                            {
-                                auto parsed = Address::parseHostPort(request.authority, 443);
-                                if (parsed.has_value())
-                                {
-                                    setTarget(*parsed);
-                                    setCommand(http::proxy::kCmdConnect);
-
-                                    std::string resp;
-                                    http::Response response;
-                                    response.statusCode = 200;
-                                    std::string enc;
-                                    http3::encodeHeaders(enc, http::responseToHeaderBlock(response));
-                                    http3::appendFrame(resp, std::to_underlying(http3::FRAME_TYPE::HEADERS), enc);
-                                    [[maybe_unused]] auto _p = pushResponse(std::move(resp));
-
-                                    step_ = Step::STREAMING;
-                                    setStage(InboundStage::STREAMING);
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                }
-                break;
-            }
-            case Step::STREAMING:
-            case Step::ERROR:
-                break;
-            }
-        }
-    };
-} // namespace mynet::handler

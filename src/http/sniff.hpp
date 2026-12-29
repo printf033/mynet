@@ -11,6 +11,27 @@ namespace mynet::handler::sniffing
 {
 
     /**
+     * @brief HTTP 请求方法前缀表（唯一权威定义，供嗅探与 Acceptor 匹配共用）
+     */
+    inline constexpr std::string_view kHttpMethods[] = {"GET ",     "POST ",    "HEAD ",  "PUT ",  "DELETE ",
+                                                        "CONNECT ", "OPTIONS ", "PATCH ", "TRACE "};
+
+    /**
+     * @brief 判断字节切片是否以任一 HTTP 方法前缀开头
+     */
+    [[nodiscard]] inline bool isHttpRequestLine(std::string_view sv) noexcept
+    {
+        for (auto m : kHttpMethods)
+        {
+            if (sv.starts_with(m))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * @brief 嗅探 HTTP 1.0 / 1.1 请求中的 Host 首部
      *
      * @param data 报文字节切片
@@ -25,20 +46,8 @@ namespace mynet::handler::sniffing
         }
 
         // 校验首部 HTTP 动词
-        static constexpr std::string_view kMethods[] = {"GET ",     "POST ",    "HEAD ",  "PUT ",  "DELETE ",
-                                                        "CONNECT ", "OPTIONS ", "PATCH ", "TRACE "};
-
         std::string_view headerView(reinterpret_cast<const char *>(data.data()), data.size());
-        bool validMethod = false;
-        for (auto m : kMethods)
-        {
-            if (headerView.starts_with(m))
-            {
-                validMethod = true;
-                break;
-            }
-        }
-        if (!validMethod)
+        if (!isHttpRequestLine(headerView))
         {
             return std::nullopt;
         }

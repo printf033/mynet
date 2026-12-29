@@ -5,7 +5,7 @@
 #include "connection.hpp"
 #include "error.hpp"
 #include "http2/inbound.hpp"
-#include "http3/handler.hpp"
+#include "http3/inbound_.hpp"
 #include "proactor.hpp"
 #include "reactor.hpp"
 #include "socks/socks5_protocol.hpp"
@@ -833,8 +833,8 @@ namespace
         auto [certPath, keyPath] = findCertFiles();
         (void)certPath;
         (void)keyPath;
-        http3::HandlerHttp3 handler;
-        Reactor<AcceptorBase<http3::HandlerHttp3<>>> reactor;
+        http3::HandlerInboundHttp3 handler;
+        Reactor<AcceptorBase<http3::HandlerInboundHttp3<>>> reactor;
         std::thread srvThread([&]() { [[maybe_unused]] auto _ = reactor.runUdp("127.0.0.1", port, handler); });
 
         // 等待服务监听就绪

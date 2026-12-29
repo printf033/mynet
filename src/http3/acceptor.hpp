@@ -17,13 +17,21 @@ namespace mynet
     private:
         std::string password_{};
         std::function<bool(const http::Request &, std::shared_ptr<Stream>)> connectHandler_{};
+        // 与 AcceptorHttp2 对齐：暴露同名类型别名，服务端模式复用 http::IncomingRequest 签名。
+        using RequestHandler = std::function<void(http::IncomingRequest)>;
+        RequestHandler requestHandler_{};
 
     public:
+        // 传输类型探测点：与 Reactor 的 ProtocolTransportDetector 萃取机制一致，
+        // 声明本成员后框架将 http3 识别为 UDP 协议。
+        static constexpr TransportType transport = TransportType::UDP;
         AcceptorHttp3(std::string tag = "http3", std::string host = "0.0.0.0", uint16_t port = 443,
-                      std::string password = "", bool enableSniffing = true)
+                      std::string password = "", bool enableSniffing = true,
+                      RequestHandler requestHandler = {})
             : Acceptor(std::move(tag), "http3", std::move(host), port, enableSniffing),
-              password_(std::move(password))
+              password_(std::move(password)), requestHandler_(std::move(requestHandler))
         {
+            setTransport(TransportType::UDP);
         }
 
         [[nodiscard]] inline std::string_view password() const noexcept { return password_; }
@@ -34,30 +42,14 @@ namespace mynet
             connectHandler_ = std::move(handler);
         }
 
-        Result<> listen(int backlog = 128, bool reuseAddr = true, bool reusePort = true) noexcept override
+        /// @brief 服务端模式回调：与 AcceptorHttp2 对齐，签名 void(http::IncomingRequest)。
+        void setRequestHandler(RequestHandler handler)
         {
-            (void)backlog;
-            if (running_ && socket_.valid())
-            {
-                return {};
-            }
-            close();
-
-            auto res = socket_.listenUdp(host_.c_str(), port_, reuseAddr, reusePort);
-            if (!res)
-            {
-                LOG_ERROR("AcceptorHttp3 '{}': listenUdp {}:{} failed", tag_, host_, port_);
-                return std::unexpected(res.error());
-            }
-
-            if (port_ == 0)
-            {
-                port_ = ntohs(socket_.addr().sin_port);
-            }
-
-            running_ = true;
-            return {};
+            requestHandler_ = std::move(handler);
         }
+
+        // 与 http/http2 接收器保持一致：不自行 listen，直接复用基类 Acceptor
+        // 的统一监听逻辑（基类 listen 为 virtual，可直接继承复用）。
 
         [[nodiscard]] bool match(std::span<const uint8_t> initialBytes) const noexcept override
         {
@@ -76,8 +68,9 @@ namespace mynet
                 LOG_ERROR("AcceptorHttp3 '{}': QUIC TLS context is not configured", tag_);
                 return nullptr;
             }
-            auto handler = std::make_unique<http3::HandlerNativeHttp3>(sslContext());
+            auto handler = std::make_unique<http3::HandlerInboundHttp3>(sslContext());
             handler->setConnectHandler(connectHandler_);
+            handler->setRequestHandler(requestHandler_);
             return handler;
         }
     };

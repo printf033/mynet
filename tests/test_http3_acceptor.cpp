@@ -22,6 +22,6 @@ TEST(Http3Acceptor, DoesNotAttachStreamTransportPipeline)
 
     auto handler = acceptor.buildConfiguredHandler();
     ASSERT_NE(handler, nullptr);
-    EXPECT_NE(dynamic_cast<mynet::http3::HandlerNativeHttp3 *>(handler.get()), nullptr);
+    EXPECT_NE(dynamic_cast<mynet::http3::HandlerInboundHttp3 *>(handler.get()), nullptr);
     EXPECT_TRUE(handler->transportPipeline().empty());
 }

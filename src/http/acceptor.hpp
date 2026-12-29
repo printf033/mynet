@@ -2,6 +2,7 @@
 
 #include "../acceptor.hpp"
 #include "inbound.hpp"
+#include "sniff.hpp"
 #include <memory>
 #include <string>
 #include <string_view>
@@ -34,9 +35,7 @@ namespace mynet
             if (initialBytes.size() < 3)
                 return false;
             std::string_view sv(reinterpret_cast<const char *>(initialBytes.data()), initialBytes.size());
-            return sv.starts_with("GET ") || sv.starts_with("POST ") || sv.starts_with("CONNECT ") ||
-                   sv.starts_with("HEAD ") || sv.starts_with("PUT ") || sv.starts_with("DELETE ") ||
-                   sv.starts_with("OPTIONS ");
+            return handler::sniffing::isHttpRequestLine(sv);
         }
 
         [[nodiscard]] std::unique_ptr<Handler> createHandler() override

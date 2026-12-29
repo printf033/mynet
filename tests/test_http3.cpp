@@ -1,6 +1,6 @@
 #include "http/message.hpp"
 #include "http3/control.hpp"
-#include "http3/handler.hpp"
+#include "http3/inbound_.hpp"
 #include "quic/quic.hpp"
 #include "quic/varint.hpp"
 #include "test_config_support.hpp"
@@ -258,24 +258,24 @@ TEST(Http3Quic, ShortHeaderPacketRoundtrip)
 }
 
 // ============================================================================
-// 6. HandlerHttp3 Tests
+// 6. HandlerInboundHttp3 Tests
 // ============================================================================
 
-TEST(HandlerHttp3, ConceptConformance)
+TEST(HandlerInboundHttp3, ConceptConformance)
 {
-    static_assert(MandatoryMethodDatagram<HandlerHttp3<>>);
-    static_assert(HandlerConstraint<HandlerHttp3<>>);
-    static_assert(DerivedFromHandlerDatagram<HandlerHttp3<>>);
-    static_assert(Resettable<HandlerHttp3<>>);
-    EXPECT_TRUE(MandatoryMethodDatagram<HandlerHttp3<>>);
-    EXPECT_TRUE(HandlerConstraint<HandlerHttp3<>>);
-    EXPECT_TRUE(DerivedFromHandlerDatagram<HandlerHttp3<>>);
-    EXPECT_TRUE(Resettable<HandlerHttp3<>>);
+    static_assert(MandatoryMethodDatagram<HandlerInboundHttp3<>>);
+    static_assert(HandlerConstraint<HandlerInboundHttp3<>>);
+    static_assert(DerivedFromHandlerDatagram<HandlerInboundHttp3<>>);
+    static_assert(Resettable<HandlerInboundHttp3<>>);
+    EXPECT_TRUE(MandatoryMethodDatagram<HandlerInboundHttp3<>>);
+    EXPECT_TRUE(HandlerConstraint<HandlerInboundHttp3<>>);
+    EXPECT_TRUE(DerivedFromHandlerDatagram<HandlerInboundHttp3<>>);
+    EXPECT_TRUE(Resettable<HandlerInboundHttp3<>>);
 }
 
-TEST(HandlerHttp3, ProcessStreamFramesGeneratesResponse)
+TEST(HandlerInboundHttp3, ProcessStreamFramesGeneratesResponse)
 {
-    HandlerHttp3 handler;
+    HandlerInboundHttp3 handler;
 
     sockaddr_in peer{};
     peer.sin_family = AF_INET;
@@ -328,9 +328,9 @@ TEST(HandlerHttp3, ProcessStreamFramesGeneratesResponse)
     EXPECT_EQ((*f2Res)->payload, "request payload"); // 回显了请求体
 }
 
-TEST(HandlerHttp3, OnDatagramProcessesQuicPacketAndReplies)
+TEST(HandlerInboundHttp3, OnDatagramProcessesQuicPacketAndReplies)
 {
-    HandlerHttp3 handler;
+    HandlerInboundHttp3 handler;
 
     sockaddr_in peer{};
     peer.sin_family = AF_INET;
@@ -522,9 +522,9 @@ TEST(Http3Qpack, TruncatedLiteralReturnsFrameError)
     EXPECT_EQ(res.error(), H3_ERROR::H3_FRAME_ERROR);
 }
 
-TEST(HandlerHttp3, RejectsServerInitiatedStreamIdFromClient)
+TEST(HandlerInboundHttp3, RejectsServerInitiatedStreamIdFromClient)
 {
-    HandlerHttp3 handler;
+    HandlerInboundHttp3 handler;
     sockaddr_in peer{};
     peer.sin_family = AF_INET;
     peer.sin_port = htons(12345);
@@ -542,7 +542,7 @@ TEST(HandlerHttp3, RejectsServerInitiatedStreamIdFromClient)
     EXPECT_FALSE(handler.hasOutgoing());
 }
 
-class LargeResponseHttp3Handler : public HandlerHttp3<>
+class LargeResponseHttp3Handler : public HandlerInboundHttp3<>
 {
 public:
     void onHttpRequestStream([[maybe_unused]] uint64_t streamId, http::IncomingRequest request) override
@@ -555,7 +555,7 @@ public:
     }
 };
 
-TEST(HandlerHttp3, AntiAmplificationLimitBlocksReflectedAmplificationUntilValidated)
+TEST(HandlerInboundHttp3, AntiAmplificationLimitBlocksReflectedAmplificationUntilValidated)
 {
     LargeResponseHttp3Handler handler;
     sockaddr_in peer{};
@@ -599,9 +599,9 @@ TEST(HandlerHttp3, AntiAmplificationLimitBlocksReflectedAmplificationUntilValida
     EXPECT_GT(responseBytes, 1000u);
 }
 
-TEST(HandlerHttp3, PerConnectionSessionIsolationPreventsCrosstalk)
+TEST(HandlerInboundHttp3, PerConnectionSessionIsolationPreventsCrosstalk)
 {
-    HandlerHttp3 handler;
+    HandlerInboundHttp3 handler;
 
     sockaddr_in peerA{};
     peerA.sin_family = AF_INET;
@@ -657,9 +657,9 @@ TEST(HandlerHttp3, PerConnectionSessionIsolationPreventsCrosstalk)
     }
 }
 
-TEST(HandlerHttp3, DatagramLifecycleHooks)
+TEST(HandlerInboundHttp3, DatagramLifecycleHooks)
 {
-    HandlerHttp3 handler;
+    HandlerInboundHttp3 handler;
     sockaddr_in peer{};
     peer.sin_family = AF_INET;
     peer.sin_port = htons(5300);
@@ -676,9 +676,9 @@ TEST(HandlerHttp3, DatagramLifecycleHooks)
     EXPECT_EQ(handler.activeStreams(), size_t{0});
 }
 
-TEST(HandlerHttp3, DatagramForwardAndBroadcast)
+TEST(HandlerInboundHttp3, DatagramForwardAndBroadcast)
 {
-    HandlerHttp3 handler;
+    HandlerInboundHttp3 handler;
 
     sockaddr_in upstream{};
     upstream.sin_family = AF_INET;
@@ -747,7 +747,7 @@ public:
     void handle() noexcept { ++handleCount; }
 };
 
-class HookTrackingHttp3Handler : public HandlerHttp3<TrackingHttp3Stream>
+class HookTrackingHttp3Handler : public HandlerInboundHttp3<TrackingHttp3Stream>
 {
 public:
     bool openCalled = false;
@@ -809,7 +809,7 @@ public:
     }
 };
 
-class DeferredHttp3Handler : public HandlerHttp3<>
+class DeferredHttp3Handler : public HandlerInboundHttp3<>
 {
 public:
     http::ResponseSink deferred{};
@@ -820,7 +820,7 @@ public:
     }
 };
 
-TEST(HandlerHttp3, DeferredResponseKeepsStreamSlotUntilFinish)
+TEST(HandlerInboundHttp3, DeferredResponseKeepsStreamSlotUntilFinish)
 {
     DeferredHttp3Handler handler;
     sockaddr_in peer{};
@@ -864,7 +864,7 @@ TEST(HandlerHttp3, DeferredResponseKeepsStreamSlotUntilFinish)
     EXPECT_EQ((*nextBody)->payload, "-second");
 }
 
-TEST(HandlerHttp3, CustomStreamHandlerAndLifecycleHooksDispatched)
+TEST(HandlerInboundHttp3, CustomStreamHandlerAndLifecycleHooksDispatched)
 {
     HookTrackingHttp3Handler handler;
 
@@ -950,8 +950,8 @@ TEST(QuicPrimitives, FramesAckRttGuardAndHttp3Reuse)
     rtt.update(24000, 1000);
     EXPECT_GT(rtt.ptoUs(), 20000u);
 
-    // 3. HandlerHttp3 在同一个 QUIC 短首部包内先遇到 ACK 帧，仍可正确跳过并解析后续 STREAM 帧
-    HandlerHttp3 handler;
+    // 3. HandlerInboundHttp3 在同一个 QUIC 短首部包内先遇到 ACK 帧，仍可正确跳过并解析后续 STREAM 帧
+    HandlerInboundHttp3 handler;
     sockaddr_in peer{};
     peer.sin_family = AF_INET;
     peer.sin_port = htons(55555);
@@ -975,7 +975,7 @@ TEST(QuicPrimitives, FramesAckRttGuardAndHttp3Reuse)
     EXPECT_TRUE(handler.hasOutgoing());
 }
 
-class QueuedReaderHttp3Handler : public HandlerHttp3<>
+class QueuedReaderHttp3Handler : public HandlerInboundHttp3<>
 {
 public:
     std::string body{};
@@ -990,7 +990,7 @@ public:
     }
 };
 
-TEST(HandlerHttp3, BuffersInitialBodyAndCompleteBeforeQueuedSetEvents)
+TEST(HandlerInboundHttp3, BuffersInitialBodyAndCompleteBeforeQueuedSetEvents)
 {
     std::vector<std::function<void()>> queued;
     bool inLoopThread = false;
@@ -1025,7 +1025,7 @@ TEST(HandlerHttp3, BuffersInitialBodyAndCompleteBeforeQueuedSetEvents)
     EXPECT_TRUE(handler.completed);
 }
 
-TEST(HandlerHttp3, ResponseSinkWriteReportsWouldBlockWithoutClosingStream)
+TEST(HandlerInboundHttp3, ResponseSinkWriteReportsWouldBlockWithoutClosingStream)
 {
     DeferredHttp3Handler handler;
     sockaddr_in peer{};

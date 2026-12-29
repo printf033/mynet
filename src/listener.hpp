@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <mutex>
 #include <netinet/in.h>
+#include <optional>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -46,6 +47,7 @@ namespace mynet
         TransportType transport{TransportType::TCP};
         uint16_t configuredPort{0};
         int token{0};
+        std::optional<Datagram> datagram_{};
 
         [[nodiscard]] constexpr bool isTcp() const noexcept { return transport == TransportType::TCP; }
         [[nodiscard]] constexpr bool isUdp() const noexcept { return transport == TransportType::UDP; }
@@ -58,12 +60,32 @@ namespace mynet
 
         inline void reset() noexcept
         {
+            datagram_.reset();
             if (listenFd_ >= 0)
             {
                 ::close(listenFd_);
                 listenFd_ = -1;
             }
             listenAddr_ = {};
+        }
+
+        [[nodiscard]] inline bool hasDatagram() const noexcept { return datagram_.has_value(); }
+        [[nodiscard]] inline Datagram &datagram() noexcept
+        {
+            if (!datagram_.has_value())
+            {
+                datagram_.emplace();
+                datagram_->setFd(listenFd_, true);
+            }
+            return *datagram_;
+        }
+        [[nodiscard]] inline const Datagram &datagram() const noexcept
+        {
+            if (!datagram_.has_value())
+            {
+                const_cast<Listener *>(this)->datagram();
+            }
+            return *datagram_;
         }
 
         [[nodiscard]] inline Result<int> listenTcp(const char *ip, int port, int backlog = 128, bool reuseAddr = true,
@@ -163,8 +185,10 @@ namespace mynet
                 return std::unexpected(dgramRes.error());
             }
 
-            listenAddr_ = dgramRes->localAddr();
-            listenFd_ = dgramRes->release();
+            // 保留 Datagram 通道以支持后续报文收发（仅借用 fd 会丢失收包能力）
+            datagram_ = std::move(*dgramRes);
+            listenAddr_ = datagram_->localAddr();
+            listenFd_ = datagram_->fd();
             return listenFd_;
         }
 

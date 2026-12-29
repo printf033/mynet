@@ -31,7 +31,7 @@ TEST(Http3Client, ConnectsAndCarriesBidirectionalTunnelData)
     std::atomic<size_t> serverReadBytes{0};
     std::atomic<size_t> clientReadBytes{0};
     std::shared_ptr<Stream> echoChannel;
-    http3::HandlerNativeHttp3 serverHandler(tls.get());
+    http3::HandlerInboundHttp3 serverHandler(tls.get());
     serverHandler.setConnectHandler(
         [&serverReadBytes, &echoChannel](const http::Request &, std::shared_ptr<Stream> stream)
         {
@@ -63,7 +63,7 @@ TEST(Http3Client, ConnectsAndCarriesBidirectionalTunnelData)
             return true;
         });
 
-    Reactor<AcceptorBase<http3::HandlerNativeHttp3>> reactor;
+    Reactor<AcceptorBase<http3::HandlerInboundHttp3>> reactor;
     std::atomic<bool> serverStarted{false};
     std::thread serverThread(
         [&]

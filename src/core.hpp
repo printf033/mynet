@@ -928,7 +928,7 @@ namespace mynet
                         {
                             tproxyTcpFd = acc->listenFd();
                         }
-                        else if ((acc->type() == "datagram" || acc->type() == "udp") && udpFd < 0)
+                        else if (acc->transport() == TransportType::UDP && udpFd < 0)
                         {
                             udpFd = acc->listenFd();
                         }
@@ -1415,9 +1415,11 @@ namespace mynet
                 }
 
                 const int listenFd = acc->listenFd();
-                if (acc->type() == "datagram" || acc->type() == "udp")
+                // 按传输类型分流（而非按协议名硬编码）：任何 UDP 传输的接收器
+                // （datagram / udp / http3 等）统一走数据报接收泵。
+                if (acc->transport() == TransportType::UDP)
                 {
-                    auto *dgramAcc = static_cast<AcceptorDatagram *>(acc.get());
+                    auto *dgramAcc = acc.get();
                     auto dgramHandler = std::make_shared<Handler>();
                     dgramHandler->onConnect(listenFd);
                     const std::string tag = acc->tag();

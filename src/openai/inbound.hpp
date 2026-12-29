@@ -15,7 +15,7 @@ namespace mynet::handler
      * 使用 Handler 与 HTTP/1 llhttp parser，支持 Bearer 鉴权、/v1/models、/v1/chat/completions
      * 本地回调响应与上游透明转发。
      */
-    class HandlerInboundOpenAi : public Handler, public http::HttpParser<http::HTTP_MODE::REQUEST>
+    class HandlerInboundOpenAi : public Handler
     {
     public:
         using AuthCallback = std::function<bool(std::string_view token)>;
@@ -25,6 +25,26 @@ namespace mynet::handler
         using ContextWindowCallback = std::function<size_t(std::string_view)>;
 
         [[nodiscard]] bool canSplice() const noexcept override { return false; }
+
+    private:
+        http::HttpParser<http::HTTP_MODE::REQUEST> parser_{};
+
+        void initParser() noexcept
+        {
+            parser_.setCallbacks({
+                .ctx = this,
+                .onHeadersComplete = [](void *ctx) noexcept
+                { static_cast<HandlerInboundOpenAi *>(ctx)->onParserHeadersComplete(); },
+                .onBodyChunk = [](void *ctx, std::string_view chunk) noexcept
+                { static_cast<HandlerInboundOpenAi *>(ctx)->onParserBodyChunk(chunk); },
+                .onMessageComplete = [](void *ctx) noexcept
+                { static_cast<HandlerInboundOpenAi *>(ctx)->onMessageComplete(); },
+                .onParseError = [](void *ctx, const char *reason) noexcept
+                { static_cast<HandlerInboundOpenAi *>(ctx)->onParseError(reason); },
+                .onUpgrade = [](void *ctx) noexcept
+                { static_cast<HandlerInboundOpenAi *>(ctx)->onUpgrade(); },
+            });
+        }
 
     private:
         std::string basePath_{std::string(openai::kDefaultBasePath)};
@@ -54,6 +74,7 @@ namespace mynet::handler
     public:
         HandlerInboundOpenAi() noexcept
         {
+            initParser();
             sinkCtrl_ = std::make_shared<OpenAiResponseSink::ControlBlock>();
             sinkCtrl_->handler = this;
         }
@@ -97,6 +118,7 @@ namespace mynet::handler
         }
 
         [[nodiscard]] std::string_view protocolName() const noexcept { return "openai"; }
+        [[nodiscard]] bool parseFailed() const noexcept { return parser_.parseFailed(); }
         [[nodiscard]] inline bool hasChatCallback() const noexcept { return static_cast<bool>(chatCallback_); }
         [[nodiscard]] inline bool hasRequestCallback() const noexcept { return static_cast<bool>(requestCallback_); }
         [[nodiscard]] inline bool hasPendingChatRequest() const noexcept { return hasPendingChatRequest_; }
@@ -114,7 +136,7 @@ namespace mynet::handler
         {
             if (!targetAddress_.has_value())
             {
-                const std::string_view hostHdr = headerValue("host");
+                const std::string_view hostHdr = parser_.headerValue("host");
                 if (!hostHdr.empty())
                 {
                     std::string_view hostPart = hostHdr;
@@ -147,10 +169,10 @@ namespace mynet::handler
                 return false;
             }
             http::Request req;
-            req.method = methodName() != nullptr ? methodName() : "POST";
-            req.target = url().empty() ? "/v1/chat/completions" : std::string(url());
+            req.method = parser_.methodName() != nullptr ? parser_.methodName() : "POST";
+            req.target = parser_.url().empty() ? "/v1/chat/completions" : std::string(parser_.url());
             bool hasHost = false;
-            for (const auto &[k, v] : headers())
+            for (const auto &[k, v] : parser_.headers())
             {
                 if (http::iequals(k, "transfer-encoding"))
                 {
@@ -171,7 +193,7 @@ namespace mynet::handler
                     req.authority.append(std::to_string(targetAddress_->port));
                 }
             }
-            req.body = std::string(body());
+            req.body = std::string(parser_.body());
             const std::string raw = http::HttpSerializer<http::HTTP_MODE::REQUEST>::serialize(req);
 
             requestBuffer_.reset();
@@ -195,7 +217,7 @@ namespace mynet::handler
         {
             invalidateSink();
             Handler::reset();
-            http::HttpParser<http::HTTP_MODE::REQUEST>::resetParser();
+            parser_.resetParser();
             hasPendingChatRequest_ = false;
             keepAliveRequest_ = false;
             requestReplacedByFallback_ = false;
@@ -218,11 +240,24 @@ namespace mynet::handler
 
         void onUpgrade() noexcept override { Handler::onUpgrade(); }
 
-        void onParseError(const char *reason) noexcept override
+        void onParserHeadersComplete() noexcept
         {
-            Handler::onParseError(reason);
-            sendJsonError(400, "Bad Request", reason != nullptr ? reason : "malformed HTTP request");
+            setStage(InboundStage::HANDSHAKE);
         }
+
+        void onParserBodyChunk(std::string_view chunk) noexcept
+        {
+            if (chunk.empty()) [[unlikely]]
+            {
+                return;
+            }
+            if (!appendRequest(chunk.data(), static_cast<ssize_t>(chunk.size())))
+            {
+                setStage(InboundStage::ERROR);
+            }
+        }
+
+        void onParseError(const char *reason) noexcept { sendJsonError(400, "Bad Request", reason != nullptr ? reason : "malformed HTTP request"); }
 
         void handle() override
         {
@@ -232,7 +267,7 @@ namespace mynet::handler
             }
             const std::string input(requestBegin(), requestBytes());
             requestReplacedByFallback_ = false;
-            const auto result = http::HttpParser<http::HTTP_MODE::REQUEST>::parse(input);
+            const auto result = parser_.parse(input);
             if (result.consumed > 0 && !requestReplacedByFallback_)
             {
                 requestConsume(result.consumed);
@@ -241,13 +276,13 @@ namespace mynet::handler
 
         void onMessageComplete() noexcept override
         {
-            const char *method = methodName();
-            LOG_TRACE("OpenAI inbound request method={} url={}", method != nullptr ? method : "", url());
-            mynet::log::tracePayload("OpenAI inbound request body", body());
+            const char *method = parser_.methodName();
+            LOG_TRACE("OpenAI inbound request method={} url={}", method != nullptr ? method : "", parser_.url());
+            mynet::log::tracePayload("OpenAI inbound request body", parser_.body());
 
             if (sinkCtrl_ != nullptr)
             {
-                sinkCtrl_->keepAlive = keepAlive();
+                sinkCtrl_->keepAlive = parser_.keepAlive();
             }
 
             if (!checkAuth())
@@ -257,10 +292,10 @@ namespace mynet::handler
                 return;
             }
 
-            const std::string_view rawUrl = url();
+            const std::string_view rawUrl = parser_.url();
             const size_t q = rawUrl.find('?');
             const std::string_view path = (q == std::string_view::npos) ? rawUrl : rawUrl.substr(0, q);
-            const char *m = methodName();
+            const char *m = parser_.methodName();
             const bool isGet = (m != nullptr && std::strcmp(m, "GET") == 0);
             const bool isPost = (m != nullptr && std::strcmp(m, "POST") == 0);
 
@@ -298,7 +333,7 @@ namespace mynet::handler
                 return;
             }
 
-            auto parsed = mynet::json::Parser(body()).parse();
+            auto parsed = mynet::json::Parser(parser_.body()).parse();
             if (!parsed)
             {
                 sendJsonError(400, "Bad Request", "invalid JSON: " + parsed.error());
@@ -315,7 +350,7 @@ namespace mynet::handler
             setStage(InboundStage::STREAMING);
             pendingChatRequest_ = std::move(*reqRes);
             hasPendingChatRequest_ = true;
-            keepAliveRequest_ = keepAlive();
+            keepAliveRequest_ = parser_.keepAlive();
 
             if (chatCallback_)
             {
@@ -339,7 +374,7 @@ namespace mynet::handler
             {
                 return true;
             }
-            std::string_view auth = headerValue("authorization");
+            std::string_view auth = parser_.headerValue("authorization");
             std::string_view token;
             if (auth.size() > 7 && http::istartsWith(auth, "Bearer "))
             {
@@ -419,7 +454,7 @@ namespace mynet::handler
             response.statusText = statusText;
             response.headers = headers;
             response.body = body;
-            response.keepAlive = responseKeepAlive && keepAlive();
+            response.keepAlive = responseKeepAlive && parser_.keepAlive();
             std::string wire = http::HttpSerializer<http::HTTP_MODE::RESPONSE>::serialize(response);
             mynet::log::tracePayload("OpenAI inbound response", wire);
             return pushResponse(std::move(wire));

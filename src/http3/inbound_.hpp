@@ -1,12 +1,12 @@
 #pragma once
 
 /**
- * @file http3/handler.hpp
+ * @file http3/inbound_.hpp
  * @brief RFC 9114 HTTP/3 统一协议处理器实现（基于 QUIC/UDP 数据报与逻辑流多路复用）。
  *
  * 架构参考 HTTP/2 模块成熟设计，全面基于 mynet 基础库基础设施：
  * 1. 纯粹数据报多路复用：纯粹继承 HandlerDatagram，专职负责 UDP 数据报、QUIC 报文分发与双向/单向逻辑流；
- * 2. 泛型逻辑流对象池：支持 HandlerHttp3<StreamHandler>，每条独立逻辑流绑定一个独立的流处理器，零动态堆分配复用；
+ * 2. 泛型逻辑流对象池：支持 HandlerInboundHttp3<StreamHandler>，每条独立逻辑流绑定一个独立的流处理器，零动态堆分配复用；
  * 3. 定容平坦流表：复用 mux::StreamTable 开放寻址平坦哈希表算法，消除 std::unordered_map 分配；
  * 4. 零拷贝分帧与解码：基于 RequestBuffer 与 FrameView (std::string_view) 切片分帧，QPACK 零拷贝解压缩；
  * 5. 统一请求语义入口，并提供按流生命周期与 body 分片回调。
@@ -16,6 +16,7 @@
 #include "../quic/varint.hpp"
 #include "../connection.hpp"
 #include "../streamTable.hpp"
+#include "stream.hpp"
 #include "http/message.hpp"
 #include "control.hpp"
 #include "frame.hpp"
@@ -68,17 +69,11 @@ namespace mynet
         using quic::isClientBidirectionalStream;
         using quic::isUnidirectionalStream;
 
-        struct ResponseContext
+        struct ResponseContextState final : public ::mynet::http3::ResponseContext<Handler>
         {
-            std::atomic<Handler *> owner{nullptr};
-            std::atomic<bool> active{true};
-            std::function<void(std::function<void()>)> postTask{};
-            std::function<bool()> isInLoopThread{};
             sockaddr_in peer{};
             ConnectionId dcid{};
-            uint64_t streamId{0};
             bool direct{false};
-            bool started{false};
         };
 
         /**
@@ -110,7 +105,7 @@ namespace mynet
             bool requestPaused{false};
             bool requestPendingEndStream{false};
             bool requestCompleted{false};
-            std::shared_ptr<ResponseContext> responseContext{};
+            std::shared_ptr<ResponseContextState> responseContext{};
 
             StreamSlot() noexcept = default;
             StreamSlot(const StreamSlot &) = delete;
@@ -245,13 +240,13 @@ namespace mynet
         };
 
         /**
-         * @class HandlerHttp3
+         * @class HandlerInboundHttp3
          * @brief RFC 9114 HTTP/3 极速编解码与多路复用协议处理器主模板
          *
          * 架构特性：
          * 1. 纯粹数据报多路复用：纯粹继承 HandlerDatagram，专职负责 UDP 数据报、QUIC 报文分发与双向/单向逻辑流；
          * 2. 泛型逻辑流对象池：支持
-         * HandlerHttp3<StreamHandler>，每条独立逻辑流绑定一个独立的流处理器，零动态堆分配复用；
+         * HandlerInboundHttp3<StreamHandler>，每条独立逻辑流绑定一个独立的流处理器，零动态堆分配复用；
          * 3. 定容平坦流表：复用 mux::StreamTable 开放寻址平坦哈希表算法，消除 std::unordered_map 分配；
          * 4. 零拷贝分帧与解码：基于 RequestBuffer 与 FrameView (std::string_view) 切片分帧，QPACK 零拷贝解压缩；
          * 5. 统一请求语义入口，并提供按流生命周期与 body 分片回调。
@@ -260,7 +255,7 @@ namespace mynet
          */
         template <typename StreamHandler = Handler>
             requires MandatoryMethodConnection<StreamHandler>
-        class HandlerHttp3 : public Handler
+        class HandlerInboundHttp3 : public Handler
         {
         public:
             static constexpr TransportType transport = TransportType::UDP;
@@ -313,7 +308,7 @@ namespace mynet
                 }
             };
 
-            explicit HandlerHttp3(size_t maxStreams = 128, const DatagramConfig &config = getDatagramConfig()) noexcept
+            explicit HandlerInboundHttp3(size_t maxStreams = 128, const DatagramConfig &config = getDatagramConfig()) noexcept
                 : Handler(config),
                   maxStreams_(maxStreams == 0 ? 1 : maxStreams),
                   streamTable_(maxStreams_ == 0 ? 1 : maxStreams_)
@@ -321,13 +316,13 @@ namespace mynet
                 ensureStreamPool();
             }
 
-            ~HandlerHttp3() noexcept override { clearAllStreams(); }
+            ~HandlerInboundHttp3() noexcept override { clearAllStreams(); }
 
-            HandlerHttp3(const HandlerHttp3 &) = delete; // an http3 handler owns socket, streams and parser state
-            HandlerHttp3 &
-            operator=(const HandlerHttp3 &) = delete;          // an http3 handler owns socket, streams and parser state
-            HandlerHttp3(HandlerHttp3 &&) = delete;            // an http3 handler owns socket, streams and parser state
-            HandlerHttp3 &operator=(HandlerHttp3 &&) = delete; // an http3 handler owns socket, streams and parser state
+            HandlerInboundHttp3(const HandlerInboundHttp3 &) = delete; // an http3 handler owns socket, streams and parser state
+            HandlerInboundHttp3 &
+            operator=(const HandlerInboundHttp3 &) = delete;          // an http3 handler owns socket, streams and parser state
+            HandlerInboundHttp3(HandlerInboundHttp3 &&) = delete;            // an http3 handler owns socket, streams and parser state
+            HandlerInboundHttp3 &operator=(HandlerInboundHttp3 &&) = delete; // an http3 handler owns socket, streams and parser state
 
             void reset() noexcept override
             {
@@ -617,7 +612,7 @@ namespace mynet
                     }
                     if (sessions_.size() >= maxSessions_)
                     {
-                        LOG_WARN("HandlerHttp3: max sessions limit reached ({})", maxSessions_);
+                        LOG_WARN("HandlerInboundHttp3: max sessions limit reached ({})", maxSessions_);
                         return nullptr;
                     }
                 }
@@ -632,17 +627,17 @@ namespace mynet
         private:
             struct RequestReaderTraits
             {
-                static void setEvents(HandlerHttp3 &owner, ResponseContext &context,
+                static void setEvents(HandlerInboundHttp3 &owner, ResponseContextState &context,
                                       http::MessageEvents<http::RequestHead> events)
                 {
                     owner.setRequestReaderEvents(context, std::move(events));
                 }
-                static void pause(HandlerHttp3 &owner, ResponseContext &context) { owner.pauseRequest(context); }
-                static void resume(HandlerHttp3 &owner, ResponseContext &context) { owner.resumeRequest(context); }
-                static void cancel(HandlerHttp3 &owner, ResponseContext &context) { owner.cancelResponse(context); }
+                static void pause(HandlerInboundHttp3 &owner, ResponseContextState &context) { owner.pauseRequest(context); }
+                static void resume(HandlerInboundHttp3 &owner, ResponseContextState &context) { owner.resumeRequest(context); }
+                static void cancel(HandlerInboundHttp3 &owner, ResponseContextState &context) { owner.cancelResponse(context); }
             };
 
-            void setRequestReaderEvents(ResponseContext &context, http::MessageEvents<http::RequestHead> events)
+            void setRequestReaderEvents(ResponseContextState &context, http::MessageEvents<http::RequestHead> events)
             {
                 if (!responseContextActive(context))
                 {
@@ -661,7 +656,7 @@ namespace mynet
                 }
             }
 
-            void pauseRequest(ResponseContext &context)
+            void pauseRequest(ResponseContextState &context)
             {
                 if (!responseContextActive(context))
                 {
@@ -675,7 +670,7 @@ namespace mynet
                 }
             }
 
-            void resumeRequest(ResponseContext &context)
+            void resumeRequest(ResponseContextState &context)
             {
                 if (!responseContextActive(context))
                 {
@@ -691,7 +686,7 @@ namespace mynet
                 flushPendingRequestEvents(context, *slot);
             }
 
-            void flushPendingRequestEvents(ResponseContext &context, StreamSlotType &slot)
+            void flushPendingRequestEvents(ResponseContextState &context, StreamSlotType &slot)
             {
                 if (!responseContextActive(context) || slot.requestPaused)
                 {
@@ -729,7 +724,7 @@ namespace mynet
             {
                 std::string initialBody = std::move(request.body);
                 http::RequestHead head = http::requestHeadFromRequest(request);
-                auto context = std::make_shared<ResponseContext>();
+                auto context = std::make_shared<ResponseContextState>();
                 context->owner.store(this, std::memory_order_release);
                 context->postTask = loopSchedulerPost();
                 context->isInLoopThread = loopSchedulerInThread();
@@ -738,9 +733,9 @@ namespace mynet
                 context->streamId = streamId;
                 context->direct = direct;
                 slot.responseContext = context;
-                auto bodyReader = http::MessageReaderAdapter<HandlerHttp3, ResponseContext, http::RequestHead,
+                auto bodyReader = http::MessageReaderAdapter<HandlerInboundHttp3, ResponseContextState, http::RequestHead,
                                                              RequestReaderTraits>::create(context);
-                auto sink = http::MessageSinkAdapter<HandlerHttp3, ResponseContext, http::ResponseHead,
+                auto sink = http::MessageSinkAdapter<HandlerInboundHttp3, ResponseContextState, http::ResponseHead,
                                                      ResponseSinkTraits>::create(context);
                 onHttpRequestStream(streamId, http::IncomingRequest{
                                                   .head = std::move(head),
@@ -782,21 +777,21 @@ namespace mynet
                 }
             }
 
-            [[nodiscard]] QuicSession *findSession(const ResponseContext &context) noexcept
+            [[nodiscard]] QuicSession *findSession(const ResponseContextState &context) noexcept
             {
                 const SessionKey key{context.peer.sin_addr.s_addr, context.peer.sin_port, context.dcid};
                 const auto it = sessions_.find(key);
                 return it == sessions_.end() ? nullptr : it->second.get();
             }
 
-            [[nodiscard]] bool responseContextActive(const ResponseContext &context) noexcept
+            [[nodiscard]] bool responseContextActive(const ResponseContextState &context) noexcept
             {
                 QuicSession *session = findSession(context);
                 return context.active.load(std::memory_order_acquire) && session != nullptr &&
                        session->streamTable.find(context.streamId) != nullptr;
             }
 
-            [[nodiscard]] http::WriteStatus sendResponseBytesStatus(ResponseContext &context, std::string_view bytes,
+            [[nodiscard]] http::WriteStatus sendResponseBytesStatus(ResponseContextState &context, std::string_view bytes,
                                                                     bool fin)
             {
                 QuicSession *session = findSession(context);
@@ -808,7 +803,7 @@ namespace mynet
                 const size_t maxPending = maxStreamBufferBytes();
                 if (bytes.size() > maxPending - std::min(maxPending, slot->pendingResponse.size()))
                 {
-                    LOG_WARN("HandlerHttp3: pending response exceeds the per-stream buffer limit");
+                    LOG_WARN("HandlerInboundHttp3: pending response exceeds the per-stream buffer limit");
                     return http::WriteStatus::WOULD_BLOCK;
                 }
                 slot->pendingResponse.append(bytes);
@@ -817,12 +812,12 @@ namespace mynet
                                                                       : http::WriteStatus::CLOSED;
             }
 
-            bool sendResponseBytes(ResponseContext &context, std::string_view bytes, bool fin)
+            bool sendResponseBytes(ResponseContextState &context, std::string_view bytes, bool fin)
             {
                 return sendResponseBytesStatus(context, bytes, fin) == http::WriteStatus::OK;
             }
 
-            bool flushPendingResponse(ResponseContext &context, QuicSession &session, StreamSlotType &slot)
+            bool flushPendingResponse(ResponseContextState &context, QuicSession &session, StreamSlotType &slot)
             {
                 if (context.direct)
                 {
@@ -916,31 +911,31 @@ namespace mynet
 
             struct ResponseSinkTraits
             {
-                static void begin(HandlerHttp3 &owner, ResponseContext &context, http::ResponseHead head)
+                static void begin(HandlerInboundHttp3 &owner, ResponseContextState &context, http::ResponseHead head)
                 {
                     owner.beginResponse(context, std::move(head));
                 }
-                static http::WriteStatus write(HandlerHttp3 &owner, ResponseContext &context, std::string chunk)
+                static http::WriteStatus write(HandlerInboundHttp3 &owner, ResponseContextState &context, std::string chunk)
                 {
                     return owner.writeResponse(context, std::move(chunk));
                 }
-                static bool finish(HandlerHttp3 &owner, ResponseContext &context)
+                static bool finish(HandlerInboundHttp3 &owner, ResponseContextState &context)
                 {
                     owner.finishResponse(context);
                     return true;
                 }
-                static void fail(HandlerHttp3 &owner, ResponseContext &context, std::string reason)
+                static void fail(HandlerInboundHttp3 &owner, ResponseContextState &context, std::string reason)
                 {
                     owner.failResponse(context, std::move(reason));
                 }
-                static void cancel(HandlerHttp3 &owner, ResponseContext &context) { owner.cancelResponse(context); }
+                static void cancel(HandlerInboundHttp3 &owner, ResponseContextState &context) { owner.cancelResponse(context); }
             };
 
-            void beginResponse(ResponseContext &context, http::ResponseHead head)
+            void beginResponse(ResponseContextState &context, http::ResponseHead head)
             {
                 if (!responseContextActive(context) || head.statusCode < 100 || head.statusCode > 599)
                 {
-                    LOG_WARN("HandlerHttp3: invalid response status on stream {}", context.streamId);
+                    LOG_WARN("HandlerInboundHttp3: invalid response status on stream {}", context.streamId);
                     closeResponseStream(context);
                     return;
                 }
@@ -962,12 +957,12 @@ namespace mynet
                 }
                 else
                 {
-                    LOG_WARN("HandlerHttp3: failed to send headers on stream {}", context.streamId);
+                    LOG_WARN("HandlerInboundHttp3: failed to send headers on stream {}", context.streamId);
                     closeResponseStream(context);
                 }
             }
 
-            [[nodiscard]] http::WriteStatus writeResponse(ResponseContext &context, std::string chunk)
+            [[nodiscard]] http::WriteStatus writeResponse(ResponseContextState &context, std::string chunk)
             {
                 if (!responseContextActive(context) || !context.started)
                 {
@@ -987,7 +982,7 @@ namespace mynet
                 return status;
             }
 
-            void finishResponse(ResponseContext &context)
+            void finishResponse(ResponseContextState &context)
             {
                 if (!responseContextActive(context))
                 {
@@ -1017,13 +1012,13 @@ namespace mynet
                 }
             }
 
-            void failResponse(ResponseContext &context, std::string reason)
+            void failResponse(ResponseContextState &context, std::string reason)
             {
                 if (!responseContextActive(context))
                 {
                     return;
                 }
-                LOG_WARN("HandlerHttp3: stream {} response failed: {}", context.streamId, reason);
+                LOG_WARN("HandlerInboundHttp3: stream {} response failed: {}", context.streamId, reason);
                 if (!context.started)
                 {
                     http::ResponseHead head;
@@ -1037,7 +1032,7 @@ namespace mynet
                 finishResponse(context);
             }
 
-            void cancelResponse(ResponseContext &context)
+            void cancelResponse(ResponseContextState &context)
             {
                 if (responseContextActive(context))
                 {
@@ -1045,7 +1040,7 @@ namespace mynet
                 }
             }
 
-            void closeResponseStream(ResponseContext &context)
+            void closeResponseStream(ResponseContextState &context)
             {
                 QuicSession *session = findSession(context);
                 StreamSlotType *slot = session == nullptr ? nullptr : session->streamTable.find(context.streamId);
@@ -1088,7 +1083,7 @@ namespace mynet
                         // RFC 9000 Section 2.1: 客户端发起的流编号必须为偶数 (复用 quic::isServerInitiatedStream)
                         if (quic::isServerInitiatedStream(sf.streamId)) [[unlikely]]
                         {
-                            LOG_WARN("HandlerHttp3: peer sent stream {} which is server-initiated", sf.streamId);
+                            LOG_WARN("HandlerInboundHttp3: peer sent stream {} which is server-initiated", sf.streamId);
                             continue;
                         }
 
@@ -1105,7 +1100,7 @@ namespace mynet
 
                         if (slot->inBuffer.readableBytes() + sf.data.size() > maxStreamBufferBytes()) [[unlikely]]
                         {
-                            LOG_WARN("HandlerHttp3: stream {} buffer exceeded maximum limit", sf.streamId);
+                            LOG_WARN("HandlerInboundHttp3: stream {} buffer exceeded maximum limit", sf.streamId);
                             if (slot->handler != nullptr)
                             {
                                 streamPool_.release(slot->handler);
@@ -1188,7 +1183,7 @@ namespace mynet
                 {
                     if (auto poolRes = streamPool_.init(maxStreams_); !poolRes) [[unlikely]]
                     {
-                        LOG_ERROR("HandlerHttp3::ensureStreamPool: initialising stream pool ({} slots) failed",
+                        LOG_ERROR("HandlerInboundHttp3::ensureStreamPool: initialising stream pool ({} slots) failed",
                                   maxStreams_);
                     }
                 }

@@ -75,6 +75,7 @@ namespace mynet
         std::string host_{"0.0.0.0"};
         uint16_t port_{0};
         Listener socket_{};
+        TransportType transport_{TransportType::TCP};
         bool running_{false};
         bool enableSniffing_{true};
         transport::TransportConfig transportConfig_{};
@@ -125,7 +126,10 @@ namespace mynet
         inline void setSniffingEnabled(bool enable) noexcept { enableSniffing_ = enable; }
 
         /**
-         * @brief 启动非阻塞 TCP 监听
+         * @brief 启动监听（按协议实际需要的传输类型自动分流 TCP / UDP）
+         *
+         * 传输类型由子类通过 transport() 探测点或 setTransport() 指定：
+         * TCP 使用 backlog；UDP 为无连接报文绑定，backlog 参数被忽略。
          */
         virtual Result<> listen(int backlog = 128, bool reuseAddr = true, bool reusePort = true) noexcept
         {
@@ -135,10 +139,11 @@ namespace mynet
             }
             close();
 
-            auto res = socket_.listenTcp(host_.c_str(), port_, backlog, reuseAddr, reusePort);
+            socket_.transport = transport_;
+            auto res = socket_.listen(host_.c_str(), static_cast<int>(port_), backlog, reuseAddr, reusePort);
             if (!res)
             {
-                LOG_ERROR("Acceptor '{}' ({}): listenTcp {}:{} failed", tag_, type_, host_, port_);
+                LOG_ERROR("Acceptor '{}' ({}): listen {}:{} failed", tag_, type_, host_, port_);
                 return std::unexpected(res.error());
             }
 
@@ -150,6 +155,22 @@ namespace mynet
             running_ = true;
             return {};
         }
+
+        /**
+         * @brief 设置监听传输类型（TCP / UDP），须在 listen() 之前调用
+         */
+        inline void setTransport(TransportType t) noexcept
+        {
+            transport_ = t;
+        }
+
+        [[nodiscard]] inline TransportType transport() const noexcept { return transport_; }
+
+        /**
+         * @brief 返回底层数据报通道（仅当 transport 为 UDP 时有效，供接收泵 recv/send）
+         */
+        [[nodiscard]] inline Datagram &datagram() noexcept { return socket_.datagram(); }
+        [[nodiscard]] inline const Datagram &datagram() const noexcept { return socket_.datagram(); }
 
         /**
          * @brief 非阻塞接收一个接入的客户端连接

@@ -13,7 +13,7 @@
 #include "dns/inbound.hpp"
 #include "dns/outbound.hpp"
 #include "http/inbound.hpp"
-#include "http3/handler.hpp"
+#include "http3/inbound_.hpp"
 #include "hysteria2/protocol.hpp"
 #include "hysteria2/inbound.hpp"
 #include "hysteria2/outbound.hpp"
@@ -302,7 +302,7 @@ TEST(Constraints, HandlerConstraintEnforcement)
     static_assert(HandlerConstraint<Handler>);
     static_assert(HandlerConstraint<FakeHandler>);
     static_assert(HandlerConstraint<HandlerInboundHttp>);
-    static_assert(HandlerConstraint<HandlerHttp3<>>);
+    static_assert(HandlerConstraint<HandlerInboundHttp3<>>);
 
     // 反例：缺 onMessageComplete / onParseError 钩子，或不可重置
     static_assert(!HandlerConstraint<ValidResettable>); // 只有 reset()
@@ -312,7 +312,7 @@ TEST(Constraints, HandlerConstraintEnforcement)
 
     EXPECT_TRUE(HandlerConstraint<Handler>);
     EXPECT_TRUE(HandlerConstraint<Handler>);
-    EXPECT_TRUE(HandlerConstraint<HandlerHttp3<>>);
+    EXPECT_TRUE(HandlerConstraint<HandlerInboundHttp3<>>);
     EXPECT_FALSE(HandlerConstraint<ValidResettable>);
     EXPECT_FALSE(HandlerConstraint<NonDerivedHandler>);
 }
@@ -354,16 +354,16 @@ TEST(Constraints, DerivedFromHandlerConnectionConstraints)
     static_assert(DerivedFromHandlerConnection<Handler>);
     static_assert(DerivedFromHandlerConnection<HandlerInboundHttp>);
     static_assert(DerivedFromHandlerConnection<CombinedHandler>);
-    static_assert(DerivedFromHandlerConnection<HandlerHttp3<>>);
-    static_assert(DerivedFromHandlerDatagram<HandlerHttp3<>>);
+    static_assert(DerivedFromHandlerConnection<HandlerInboundHttp3<>>);
+    static_assert(DerivedFromHandlerDatagram<HandlerInboundHttp3<>>);
     static_assert(HandlerConstraint<Handler>);
-    static_assert(HandlerConstraint<HandlerHttp3<>>);
+    static_assert(HandlerConstraint<HandlerInboundHttp3<>>);
 
     static_assert(!DerivedFromHandlerConnection<NonDerivedHandler>);
 
     EXPECT_TRUE(DerivedFromHandlerConnection<HandlerInboundHttp>);
-    EXPECT_TRUE(DerivedFromHandlerConnection<HandlerHttp3<>>);
-    EXPECT_TRUE(DerivedFromHandlerDatagram<HandlerHttp3<>>);
+    EXPECT_TRUE(DerivedFromHandlerConnection<HandlerInboundHttp3<>>);
+    EXPECT_TRUE(DerivedFromHandlerDatagram<HandlerInboundHttp3<>>);
     EXPECT_FALSE(DerivedFromHandlerConnection<NonDerivedHandler>);
 }
 
@@ -403,7 +403,7 @@ TEST(Constraints, MandatoryMethodDatagramContractEnforcement)
     static_assert(MandatoryMethodDatagram<Handler>); // 概念只校验接口，不要求可实例化
     static_assert(MandatoryMethodDatagram<PureDatagramHandler>);
     static_assert(MandatoryMethodDatagram<CombinedHandler>);
-    static_assert(MandatoryMethodDatagram<HandlerHttp3<>>);
+    static_assert(MandatoryMethodDatagram<HandlerInboundHttp3<>>);
 
     // 统一 HandlerBase 兼具流式与数据报双模能力
     static_assert(MandatoryMethodConnection<PureDatagramHandler>);

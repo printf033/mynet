@@ -48,7 +48,7 @@ namespace mynet::handler
      * 实现 HandlerConnection 契约概念，可直接作为连接的协议处理器。
      * 负责连接控制帧、流准入、流控窗口和请求/响应生命周期协调。
      *
-     * 与 HTTP/1 方向处理器及 HandlerHttp3（HTTP/3）保持协议版本区分。
+     * 与 HTTP/1 方向处理器及 HandlerInboundHttp3（HTTP/3，模板）保持协议版本区分。
      *
      * @tparam StreamHandler 每条独立流所实例化的协议处理器类型。
      */
