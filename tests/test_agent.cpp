@@ -465,6 +465,20 @@ TEST_F(AgentTest, OpenAiBuildRequestBodyWithoutTools)
     EXPECT_EQ(parsed->get("tools"), nullptr);
 }
 
+TEST_F(AgentTest, OpenAiRequestReplacesMalformedUtf8InMessageContent)
+{
+    std::string content = "valid ";
+    content.append("\xE2\x82\xAC", 3);
+    content.push_back(static_cast<char>(0xFF));
+
+    mynet::openai::ChatCompletionRequest request;
+    request.messages = {mynet::openai::ChatMessage::user(content)};
+    auto parsed = mynet::json::Parser(mynet::openai::buildChatRequestJson(request)).parse();
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(std::string((*parsed)["messages"][0]["content"].asString("")),
+              std::string("valid \xE2\x82\xAC\xEF\xBF\xBD"));
+}
+
 TEST_F(AgentTest, OpenAiParseResponseText)
 {
     const std::string resp = R"({
@@ -951,6 +965,7 @@ TEST_F(AgentTest, EndToEndCoreOpenAiProtocolAndAgentLoopback)
     agCfg.host = "127.0.0.1";
     agCfg.port = 0;
     agCfg.password = "sk-agent";
+    agCfg.httpVersion = mynet::http::HTTP_VERSION::HTTP1;
     cfg.inbounds.push_back(agCfg);
 
     mynet::Core<> core(cfg);
@@ -1093,6 +1108,107 @@ TEST_F(AgentTest, EndToEndCoreOpenAiProtocolAndAgentLoopback)
     EXPECT_TRUE(streamOut.ok()) << streamOut.error;
     EXPECT_EQ(streamOut.text, "Verified: mynet-openai-e2e-ok");
     EXPECT_EQ(streamedText, "Verified: mynet-openai-e2e-ok");
+}
+
+TEST_F(AgentTest, GenericHttp2OpenAiInboundHandlesChatRequests)
+{
+    mynet::MynetConfig cfg = testMynetConfig();
+    mynet::InboundConfig inbound;
+    inbound.tag = "openai-h2";
+    inbound.protocol = "openai";
+    inbound.host = "127.0.0.1";
+    inbound.port = 0;
+    inbound.httpVersion = mynet::http::HTTP_VERSION::HTTP2;
+    cfg.inbounds.push_back(inbound);
+
+    mynet::Core<> core(cfg);
+    ASSERT_TRUE(core.start().has_value());
+    auto acceptor = std::dynamic_pointer_cast<mynet::AcceptorOpenAi>(core.acceptors().get("openai-h2"));
+    ASSERT_NE(acceptor, nullptr);
+    acceptor->setOnChatRequest([](const mynet::openai::ChatCompletionRequest &,
+                                  mynet::handler::OpenAiResponseSink sink)
+                               { sink.sendJson(200, "OK", R"({"choices":[{"message":{"content":"h2-ok"}}]})"); });
+
+    core.engine().loop().runAfter(std::chrono::seconds(5), [&]() { core.quit(); });
+    mynet::openai::ChatCompletionOutcome outcome;
+    std::thread client(
+        [&]()
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            auto dialer = mynet::DialerOpenAi::fromUrl(
+                "h2-client", "http://127.0.0.1:" + std::to_string(acceptor->port()) + "/v1", "", "test-model");
+            if (dialer)
+            {
+                (*dialer)->setHttpVersion(mynet::http::HTTP_VERSION::HTTP2);
+                mynet::openai::ChatCompletionRequest request;
+                request.messages = {mynet::openai::ChatMessage::user("ping")};
+                outcome = (*dialer)->dialChat(request, nullptr, {}, std::chrono::seconds(3));
+            }
+            core.quit();
+        });
+
+    ASSERT_TRUE(core.run().has_value());
+    client.join();
+    core.stop();
+
+    EXPECT_TRUE(outcome.ok()) << outcome.error;
+    EXPECT_EQ(outcome.text, "h2-ok");
+}
+
+TEST_F(AgentTest, GenericHttp1OpenAiOutboundHandlesStreamingChat)
+{
+    mynet::MynetConfig cfg = testMynetConfig();
+    mynet::InboundConfig inbound;
+    inbound.tag = "openai-h1";
+    inbound.protocol = "openai";
+    inbound.host = "127.0.0.1";
+    inbound.port = 0;
+    inbound.httpVersion = mynet::http::HTTP_VERSION::HTTP1;
+    cfg.inbounds.push_back(inbound);
+
+    mynet::Core<> core(cfg);
+    ASSERT_TRUE(core.start().has_value());
+    auto acceptor = std::dynamic_pointer_cast<mynet::AcceptorOpenAi>(core.acceptors().get("openai-h1"));
+    ASSERT_NE(acceptor, nullptr);
+    acceptor->setOnChatRequest([](const mynet::openai::ChatCompletionRequest &request,
+                                  mynet::handler::OpenAiResponseSink sink)
+                               {
+                                   const auto delta = mynet::openai::renderChunkJson(
+                                       "h1", request.model, "1",
+                                       R"({"content":"h1-stream-ok"})", "stop");
+                                   sink.beginSseStream();
+                                   sink.sendSseData(delta);
+                                   sink.endSseStream();
+                               });
+
+    core.engine().loop().runAfter(std::chrono::seconds(5), [&]() { core.quit(); });
+    mynet::openai::ChatCompletionOutcome outcome;
+    std::string streamed;
+    std::thread client(
+        [&]()
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            auto dialer = mynet::DialerOpenAi::fromUrl(
+                "h1-client", "http://127.0.0.1:" + std::to_string(acceptor->port()) + "/v1", "", "test-model");
+            if (dialer)
+            {
+                mynet::openai::ChatCompletionRequest request;
+                request.stream = true;
+                request.messages = {mynet::openai::ChatMessage::user("ping")};
+                outcome = (*dialer)->dialChat(
+                    request, [&](const mynet::openai::StreamDelta &delta) { streamed.append(delta.text); }, {},
+                    std::chrono::seconds(3));
+            }
+            core.quit();
+        });
+
+    ASSERT_TRUE(core.run().has_value());
+    client.join();
+    core.stop();
+
+    EXPECT_TRUE(outcome.ok()) << outcome.error;
+    EXPECT_EQ(outcome.text, "h1-stream-ok");
+    EXPECT_EQ(streamed, "h1-stream-ok");
 }
 
 TEST_F(AgentTest, CoreConnectionDirectToAgentAndForwarderOutbound)
@@ -1379,24 +1495,22 @@ TEST_F(AgentTest, CoreAgentFallbackToRouterAndRespectsOutboundPolicy)
     agCfg.protocol = "openai";
     agCfg.host = "127.0.0.1";
     agCfg.port = 0;
-    cfg.inbounds.push_back(agCfg);
 
     // 1. 当 Agent 禁用时，入站 OpenAI 请求按原 Router -> Forwarder 路由转发到上游
     cfg.agent.enabled = false;
     mynet::Core<> core(cfg);
+    auto externalOpenAi = std::make_shared<mynet::AcceptorOpenAi>("fallback-in", "127.0.0.1", 0);
+    core.acceptors().registerAcceptor(externalOpenAi);
     ASSERT_TRUE(core.start().has_value());
 
     std::shared_ptr<mynet::AcceptorOpenAi> upAcc;
-    std::shared_ptr<mynet::AcceptorOpenAi> agAcc;
     for (const auto &acc : core.acceptors().acceptors())
     {
         if (acc->tag() == "up-direct")
             upAcc = std::dynamic_pointer_cast<mynet::AcceptorOpenAi>(acc);
-        else if (acc->tag() == "fallback-in")
-            agAcc = std::dynamic_pointer_cast<mynet::AcceptorOpenAi>(acc);
     }
     ASSERT_NE(upAcc, nullptr);
-    ASSERT_NE(agAcc, nullptr);
+    auto agAcc = std::move(externalOpenAi);
 
     const uint16_t upPort = upAcc->port();
     const uint16_t agPort = agAcc->port();
@@ -1439,6 +1553,7 @@ TEST_F(AgentTest, CoreAgentFallbackToRouterAndRespectsOutboundPolicy)
 
     // 2. 验证 Agent 启用时，对外请求若被 Router block 规则命中会被阻断
     cfg.agent.enabled = true;
+    cfg.inbounds.push_back(agCfg);
     mynet::Core<> core2(cfg);
     ASSERT_TRUE(core2.start().has_value());
     uint16_t agPort2 = 0;

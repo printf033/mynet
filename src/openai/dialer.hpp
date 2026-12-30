@@ -24,7 +24,7 @@ namespace mynet
      * 与 DialerVless / DialerHttp 对等：
      *  - 复用 Dialer/Connector 完成非阻塞 TCP 建连、SO_MARK / bindInterface / StickyIpCache；
      *  - 复用 TransportPipeline (TlsTransport) 完成 HTTPS/TLS 握手；
-     *  - 复用 HandlerOutboundOpenAi (Handler + llhttp + SseDecoder) 与 Reactor<>
+     *  - 复用通用 HTTP outbound 与 Reactor<>
      *    实现流式与非流式 Chat Completions 调用。
      */
     class DialerOpenAi : public Dialer
@@ -165,6 +165,11 @@ namespace mynet
 
         Result<OutboundDialResult> dialForwarder(const Address &target, DialContext ctx = {}) override
         {
+            if (httpVersion_ == http::HTTP_VERSION::HTTP2)
+            {
+                return dialForwarderHelper<handler::HandlerOutboundOpenAiHttp2>(serverHost_, serverPort_, target,
+                                                                                 ctx);
+            }
             return dialForwarderHelper<handler::HandlerOutboundOpenAi>(serverHost_, serverPort_, target, ctx);
         }
 
@@ -254,54 +259,22 @@ namespace mynet
                 return std::move(state->outcome);
             }
 
-            int dialFd = -1;
-            sockaddr_in peerAddr{};
-            std::unique_ptr<Handler> proxyHandler;
-            if (hooks.routeAndDialTunnel)
-            {
-                handler::HandlerOutboundHttp::RoutedDialResult routed;
-                if (!hooks.routeAndDialTunnel(target, outboundOverride, inboundTag, routed, errOut.error))
-                {
-                    return errOut;
-                }
-                dialFd = routed.fd;
-                peerAddr = routed.peerAddr;
-                proxyHandler = std::move(routed.proxyHandler);
-            }
-            else if (hooks.routeAndDial)
-            {
-                if (!hooks.routeAndDial(target, dialFd, peerAddr, errOut.error))
-                {
-                    return errOut;
-                }
-            }
-            else
-            {
-                auto dialRes = dialTcp(serverHost_, serverPort_);
-                if (!dialRes)
-                {
-                    errOut.error = "cannot connect to " + serverHost_ + ":" + std::to_string(serverPort_);
-                    return errOut;
-                }
-                dialFd = dialRes->fd;
-                peerAddr = dialRes->peerAddr;
-            }
-
             auto state = std::make_shared<handler::HandlerOutboundOpenAi::SharedState>();
-            auto wait = std::make_shared<handler::HandlerOutboundHttp::ClientWaitBlock>();
-            wait->touchActivity();
-
-            auto h = std::make_unique<handler::HandlerOutboundOpenAi>(
-                serverHost_, serverPort_, basePath_, apiKey_, std::move(req), target, state,
-                [onDelta = std::move(onDelta), wait](const openai::StreamDelta &d)
+            auto makeDeltaCallback = [onDelta](const std::shared_ptr<handler::HandlerOutboundHttp::ClientWaitBlock> &wait)
+            {
+                return [onDelta, wait](const openai::StreamDelta &d)
                 {
                     wait->touchActivity();
                     if (onDelta)
                     {
                         onDelta(d);
                     }
-                },
-                [wait](openai::ChatCompletionOutcome)
+                };
+            };
+            auto makeCompleteCallback =
+                [](const std::shared_ptr<handler::HandlerOutboundHttp::ClientWaitBlock> &wait)
+            {
+                return [wait](openai::ChatCompletionOutcome)
                 {
                     std::function<void()> notify;
                     {
@@ -312,19 +285,103 @@ namespace mynet
                     {
                         notify();
                     }
-                },
-                transportConfig_.enableTls);
-            if (httpVersion_ == http::HTTP_VERSION::HTTP2)
+                };
+            };
+
+            int dialFd = -1;
+            sockaddr_in peerAddr{};
+            std::unique_ptr<Handler> proxyHandler;
+            auto openConnection = [&]() -> bool
             {
-                h->setHttpVersion(http::HTTP_VERSION::HTTP2);
-            }
+                dialFd = -1;
+                peerAddr = {};
+                proxyHandler.reset();
+                if (hooks.routeAndDialTunnel)
+                {
+                    handler::HandlerOutboundHttp::RoutedDialResult routed;
+                    if (!hooks.routeAndDialTunnel(target, outboundOverride, inboundTag, routed, errOut.error))
+                    {
+                        return false;
+                    }
+                    dialFd = routed.fd;
+                    peerAddr = routed.peerAddr;
+                    proxyHandler = std::move(routed.proxyHandler);
+                }
+                else if (hooks.routeAndDial)
+                {
+                    if (!hooks.routeAndDial(target, dialFd, peerAddr, errOut.error))
+                    {
+                        return false;
+                    }
+                }
+                else
+                {
+                    auto dialRes = dialTcp(serverHost_, serverPort_);
+                    if (!dialRes)
+                    {
+                        errOut.error = "cannot connect to " + serverHost_ + ":" + std::to_string(serverPort_);
+                        return false;
+                    }
+                    dialFd = dialRes->fd;
+                    peerAddr = dialRes->peerAddr;
+                }
+                return true;
+            };
+            auto makeClient = [&](http::HTTP_VERSION version,
+                                  const std::shared_ptr<handler::HandlerOutboundHttp::ClientWaitBlock> &wait)
+                -> std::unique_ptr<Handler>
+            {
+                auto deltaCallback = makeDeltaCallback(wait);
+                auto completeCallback = makeCompleteCallback(wait);
+                if (version == http::HTTP_VERSION::HTTP2)
+                {
+                    return std::make_unique<handler::HandlerOutboundOpenAiHttp2>(
+                        serverHost_, serverPort_, basePath_, apiKey_, req, target, state, deltaCallback,
+                        completeCallback, transportConfig_.enableTls);
+                }
+                return std::make_unique<handler::HandlerOutboundOpenAi>(
+                    serverHost_, serverPort_, basePath_, apiKey_, req, target, state, deltaCallback,
+                    completeCallback, transportConfig_.enableTls);
+            };
 
             const bool useTransport =
                 transportConfig_.enableTls || transportConfig_.type != transport::TransportType::TCP;
-            handler::HandlerOutboundHttp::runClientHandlerOnEngine(
-                dialFd, peerAddr, std::move(h), state, state->outcome.error,
-                useTransport ? &transportConfig_ : nullptr, serverHost_, hooks, wait, timeout, stopToken,
-                "incomplete OpenAI response", std::move(proxyHandler));
+            auto runAttempt = [&](http::HTTP_VERSION version) -> bool
+            {
+                if (!openConnection())
+                {
+                    return false;
+                }
+                auto wait = std::make_shared<handler::HandlerOutboundHttp::ClientWaitBlock>();
+                wait->touchActivity();
+                auto client = makeClient(version, wait);
+                transport::TransportConfig attemptTransportConfig = transportConfig_;
+                if (version == http::HTTP_VERSION::HTTP1 && httpVersion_ == http::HTTP_VERSION::HTTP2)
+                {
+                    attemptTransportConfig.alpnProtocols = withoutHttp2Alpn(attemptTransportConfig.alpnProtocols);
+                }
+                handler::HandlerOutboundHttp::runClientHandlerOnEngine(
+                    dialFd, peerAddr, std::move(client), state, state->outcome.error,
+                    useTransport ? &attemptTransportConfig : nullptr, serverHost_, hooks, wait, timeout, stopToken,
+                    "incomplete OpenAI response", std::move(proxyHandler));
+                return true;
+            };
+            if (!runAttempt(httpVersion_ == http::HTTP_VERSION::HTTP2 ? http::HTTP_VERSION::HTTP2
+                                                                       : http::HTTP_VERSION::HTTP1))
+            {
+                return errOut;
+            }
+            if (state->retryHttp1 && httpVersion_ == http::HTTP_VERSION::HTTP2 && !stopToken.stop_requested())
+            {
+                state->outcome = {};
+                state->completed = false;
+                state->isSse = false;
+                state->retryHttp1 = false;
+                if (!runAttempt(http::HTTP_VERSION::HTTP1))
+                {
+                    return errOut;
+                }
+            }
             return std::move(state->outcome);
         }
     };

@@ -1,38 +1,60 @@
 #pragma once
 
+/**
+ * @file http3/outbound.hpp
+ * @brief 基于 ngtcp2/nghttp3 的标准 HTTP/3 出站通道（客户端请求与 CONNECT 隧道）。
+ *
+ * 与 inbound.hpp 对称：同样直接驱动 ngtcp2/ngtcp2_crypto（OpenSSL）与 nghttp3，
+ * 私有成员统一 camelBack_ 后缀命名，回调成员与 inbound 侧的 Handler 回调保持一致。
+ */
+
 #include "../forwarder.hpp"
 #include "../handler.hpp"
 #include "../http/message.hpp"
-
+#include "../stream.hpp"
+#include <algorithm>
+#include <arpa/inet.h>
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <climits>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <functional>
+#include <memory>
 #include <nghttp3/nghttp3.h>
 #include <ngtcp2/ngtcp2.h>
 #include <ngtcp2/ngtcp2_crypto.h>
 #include <ngtcp2/ngtcp2_crypto_ossl.h>
 #include <openssl/rand.h>
-
-#include <algorithm>
-#include <arpa/inet.h>
-#include <atomic>
-#include <array>
-#include <cerrno>
-#include <chrono>
-#include <climits>
-#include <cstring>
-#include <deque>
-#include <functional>
-#include <memory>
-#include <stop_token>
+#include <span>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace mynet::http3
 {
-    class ClientChannel final : public Stream
+    /**
+     * @brief 出站通道：ngtcp2/nghttp3 客户端连接的封装。
+     *
+     * 两种工作形态（与 inbound 侧的 CONNECT/服务端模式对称）：
+     * 1. 隧道形态：以 CONNECT 请求建立隧道，经 ::mynet::Stream 接口收发裸字节；
+     * 2. 请求形态：openRequest() 提交流式请求（MessageSink/MessageReader 事件）。
+     */
+    class HandlerOutboundHttp3 final : public Handler, public Stream
     {
     public:
+        /**
+         * @brief 单次流式请求的上下文（与 http2/stream.hpp::RequestContext 字段对齐），
+         * 由 HandlerOutboundHttp3 持有强引用，通过 active/owner 原子标记与通道生命周期交叉校验。
+         */
         struct RequestContext
         {
-            std::atomic<ClientChannel *> owner{nullptr};
+            std::atomic<HandlerOutboundHttp3 *> owner{nullptr};
             std::atomic<bool> active{true};
             std::function<void(std::function<void()>)> postTask{};
             std::function<bool()> isInLoopThread{};
@@ -44,11 +66,252 @@ namespace mynet::http3
             bool responseCompleted{false};
         };
 
+        HandlerOutboundHttp3(const Address &target, int fd, std::string_view host,
+                             std::string_view caFile = {})
+            : Handler(target),
+              fd_(fd)
+        {
+            setStage(handler::OutboundStage::CONNECTING);
+            if (!initialize(host, caFile))
+            {
+                fail();
+            }
+        }
+
+        explicit HandlerOutboundHttp3(int fd, std::string_view host, std::string_view caFile = {})
+            : Handler(),
+              fd_(fd),
+              requestMode_(true),
+              streamingRequestMode_(true)
+        {
+            if (!initialize(host, caFile))
+            {
+                fail();
+            }
+        }
+
+        HandlerOutboundHttp3(int fd, std::string_view host, http::Request request, std::string_view caFile = {},
+                      std::function<void(const http::Response &)> onResponseHeaders = {},
+                      std::function<void(std::string_view)> onBodyChunk = {}, std::function<void()> onComplete = {},
+                      std::function<void(const char *)> onError = {})
+            : fd_(fd),
+              requestMode_(true),
+              request_(std::move(request)),
+              onResponseHeaders_(std::move(onResponseHeaders)),
+              onBodyChunk_(std::move(onBodyChunk)),
+              onComplete_(std::move(onComplete)),
+              onError_(std::move(onError))
+        {
+            if (!initialize(host, caFile))
+            {
+                fail();
+            }
+        }
+
+        ~HandlerOutboundHttp3() noexcept override
+        {
+            if (requestContext_ != nullptr)
+            {
+                requestContext_->active.store(false, std::memory_order_release);
+                requestContext_->owner.store(nullptr, std::memory_order_release);
+            }
+            nghttp3_conn_del(http_);
+            ngtcp2_conn_del(quic_);
+            if (ssl_ != nullptr)
+            {
+                SSL_set_app_data(ssl_, nullptr);
+                SSL_free(ssl_);
+            }
+            if (tls_ != nullptr)
+            {
+                ngtcp2_crypto_ossl_ctx_del(tls_);
+            }
+            SSL_CTX_free(sslContext_);
+        }
+
+        [[nodiscard]] int fd() const noexcept override { return fd_; }
+        [[nodiscard]] bool isOpen() const noexcept override { return !closed_ && !failed_; }
+        [[nodiscard]] bool isFailed() const noexcept { return failed_; }
+        [[nodiscard]] bool isResponseEnded() const noexcept { return responseEnded_; }
+        [[nodiscard]] bool canSplice() const noexcept override { return false; }
+        [[nodiscard]] bool requiresHandshakeBeforePayload() const noexcept override
+        {
+            return outboundStage() != handler::OutboundStage::STREAMING;
+        }
+
+        /**
+         * @brief 打开一次流式请求，返回与 http2 对齐的 sink/reader 句柄。
+         */
+        [[nodiscard]] Result<http::OutgoingRequest> openRequest(http::RequestHead head)
+        {
+            if (!streamingRequestMode_ || requestContext_ != nullptr || failed_ || closed_)
+            {
+                return std::unexpected(ERR::NOT_INITIALISED);
+            }
+            auto context = std::make_shared<RequestContext>();
+            context->owner.store(this, std::memory_order_release);
+            requestHead_ = std::move(head);
+            requestContext_ = context;
+            if (http_ != nullptr && !submitStreamingRequest())
+            {
+                context->active.store(false, std::memory_order_release);
+                context->owner.store(nullptr, std::memory_order_release);
+                requestContext_.reset();
+                return std::unexpected(ERR::CONNECT_FAILED);
+            }
+            auto requestSink = http::MessageSinkAdapter<HandlerOutboundHttp3, RequestContext, http::RequestHead,
+                                                        RequestSinkTraits>::createStarted(context);
+            auto responseReader = http::MessageReaderAdapter<HandlerOutboundHttp3, RequestContext, http::ResponseHead,
+                                                             ResponseReaderTraits>::create(context);
+            return http::OutgoingRequest{.request = std::move(requestSink), .response = std::move(responseReader)};
+        }
+
+        void reset() noexcept override
+        {
+            closeChannel();
+            Handler::reset();
+        }
+
+        [[nodiscard]] Result<> sendPayload(std::string_view payload) noexcept override
+        {
+            if (!isOpen() || outboundStage() != handler::OutboundStage::STREAMING)
+            {
+                return std::unexpected(ERR::CONNECT_FAILED);
+            }
+            auto result = writeBytes(
+                std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(payload.data()), payload.size()));
+            if (!result)
+            {
+                return std::unexpected(result.error());
+            }
+            return {};
+        }
+
+        void handle() override {}
+
+        void onTimer() noexcept override
+        {
+            if (failed_ || quic_ == nullptr || now() < ngtcp2_conn_get_expiry2(quic_))
+            {
+                return;
+            }
+            const int rv = ngtcp2_conn_handle_expiry(quic_, now());
+            if (rv != 0)
+            {
+                fail();
+                if (onError_)
+                {
+                    const std::string msg = std::string("HTTP/3 timer error: ") + ngtcp2_strerror(rv);
+                    onError_(msg.c_str());
+                }
+                notifyRequestError("HTTP/3 timer error");
+                return;
+            }
+            if (!flushQuic())
+            {
+                fail();
+                if (onError_)
+                {
+                    onError_("HTTP/3 flush error on timer");
+                }
+                notifyRequestError("HTTP/3 flush error on timer");
+            }
+        }
+
+        [[nodiscard]] Result<size_t> readBytes(std::span<uint8_t> dst) noexcept override
+        {
+            if (failed_ || closed_)
+            {
+                return std::unexpected(ERR::CONNECT_FAILED);
+            }
+            if (!receivePackets() || !flushQuic())
+            {
+                fail();
+                return std::unexpected(ERR::CONNECT_FAILED);
+            }
+            const size_t available = receivedBody_.size() - bodyReadOffset_;
+            if (available == 0)
+            {
+                if (responseEnded_)
+                {
+                    fail();
+                    return std::unexpected(ERR::CONNECT_FAILED);
+                }
+                return size_t{0};
+            }
+            const size_t count = std::min(available, dst.size());
+            std::memcpy(dst.data(), receivedBody_.data() + bodyReadOffset_, count);
+            bodyReadOffset_ += count;
+            if (bodyReadOffset_ == receivedBody_.size())
+            {
+                receivedBody_.clear();
+                bodyReadOffset_ = 0;
+            }
+            return count;
+        }
+
+        [[nodiscard]] Result<size_t> writeBytes(std::span<const uint8_t> src) noexcept override
+        {
+            if (src.empty())
+            {
+                return size_t{0};
+            }
+            if (failed_ || closed_ || !tunnelOpen_ ||
+                src.size() > kMaxBufferedBytes - std::min(kMaxBufferedBytes, outgoingBody_.size()))
+            {
+                return std::unexpected(ERR::CONNECT_FAILED);
+            }
+            outgoingBody_.append(reinterpret_cast<const char *>(src.data()), src.size());
+            if (http_ == nullptr || nghttp3_conn_resume_stream(http_, streamId_) != 0 || !flushQuic())
+            {
+                fail();
+                return std::unexpected(ERR::CONNECT_FAILED);
+            }
+            return src.size();
+        }
+
+        /**
+         * @brief 单次推进 QUIC 收发（由外部数据面/事件循环调用）。
+         * @return 推进后通道仍然可用返回 true。
+         */
+        [[nodiscard]] bool driveOnce() noexcept
+        {
+            if (failed_)
+            {
+                return false;
+            }
+            if (!receivePackets() || !flushQuic())
+            {
+                fail();
+                if (onError_)
+                {
+                    onError_("HTTP/3 QUIC transport error");
+                }
+                notifyRequestError("HTTP/3 QUIC transport error");
+                return false;
+            }
+            onTimer();
+            return !failed_;
+        }
+
+        void closeChannel() noexcept override
+        {
+            if (closed_)
+            {
+                return;
+            }
+            closed_ = true;
+            if (http_ != nullptr && streamId_ >= 0)
+            {
+                (void)nghttp3_conn_resume_stream(http_, streamId_);
+                (void)flushQuic();
+            }
+        }
+
     private:
         static constexpr size_t kMaxBufferedBytes = 16 * 1024 * 1024;
         static constexpr size_t kMaxQueuedPackets = 1024;
 
-        Handler *handler_{};
         int fd_{-1};
         sockaddr_in local_{};
         sockaddr_in remote_{};
@@ -85,34 +348,34 @@ namespace mynet::http3
 
         struct RequestSinkTraits
         {
-            static void begin(ClientChannel &, RequestContext &, http::RequestHead) {}
-            static http::WriteStatus write(ClientChannel &owner, RequestContext &, std::string chunk)
+            static void begin(HandlerOutboundHttp3 &, RequestContext &, http::RequestHead) {}
+            static http::WriteStatus write(HandlerOutboundHttp3 &owner, RequestContext &, std::string chunk)
             {
                 return owner.writeRequestBody(std::move(chunk), false);
             }
-            static bool finish(ClientChannel &owner, RequestContext &)
+            static bool finish(HandlerOutboundHttp3 &owner, RequestContext &)
             {
                 return owner.writeRequestBody({}, true) == http::WriteStatus::OK;
             }
-            static void fail(ClientChannel &owner, RequestContext &, std::string) { owner.closeChannel(); }
-            static void cancel(ClientChannel &owner, RequestContext &) { owner.closeChannel(); }
+            static void fail(HandlerOutboundHttp3 &owner, RequestContext &, std::string) { owner.closeChannel(); }
+            static void cancel(HandlerOutboundHttp3 &owner, RequestContext &) { owner.closeChannel(); }
         };
 
         struct ResponseReaderTraits
         {
-            static void setEvents(ClientChannel &owner, RequestContext &context,
+            static void setEvents(HandlerOutboundHttp3 &owner, RequestContext &context,
                                   http::MessageEvents<http::ResponseHead> events)
             {
                 context.responseEvents = std::move(events);
                 owner.flushResponseEvents(context);
             }
-            static void pause(ClientChannel &, RequestContext &context) { context.responsePaused = true; }
-            static void resume(ClientChannel &owner, RequestContext &context)
+            static void pause(HandlerOutboundHttp3 &, RequestContext &context) { context.responsePaused = true; }
+            static void resume(HandlerOutboundHttp3 &owner, RequestContext &context)
             {
                 context.responsePaused = false;
                 owner.flushResponseEvents(context);
             }
-            static void cancel(ClientChannel &owner, RequestContext &) { owner.closeChannel(); }
+            static void cancel(HandlerOutboundHttp3 &owner, RequestContext &) { owner.closeChannel(); }
         };
 
         void flushResponseEvents(RequestContext &context)
@@ -227,10 +490,9 @@ namespace mynet::http3
 
         static ngtcp2_tstamp now() noexcept
         {
-            return static_cast<ngtcp2_tstamp>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::steady_clock::now().time_since_epoch())
-                    .count());
+            return static_cast<ngtcp2_tstamp>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                  std::chrono::steady_clock::now().time_since_epoch())
+                                                  .count());
         }
 
         static void randomBytes(uint8_t *dest, size_t len, const ngtcp2_rand_ctx *) noexcept
@@ -241,8 +503,8 @@ namespace mynet::http3
             }
         }
 
-        static int newConnectionId(ngtcp2_conn *, ngtcp2_cid *cid, ngtcp2_stateless_reset_token *token,
-                                   size_t cidlen, void *) noexcept
+        static int newConnectionId(ngtcp2_conn *, ngtcp2_cid *cid, ngtcp2_stateless_reset_token *token, size_t cidlen,
+                                   void *) noexcept
         {
             cid->datalen = cidlen;
             if (cidlen > sizeof(cid->data) || cidlen > static_cast<size_t>(INT_MAX) ||
@@ -261,10 +523,10 @@ namespace mynet::http3
                               NGHTTP3_NV_FLAG_NONE};
         }
 
-        static nghttp3_ssize readTunnelData(nghttp3_conn *, int64_t, nghttp3_vec *vec, size_t veccnt,
-                                            uint32_t *flags, void *connData, void *)
+        static nghttp3_ssize readTunnelData(nghttp3_conn *, int64_t, nghttp3_vec *vec, size_t veccnt, uint32_t *flags,
+                                            void *connData, void *)
         {
-            auto &self = *static_cast<ClientChannel *>(connData);
+            auto &self = *static_cast<HandlerOutboundHttp3 *>(connData);
             if (veccnt == 0)
             {
                 return NGHTTP3_ERR_CALLBACK_FAILURE;
@@ -287,7 +549,7 @@ namespace mynet::http3
 
         static int ackedTunnelData(nghttp3_conn *, int64_t, uint64_t datalen, void *connData, void *)
         {
-            auto &self = *static_cast<ClientChannel *>(connData);
+            auto &self = *static_cast<HandlerOutboundHttp3 *>(connData);
             const size_t acknowledged = std::min<size_t>(static_cast<size_t>(datalen), self.bodyWriteOffset_);
             if (acknowledged != 0)
             {
@@ -297,10 +559,10 @@ namespace mynet::http3
             return 0;
         }
 
-        static int receiveHeader(nghttp3_conn *, int64_t streamId, int32_t, nghttp3_rcbuf *name,
-                                 nghttp3_rcbuf *value, uint8_t, void *connData, void *)
+        static int receiveHeader(nghttp3_conn *, int64_t streamId, int32_t, nghttp3_rcbuf *name, nghttp3_rcbuf *value,
+                                 uint8_t, void *connData, void *)
         {
-            auto &self = *static_cast<ClientChannel *>(connData);
+            auto &self = *static_cast<HandlerOutboundHttp3 *>(connData);
             if (streamId != self.streamId_)
             {
                 return 0;
@@ -340,7 +602,7 @@ namespace mynet::http3
 
         static int endHeaders(nghttp3_conn *, int64_t streamId, int, void *connData, void *)
         {
-            auto &self = *static_cast<ClientChannel *>(connData);
+            auto &self = *static_cast<HandlerOutboundHttp3 *>(connData);
             if (self.requestMode_)
             {
                 if (streamId == self.streamId_ && self.streamingRequestMode_ && self.requestContext_ != nullptr)
@@ -360,9 +622,9 @@ namespace mynet::http3
             {
                 self.fail();
             }
-            if (streamId == self.streamId_ && self.tunnelOpen_ && self.handler_ != nullptr)
+            if (streamId == self.streamId_ && self.tunnelOpen_)
             {
-                self.handler_->setStage(handler::OutboundStage::STREAMING);
+                self.setStage(handler::OutboundStage::STREAMING);
             }
             return 0;
         }
@@ -370,7 +632,7 @@ namespace mynet::http3
         static int receiveData(nghttp3_conn *, int64_t streamId, const uint8_t *data, size_t len, void *connData,
                                void *)
         {
-            auto &self = *static_cast<ClientChannel *>(connData);
+            auto &self = *static_cast<HandlerOutboundHttp3 *>(connData);
             if (streamId != self.streamId_)
             {
                 return 0;
@@ -423,7 +685,7 @@ namespace mynet::http3
 
         static int endStream(nghttp3_conn *, int64_t streamId, void *connData, void *)
         {
-            auto &self = *static_cast<ClientChannel *>(connData);
+            auto &self = *static_cast<HandlerOutboundHttp3 *>(connData);
             if (streamId == self.streamId_)
             {
                 self.responseEnded_ = true;
@@ -442,7 +704,7 @@ namespace mynet::http3
 
         static int streamClose(nghttp3_conn *, int64_t streamId, uint64_t appErrorCode, void *connData, void *)
         {
-            auto &self = *static_cast<ClientChannel *>(connData);
+            auto &self = *static_cast<HandlerOutboundHttp3 *>(connData);
             if (streamId == self.streamId_ && self.requestMode_ && !self.responseEnded_)
             {
                 self.fail();
@@ -469,7 +731,7 @@ namespace mynet::http3
 
         static int setupHttp3(ngtcp2_conn *, void *connData)
         {
-            auto &self = *static_cast<ClientChannel *>(connData);
+            auto &self = *static_cast<HandlerOutboundHttp3 *>(connData);
             const unsigned char *selectedAlpn = nullptr;
             unsigned int selectedAlpnLen = 0;
             SSL_get0_alpn_selected(self.ssl_, &selectedAlpn, &selectedAlpnLen);
@@ -584,7 +846,7 @@ namespace mynet::http3
                 return NGTCP2_ERR_CALLBACK_FAILURE;
             }
             std::string method{"CONNECT"};
-            std::string authority{self.handler_->target().toString()};
+            std::string authority{self.target().toString()};
             std::string userAgent{"mynet/1.0"};
             nghttp3_nv fields[] = {
                 makeNv(":method", method),
@@ -592,7 +854,8 @@ namespace mynet::http3
                 makeNv("user-agent", userAgent),
             };
             const nghttp3_data_reader reader{.read_data = readTunnelData};
-            if (nghttp3_conn_submit_request(self.http_, self.streamId_, fields, std::size(fields), &reader, nullptr) != 0)
+            if (nghttp3_conn_submit_request(self.http_, self.streamId_, fields, std::size(fields), &reader, nullptr) !=
+                0)
             {
                 self.fail();
                 return NGTCP2_ERR_CALLBACK_FAILURE;
@@ -600,17 +863,17 @@ namespace mynet::http3
             return 0;
         }
 
-        static int receiveStreamData(ngtcp2_conn *conn, uint32_t flags, int64_t streamId, uint64_t,
-                                     const uint8_t *data, size_t len, void *connData, void *)
+        static int receiveStreamData(ngtcp2_conn *conn, uint32_t flags, int64_t streamId, uint64_t, const uint8_t *data,
+                                     size_t len, void *connData, void *)
         {
-            auto &self = *static_cast<ClientChannel *>(connData);
+            auto &self = *static_cast<HandlerOutboundHttp3 *>(connData);
             if (self.http_ == nullptr)
             {
                 return 0;
             }
-            const nghttp3_ssize consumed = nghttp3_conn_read_stream2(
-                self.http_, streamId, data, len, (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0,
-                ngtcp2_conn_get_timestamp(conn));
+            const nghttp3_ssize consumed =
+                nghttp3_conn_read_stream2(self.http_, streamId, data, len, (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0,
+                                          ngtcp2_conn_get_timestamp(conn));
             if (consumed < 0 ||
                 ngtcp2_conn_extend_max_stream_offset(conn, streamId, static_cast<uint64_t>(consumed)) != 0)
             {
@@ -624,10 +887,7 @@ namespace mynet::http3
         void fail() noexcept
         {
             failed_ = true;
-            if (handler_ != nullptr)
-            {
-                handler_->setStage(handler::OutboundStage::ERROR);
-            }
+            setStage(handler::OutboundStage::ERROR);
         }
 
         bool sendPacket(const uint8_t *packet, size_t len)
@@ -758,8 +1018,8 @@ namespace mynet::http3
                     continue;
                 }
                 ngtcp2_pkt_info packetInfo{};
-                const int rv = ngtcp2_conn_read_pkt(quic_, &path_, &packetInfo, packet.data(),
-                                                    static_cast<size_t>(len), now());
+                const int rv =
+                    ngtcp2_conn_read_pkt(quic_, &path_, &packetInfo, packet.data(), static_cast<size_t>(len), now());
                 if (rv != 0 && rv != NGTCP2_ERR_DISCARD_PKT)
                 {
                     return false;
@@ -792,9 +1052,8 @@ namespace mynet::http3
             path_.local = {reinterpret_cast<ngtcp2_sockaddr *>(&local_), sizeof(local_)};
             path_.remote = {reinterpret_cast<ngtcp2_sockaddr *>(&remote_), sizeof(remote_)};
             path_.user_data = this;
-            connRef_.get_conn = [](ngtcp2_crypto_conn_ref *ref) {
-                return static_cast<ClientChannel *>(ref->user_data)->quic_;
-            };
+            connRef_.get_conn = [](ngtcp2_crypto_conn_ref *ref)
+            { return static_cast<HandlerOutboundHttp3 *>(ref->user_data)->quic_; };
             connRef_.user_data = this;
 
             ngtcp2_callbacks callbacks{};
@@ -835,8 +1094,8 @@ namespace mynet::http3
             params.initial_max_streams_bidi = 100;
             params.initial_max_streams_uni = 10;
             params.max_idle_timeout = 30 * NGTCP2_SECONDS;
-            if (ngtcp2_conn_client_new(&quic_, &dcid, &scid, &path_, NGTCP2_PROTO_VER_V1, &callbacks,
-                                       &quicSettings, &params, nullptr, this) != 0)
+            if (ngtcp2_conn_client_new(&quic_, &dcid, &scid, &path_, NGTCP2_PROTO_VER_V1, &callbacks, &quicSettings,
+                                       &params, nullptr, this) != 0)
             {
                 return false;
             }
@@ -907,280 +1166,5 @@ namespace mynet::http3
             ngtcp2_conn_set_tls_native_handle(quic_, tls_);
             return flushQuic();
         }
-
-    public:
-        ClientChannel(Handler *handler, int fd, std::string_view host, std::string_view caFile = {})
-            : handler_(handler),
-              fd_(fd)
-        {
-            if (!initialize(host, caFile))
-            {
-                fail();
-            }
-        }
-
-        ClientChannel(int fd, std::string_view host, std::string_view caFile = {})
-            : fd_(fd),
-              requestMode_(true),
-              streamingRequestMode_(true)
-        {
-            if (!initialize(host, caFile))
-            {
-                fail();
-            }
-        }
-
-        ~ClientChannel() override
-        {
-            if (requestContext_ != nullptr)
-            {
-                requestContext_->active.store(false, std::memory_order_release);
-                requestContext_->owner.store(nullptr, std::memory_order_release);
-            }
-            nghttp3_conn_del(http_);
-            ngtcp2_conn_del(quic_);
-            if (ssl_ != nullptr)
-            {
-                SSL_set_app_data(ssl_, nullptr);
-                SSL_free(ssl_);
-            }
-            if (tls_ != nullptr)
-            {
-                ngtcp2_crypto_ossl_ctx_del(tls_);
-            }
-            SSL_CTX_free(sslContext_);
-        }
-
-        [[nodiscard]] Result<http::OutgoingRequest> openRequest(http::RequestHead head)
-        {
-            if (!streamingRequestMode_ || requestContext_ != nullptr || failed_ || closed_)
-            {
-                return std::unexpected(ERR::NOT_INITIALISED);
-            }
-            auto context = std::make_shared<RequestContext>();
-            context->owner.store(this, std::memory_order_release);
-            requestHead_ = std::move(head);
-            requestContext_ = context;
-            if (http_ != nullptr && !submitStreamingRequest())
-            {
-                context->active.store(false, std::memory_order_release);
-                context->owner.store(nullptr, std::memory_order_release);
-                requestContext_.reset();
-                return std::unexpected(ERR::CONNECT_FAILED);
-            }
-            auto requestSink = http::MessageSinkAdapter<ClientChannel, RequestContext, http::RequestHead,
-                                                        RequestSinkTraits>::createStarted(context);
-            auto responseReader = http::MessageReaderAdapter<ClientChannel, RequestContext, http::ResponseHead,
-                                                             ResponseReaderTraits>::create(context);
-            return http::OutgoingRequest{.request = std::move(requestSink), .response = std::move(responseReader)};
-        }
-
-        [[nodiscard]] int fd() const noexcept override { return fd_; }
-        [[nodiscard]] bool isOpen() const noexcept override { return !closed_ && !failed_; }
-
-        void onTimer() noexcept override
-        {
-            if (failed_ || quic_ == nullptr || now() < ngtcp2_conn_get_expiry2(quic_))
-            {
-                return;
-            }
-            const int rv = ngtcp2_conn_handle_expiry(quic_, now());
-            if (rv != 0)
-            {
-                fail();
-                if (onError_)
-                {
-                    const std::string msg = std::string("HTTP/3 timer error: ") + ngtcp2_strerror(rv);
-                    onError_(msg.c_str());
-                }
-                notifyRequestError("HTTP/3 timer error");
-                return;
-            }
-            if (!flushQuic())
-            {
-                fail();
-                if (onError_)
-                {
-                    onError_("HTTP/3 flush error on timer");
-                }
-                notifyRequestError("HTTP/3 flush error on timer");
-            }
-        }
-
-        Result<size_t> readBytes(std::span<uint8_t> dst) noexcept override
-        {
-            if (failed_ || closed_)
-            {
-                return std::unexpected(ERR::CONNECT_FAILED);
-            }
-            if (!receivePackets() || !flushQuic())
-            {
-                fail();
-                return std::unexpected(ERR::CONNECT_FAILED);
-            }
-            const size_t available = receivedBody_.size() - bodyReadOffset_;
-            if (available == 0)
-            {
-                if (responseEnded_)
-                {
-                    fail();
-                    return std::unexpected(ERR::CONNECT_FAILED);
-                }
-                return size_t{0};
-            }
-            const size_t count = std::min(available, dst.size());
-            std::memcpy(dst.data(), receivedBody_.data() + bodyReadOffset_, count);
-            bodyReadOffset_ += count;
-            if (bodyReadOffset_ == receivedBody_.size())
-            {
-                receivedBody_.clear();
-                bodyReadOffset_ = 0;
-            }
-            return count;
-        }
-
-        Result<size_t> writeBytes(std::span<const uint8_t> src) noexcept override
-        {
-            if (src.empty())
-            {
-                return size_t{0};
-            }
-            if (failed_ || closed_ || !tunnelOpen_ ||
-                src.size() > kMaxBufferedBytes -
-                                 std::min(kMaxBufferedBytes, outgoingBody_.size()))
-            {
-                return std::unexpected(ERR::CONNECT_FAILED);
-            }
-            outgoingBody_.append(reinterpret_cast<const char *>(src.data()), src.size());
-            if (http_ == nullptr || nghttp3_conn_resume_stream(http_, streamId_) != 0 || !flushQuic())
-            {
-                fail();
-                return std::unexpected(ERR::CONNECT_FAILED);
-            }
-            return src.size();
-        }
-
-        ClientChannel(int fd, std::string_view host, http::Request request, std::string_view caFile = {},
-                      std::function<void(const http::Response &)> onResponseHeaders = {},
-                      std::function<void(std::string_view)> onBodyChunk = {},
-                      std::function<void()> onComplete = {},
-                      std::function<void(const char *)> onError = {})
-            : fd_(fd),
-              requestMode_(true),
-              request_(std::move(request)),
-              onResponseHeaders_(std::move(onResponseHeaders)),
-              onBodyChunk_(std::move(onBodyChunk)),
-              onComplete_(std::move(onComplete)),
-              onError_(std::move(onError))
-        {
-            if (!initialize(host, caFile))
-            {
-                fail();
-            }
-        }
-
-        [[nodiscard]] bool isFailed() const noexcept { return failed_; }
-        [[nodiscard]] bool isResponseEnded() const noexcept { return responseEnded_; }
-        [[nodiscard]] bool driveOnce() noexcept
-        {
-            if (failed_)
-            {
-                return false;
-            }
-            if (!receivePackets() || !flushQuic())
-            {
-                fail();
-                if (onError_)
-                {
-                    onError_("HTTP/3 QUIC transport error");
-                }
-                notifyRequestError("HTTP/3 QUIC transport error");
-                return false;
-            }
-            onTimer();
-            return !failed_;
-        }
-
-        void closeChannel() noexcept override
-        {
-            if (closed_)
-            {
-                return;
-            }
-            closed_ = true;
-            if (http_ != nullptr && streamId_ >= 0)
-            {
-                (void)nghttp3_conn_resume_stream(http_, streamId_);
-                (void)flushQuic();
-            }
-        }
     };
 } // namespace mynet::http3
-
-namespace mynet::handler
-{
-    /**
-     * @brief HTTP/3 client handler that exposes the shared proxy request interface.
-     */
-    class HandlerOutboundHttp3 : public Handler
-    {
-    public:
-        [[nodiscard]] bool canSplice() const noexcept override { return false; }
-
-    private:
-        std::shared_ptr<Stream> channel_{};
-        std::shared_ptr<http3::ClientChannel> requestChannel_{};
-
-    public:
-        HandlerOutboundHttp3() noexcept = default;
-        explicit HandlerOutboundHttp3(const Address &target)
-            : Handler(target)
-        {
-            setStage(OutboundStage::CONNECTING);
-        }
-
-        void reset() noexcept override
-        {
-            Handler::reset();
-            channel_.reset();
-            requestChannel_.reset();
-        }
-
-        [[nodiscard]] bool requiresHandshakeBeforePayload() const noexcept override
-        {
-            return outboundStage() != OutboundStage::STREAMING;
-        }
-
-        void setChannel(std::shared_ptr<Stream> channel) noexcept { channel_ = std::move(channel); }
-        void setRequestChannel(std::shared_ptr<http3::ClientChannel> channel) noexcept
-        {
-            requestChannel_ = std::move(channel);
-        }
-
-        [[nodiscard]] Result<http::OutgoingRequest> openRequest(http::RequestHead head)
-        {
-            if (requestChannel_ == nullptr)
-            {
-                return std::unexpected(ERR::NOT_INITIALISED);
-            }
-            return requestChannel_->openRequest(std::move(head));
-        }
-
-        [[nodiscard]] Result<> sendPayload(std::string_view payload) noexcept override
-        {
-            if (channel_ == nullptr || outboundStage() != OutboundStage::STREAMING)
-            {
-                return std::unexpected(ERR::CONNECT_FAILED);
-            }
-            auto result = channel_->writeBytes(
-                std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(payload.data()), payload.size()));
-            if (!result)
-            {
-                return std::unexpected(result.error());
-            }
-            return {};
-        }
-
-        void handle() override {}
-    };
-} // namespace mynet::handler

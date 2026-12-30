@@ -639,14 +639,68 @@ namespace mynet::json
     }
 
     /**
-     * @brief 对 JSON 字符串字面量做转义（\" \\ \b \f \n \r \t 与控制字符）
+     * @brief 返回当前位置的合法 UTF-8 序列长度；非法字节返回 0。
+     */
+    [[nodiscard]] inline size_t validUtf8SequenceLength(std::string_view s, size_t i) noexcept
+    {
+        const auto byte = [&s](size_t pos) { return static_cast<uint8_t>(s[pos]); };
+        const uint8_t b0 = byte(i);
+        const size_t remaining = s.size() - i;
+        if (b0 < 0x80)
+        {
+            return 1;
+        }
+        if (b0 >= 0xC2 && b0 <= 0xDF)
+        {
+            return remaining >= 2 && (byte(i + 1) & 0xC0) == 0x80 ? 2 : 0;
+        }
+        if (b0 >= 0xE0 && b0 <= 0xEF && remaining >= 3)
+        {
+            const uint8_t b1 = byte(i + 1);
+            const uint8_t b2 = byte(i + 2);
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 ||
+                (b0 == 0xE0 && b1 < 0xA0) || (b0 == 0xED && b1 >= 0xA0))
+            {
+                return 0;
+            }
+            return 3;
+        }
+        if (b0 >= 0xF0 && b0 <= 0xF4 && remaining >= 4)
+        {
+            const uint8_t b1 = byte(i + 1);
+            if ((b1 & 0xC0) != 0x80 || (byte(i + 2) & 0xC0) != 0x80 || (byte(i + 3) & 0xC0) != 0x80 ||
+                (b0 == 0xF0 && b1 < 0x90) || (b0 == 0xF4 && b1 > 0x8F))
+            {
+                return 0;
+            }
+            return 4;
+        }
+        return 0;
+    }
+
+    /**
+     * @brief Escape JSON string syntax and replace malformed UTF-8 with U+FFFD.
      */
     [[nodiscard]] inline std::string escape(std::string_view s)
     {
         std::string out;
         out.reserve(s.size() + 8);
-        for (const char c : s)
+        for (size_t i = 0; i < s.size();)
         {
+            const char c = s[i];
+            if (static_cast<unsigned char>(c) >= 0x80)
+            {
+                const size_t length = validUtf8SequenceLength(s, i);
+                if (length == 0)
+                {
+                    out.append("\\uFFFD");
+                    ++i;
+                    continue;
+                }
+                out.append(s.substr(i, length));
+                i += length;
+                continue;
+            }
             switch (c)
             {
             case '"':
@@ -683,6 +737,7 @@ namespace mynet::json
                 }
                 break;
             }
+            ++i;
         }
         return out;
     }

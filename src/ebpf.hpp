@@ -2250,6 +2250,11 @@ namespace mynet::ebpf
                 return false;
             }
 
+            uint64_t uVal = static_cast<uint64_t>(upstreamFd);
+            uint64_t cVal = static_cast<uint64_t>(clientFd);
+
+#if defined(__linux__) && defined(MYNET_HAVE_LIBBPF)
+            // key 仅在 libbpf 分支参与 bpf_map_update_elem，故随宏一起构造。
             TuplesKey fwdKey{.saddr = cRemote.sin_addr.s_addr,
                              .daddr = cLocal.sin_addr.s_addr,
                              .sport = cRemote.sin_port,
@@ -2264,10 +2269,6 @@ namespace mynet::ebpf
                              .proto = IPPROTO_TCP,
                              .pad = {0, 0, 0}};
 
-            uint64_t uVal = static_cast<uint64_t>(upstreamFd);
-            uint64_t cVal = static_cast<uint64_t>(clientFd);
-
-#if defined(__linux__) && defined(MYNET_HAVE_LIBBPF)
             if (::bpf_map_update_elem(mapFd, &fwdKey, &uVal, BPF_ANY) != 0)
             {
                 return false;
@@ -2298,13 +2299,13 @@ namespace mynet::ebpf
                 ::getpeername(clientFd, reinterpret_cast<sockaddr *>(&cRemote), &l2) == 0 &&
                 cLocal.sin_family == AF_INET)
             {
+#if defined(__linux__) && defined(MYNET_HAVE_LIBBPF)
                 TuplesKey fwdKey{.saddr = cRemote.sin_addr.s_addr,
                                  .daddr = cLocal.sin_addr.s_addr,
                                  .sport = cRemote.sin_port,
                                  .dport = cLocal.sin_port,
                                  .proto = IPPROTO_TCP,
                                  .pad = {0, 0, 0}};
-#if defined(__linux__) && defined(MYNET_HAVE_LIBBPF)
                 ::bpf_map_delete_elem(mapFd, &fwdKey);
 #endif
             }
@@ -2317,13 +2318,13 @@ namespace mynet::ebpf
                     ::getpeername(upstreamFd, reinterpret_cast<sockaddr *>(&uRemote), &l4) == 0 &&
                     uLocal.sin_family == AF_INET)
                 {
+#if defined(__linux__) && defined(MYNET_HAVE_LIBBPF)
                     TuplesKey revKey{.saddr = uRemote.sin_addr.s_addr,
                                      .daddr = uLocal.sin_addr.s_addr,
                                      .sport = uRemote.sin_port,
                                      .dport = uLocal.sin_port,
                                      .proto = IPPROTO_TCP,
                                      .pad = {0, 0, 0}};
-#if defined(__linux__) && defined(MYNET_HAVE_LIBBPF)
                     ::bpf_map_delete_elem(mapFd, &revKey);
 #endif
                 }

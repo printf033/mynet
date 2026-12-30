@@ -2,462 +2,358 @@
 
 #include "../config/log.hpp"
 #include "../handler.hpp"
-#include "../http/parser.hpp"
-#include "../http/serializer.hpp"
+#include "../http/inbound.hpp"
 #include "protocol.hpp"
+
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace mynet::handler
 {
 
-/**
-     * @brief OpenAI 兼容协议入站状态机处理器 (HandlerInboundOpenAi)
-     *
-     * 使用 Handler 与 HTTP/1 llhttp parser，支持 Bearer 鉴权、/v1/models、/v1/chat/completions
-     * 本地回调响应与上游透明转发。
-     */
-    class HandlerInboundOpenAi : public Handler
+using OpenAiAuthCallback = std::function<bool(std::string_view token)>;
+using OpenAiChatRequestCallback =
+    std::function<void(const openai::ChatCompletionRequest &req, OpenAiResponseSink sink)>;
+using OpenAiRouterFallbackCallback = std::function<bool()>;
+using OpenAiChatRequestFallbackCallback =
+    std::function<void(const openai::ChatCompletionRequest &req, OpenAiResponseSink sink,
+                       OpenAiRouterFallbackCallback routerFallback)>;
+using OpenAiModelsCallback = std::function<std::vector<std::string>()>;
+using OpenAiContextWindowCallback = std::function<size_t(std::string_view)>;
+
+class OpenAiRequestProcessor
+{
+public:
+    static void handle(std::string_view basePath, const std::vector<std::string> &apiKeys,
+                       const OpenAiAuthCallback &authCallback, const std::vector<std::string> &modelIds,
+                       const OpenAiChatRequestCallback &chatCallback,
+                       const OpenAiChatRequestFallbackCallback &chatFallbackCallback,
+                       const OpenAiModelsCallback &modelsCallback,
+                       const OpenAiContextWindowCallback &contextWindowCallback, const http::RequestHead &head,
+                       std::string_view body, OpenAiResponseSink sink,
+                       OpenAiRouterFallbackCallback routerFallback = {})
     {
-    public:
-        using AuthCallback = std::function<bool(std::string_view token)>;
-        using ChatRequestCallback =
-            std::function<void(const openai::ChatCompletionRequest &req, OpenAiResponseSink sink)>;
-        using ModelsCallback = std::function<std::vector<std::string>()>;
-        using ContextWindowCallback = std::function<size_t(std::string_view)>;
-
-        [[nodiscard]] bool canSplice() const noexcept override { return false; }
-
-    private:
-        http::HttpParser<http::HTTP_MODE::REQUEST> parser_{};
-
-        void initParser() noexcept
+        if (authCallback || !apiKeys.empty())
         {
-            parser_.setCallbacks({
-                .ctx = this,
-                .onHeadersComplete = [](void *ctx) noexcept
-                { static_cast<HandlerInboundOpenAi *>(ctx)->onParserHeadersComplete(); },
-                .onBodyChunk = [](void *ctx, std::string_view chunk) noexcept
-                { static_cast<HandlerInboundOpenAi *>(ctx)->onParserBodyChunk(chunk); },
-                .onMessageComplete = [](void *ctx) noexcept
-                { static_cast<HandlerInboundOpenAi *>(ctx)->onMessageComplete(); },
-                .onParseError = [](void *ctx, const char *reason) noexcept
-                { static_cast<HandlerInboundOpenAi *>(ctx)->onParseError(reason); },
-                .onUpgrade = [](void *ctx) noexcept
-                { static_cast<HandlerInboundOpenAi *>(ctx)->onUpgrade(); },
-            });
-        }
-
-    private:
-        std::string basePath_{std::string(openai::kDefaultBasePath)};
-        std::vector<std::string> validApiKeys_{};
-        std::vector<std::string> modelIds_{"mynet-agent"};
-        AuthCallback authCallback_{nullptr};
-        ChatRequestCallback chatCallback_{nullptr};
-        ModelsCallback modelsCallback_{nullptr};
-        ContextWindowCallback contextWindowCallback_{nullptr};
-        std::shared_ptr<OpenAiResponseSink::ControlBlock> sinkCtrl_{};
-        uint64_t detachHookTok_{0};
-        openai::ChatCompletionRequest pendingChatRequest_{};
-        bool hasPendingChatRequest_{false};
-        bool keepAliveRequest_{false};
-        bool requestReplacedByFallback_{false};
-
-        void invalidateSink() noexcept
-        {
-            if (sinkCtrl_ != nullptr)
-            {
-                sinkCtrl_->alive.store(false, std::memory_order_release);
-                std::lock_guard<std::mutex> lk(sinkCtrl_->mu);
-                sinkCtrl_->handler = nullptr;
-            }
-        }
-
-    public:
-        HandlerInboundOpenAi() noexcept
-        {
-            initParser();
-            sinkCtrl_ = std::make_shared<OpenAiResponseSink::ControlBlock>();
-            sinkCtrl_->handler = this;
-        }
-        explicit HandlerInboundOpenAi(std::string apiKey, std::string basePath = std::string(openai::kDefaultBasePath))
-            : HandlerInboundOpenAi()
-        {
-            if (!apiKey.empty())
-            {
-                validApiKeys_.push_back(std::move(apiKey));
-            }
-            if (!basePath.empty())
-            {
-                basePath_ = std::move(basePath);
-            }
-        }
-        ~HandlerInboundOpenAi() noexcept override { invalidateSink(); }
-
-        void setApiKey(std::string apiKey)
-        {
-            validApiKeys_.clear();
-            if (!apiKey.empty())
-            {
-                validApiKeys_.push_back(std::move(apiKey));
-            }
-        }
-        void setBasePath(std::string basePath)
-        {
-            basePath_ = basePath.empty() ? std::string(openai::kDefaultBasePath) : std::move(basePath);
-            while (basePath_.size() > 1 && basePath_.back() == '/')
-            {
-                basePath_.pop_back();
-            }
-        }
-        void setModels(std::vector<std::string> models) { modelIds_ = std::move(models); }
-        void setAuthenticator(AuthCallback cb) noexcept { authCallback_ = std::move(cb); }
-        void setOnChatRequest(ChatRequestCallback cb) noexcept { chatCallback_ = std::move(cb); }
-        void setModelsProvider(ModelsCallback cb) noexcept { modelsCallback_ = std::move(cb); }
-        void setContextWindowProvider(ContextWindowCallback cb) noexcept
-        {
-            contextWindowCallback_ = std::move(cb);
-        }
-
-        [[nodiscard]] std::string_view protocolName() const noexcept { return "openai"; }
-        [[nodiscard]] bool parseFailed() const noexcept { return parser_.parseFailed(); }
-        [[nodiscard]] inline bool hasChatCallback() const noexcept { return static_cast<bool>(chatCallback_); }
-        [[nodiscard]] inline bool hasRequestCallback() const noexcept { return static_cast<bool>(requestCallback_); }
-        [[nodiscard]] inline bool hasPendingChatRequest() const noexcept { return hasPendingChatRequest_; }
-        [[nodiscard]] inline const openai::ChatCompletionRequest &pendingChatRequest() const noexcept
-        {
-            return pendingChatRequest_;
-        }
-        [[nodiscard]] inline bool requestKeepAlive() const noexcept { return keepAliveRequest_; }
-        inline void clearPendingChatRequest() noexcept { hasPendingChatRequest_ = false; }
-
-        /**
-         * @brief 当本地 Agent 未接管该 OpenAI 请求时，重建原始 HTTP/1.1 请求载荷并按 Host/forwardTarget 回落至 Router 转发
-         */
-        [[nodiscard]] bool prepareRouterFallback()
-        {
-            if (!targetAddress_.has_value())
-            {
-                const std::string_view hostHdr = parser_.headerValue("host");
-                if (!hostHdr.empty())
-                {
-                    std::string_view hostPart = hostHdr;
-                    uint16_t port = 80;
-                    if (hostPart.front() == '[')
-                    {
-                        if (const size_t close = hostPart.find(']'); close != std::string_view::npos)
-                        {
-                            if (close + 1 < hostPart.size() && hostPart[close + 1] == ':')
-                            {
-                                const int p = std::atoi(std::string(hostPart.substr(close + 2)).c_str());
-                                if (p > 0 && p <= 65535)
-                                    port = static_cast<uint16_t>(p);
-                            }
-                            hostPart = hostPart.substr(1, close - 1);
-                        }
-                    }
-                    else if (const size_t colon = hostPart.rfind(':'); colon != std::string_view::npos)
-                    {
-                        const int p = std::atoi(std::string(hostPart.substr(colon + 1)).c_str());
-                        if (p > 0 && p <= 65535)
-                            port = static_cast<uint16_t>(p);
-                        hostPart = hostPart.substr(0, colon);
-                    }
-                    setTarget(Address::fromHostPort(hostPart, port));
-                }
-            }
-            if (!targetAddress_.has_value())
-            {
-                return false;
-            }
-            http::Request req;
-            req.method = parser_.methodName() != nullptr ? parser_.methodName() : "POST";
-            req.target = parser_.url().empty() ? "/v1/chat/completions" : std::string(parser_.url());
-            bool hasHost = false;
-            for (const auto &[k, v] : parser_.headers())
-            {
-                if (http::iequals(k, "transfer-encoding"))
-                {
-                    continue;
-                }
-                if (http::iequals(k, "host"))
-                {
-                    hasHost = true;
-                }
-                req.headers.push_back({k, v});
-            }
-            if (!hasHost)
-            {
-                req.authority = targetAddress_->host;
-                if (targetAddress_->port != 0 && targetAddress_->port != 80 && targetAddress_->port != 443)
-                {
-                    req.authority.push_back(':');
-                    req.authority.append(std::to_string(targetAddress_->port));
-                }
-            }
-            req.body = std::string(parser_.body());
-            const std::string raw = http::HttpSerializer<http::HTTP_MODE::REQUEST>::serialize(req);
-
-            requestBuffer_.reset();
-            if (!requestBuffer_.append(raw.data(), raw.size()))
-            {
-                return false;
-            }
-            requestReplacedByFallback_ = true;
-            return true;
-        }
-
-        inline void triggerRequestCallback()
-        {
-            if (requestCallback_ && targetAddress_.has_value())
-            {
-                requestCallback_(0x01, *targetAddress_);
-            }
-        }
-
-        void reset() noexcept override
-        {
-            invalidateSink();
-            Handler::reset();
-            parser_.resetParser();
-            hasPendingChatRequest_ = false;
-            keepAliveRequest_ = false;
-            requestReplacedByFallback_ = false;
-            sinkCtrl_ = std::make_shared<OpenAiResponseSink::ControlBlock>();
-            sinkCtrl_->handler = this;
-        }
-
-        void onConnect(int fd) noexcept override
-        {
-            Handler::onConnect(fd);
-            if (detachHookTok_ == 0)
-            {
-                auto ctrl = sinkCtrl_;
-                detachHookTok_ = addExternalDetachHook([ctrl]() {
-                    if (ctrl != nullptr)
-                        ctrl->alive.store(false, std::memory_order_release);
-                });
-            }
-        }
-
-        void onUpgrade() noexcept override { Handler::onUpgrade(); }
-
-        void onParserHeadersComplete() noexcept
-        {
-            setStage(InboundStage::HANDSHAKE);
-        }
-
-        void onParserBodyChunk(std::string_view chunk) noexcept
-        {
-            if (chunk.empty()) [[unlikely]]
-            {
-                return;
-            }
-            if (!appendRequest(chunk.data(), static_cast<ssize_t>(chunk.size())))
-            {
-                setStage(InboundStage::ERROR);
-            }
-        }
-
-        void onParseError(const char *reason) noexcept { sendJsonError(400, "Bad Request", reason != nullptr ? reason : "malformed HTTP request"); }
-
-        void handle() override
-        {
-            if (requestBytes() == 0)
-            {
-                return;
-            }
-            const std::string input(requestBegin(), requestBytes());
-            requestReplacedByFallback_ = false;
-            const auto result = parser_.parse(input);
-            if (result.consumed > 0 && !requestReplacedByFallback_)
-            {
-                requestConsume(result.consumed);
-            }
-        }
-
-        void onMessageComplete() noexcept override
-        {
-            const char *method = parser_.methodName();
-            LOG_TRACE("OpenAI inbound request method={} url={}", method != nullptr ? method : "", parser_.url());
-            mynet::log::tracePayload("OpenAI inbound request body", parser_.body());
-
-            if (sinkCtrl_ != nullptr)
-            {
-                sinkCtrl_->keepAlive = parser_.keepAlive();
-            }
-
-            if (!checkAuth())
-            {
-                sendJsonError(401, "Unauthorized", "invalid or missing Bearer API key", "authentication_error");
-                setStage(InboundStage::ERROR);
-                return;
-            }
-
-            const std::string_view rawUrl = parser_.url();
-            const size_t q = rawUrl.find('?');
-            const std::string_view path = (q == std::string_view::npos) ? rawUrl : rawUrl.substr(0, q);
-            const char *m = parser_.methodName();
-            const bool isGet = (m != nullptr && std::strcmp(m, "GET") == 0);
-            const bool isPost = (m != nullptr && std::strcmp(m, "POST") == 0);
-
-            const std::string modelsPath = basePath_ + "/models";
-            const std::string chatPath = basePath_ + "/chat/completions";
-
-            if (path == "/health" || path == "/healthz")
-            {
-                std::vector<http::Header> hdrs = {{"Content-Type", "application/json"}};
-                [[maybe_unused]] auto _ = sendHttpResponse(200, "OK", hdrs, R"({"status":"ok"})");
-                setStage(InboundStage::STREAMING);
-                return;
-            }
-
-            if (path == modelsPath || path == "/v1/models")
-            {
-                if (!isGet)
-                {
-                    sendJsonError(405, "Method Not Allowed", "only GET is supported");
-                    return;
-                }
-                sendModels();
-                setStage(InboundStage::STREAMING);
-                return;
-            }
-
-            if (path != chatPath && path != "/v1/chat/completions")
-            {
-                sendJsonError(404, "Not Found", "unknown endpoint: " + std::string(path));
-                return;
-            }
-            if (!isPost)
-            {
-                sendJsonError(405, "Method Not Allowed", "only POST is supported");
-                return;
-            }
-
-            auto parsed = mynet::json::Parser(parser_.body()).parse();
-            if (!parsed)
-            {
-                sendJsonError(400, "Bad Request", "invalid JSON: " + parsed.error());
-                return;
-            }
-
-            auto reqRes = openai::parseChatRequestJson(*parsed);
-            if (!reqRes)
-            {
-                sendJsonError(400, "Bad Request", reqRes.error());
-                return;
-            }
-
-            setStage(InboundStage::STREAMING);
-            pendingChatRequest_ = std::move(*reqRes);
-            hasPendingChatRequest_ = true;
-            keepAliveRequest_ = parser_.keepAlive();
-
-            if (chatCallback_)
-            {
-                chatCallback_(pendingChatRequest_, OpenAiResponseSink(sinkCtrl_));
-                return;
-            }
-
-            if (requestCallback_ && prepareRouterFallback())
-            {
-                requestCallback_(0x01, *targetAddress_);
-                return;
-            }
-
-            sendJsonError(501, "Not Implemented", "no OpenAI chat handler configured");
-        }
-
-    private:
-        [[nodiscard]] bool checkAuth() const noexcept
-        {
-            if (!authCallback_ && validApiKeys_.empty())
-            {
-                return true;
-            }
-            std::string_view auth = parser_.headerValue("authorization");
+            const std::string_view auth = http::findHeader(head.headers, "authorization").value_or("");
             std::string_view token;
             if (auth.size() > 7 && http::istartsWith(auth, "Bearer "))
             {
                 token = auth.substr(7);
             }
-            if (token.empty())
+            bool authenticated = !token.empty();
+            if (authenticated && authCallback)
             {
-                return false;
+                authenticated = authCallback(token);
             }
-            if (authCallback_)
+            else if (authenticated)
             {
-                return authCallback_(token);
-            }
-            for (const auto &k : validApiKeys_)
-            {
-                if (encoding::constantTimeEqual(token, k))
+                authenticated = false;
+                for (const auto &key : apiKeys)
                 {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        void sendModels()
-        {
-            std::vector<std::string> models = modelIds_;
-            if (modelsCallback_)
-            {
-                if (auto live = modelsCallback_(); !live.empty())
-                {
-                    models = std::move(live);
-                }
-            }
-            std::string body = "{\"object\":\"list\",\"data\":[";
-            for (size_t i = 0; i < models.size(); ++i)
-            {
-                if (i != 0)
-                    body.push_back(',');
-                body += "{\"id\":";
-                body += mynet::json::quote(models[i]);
-                body += ",\"object\":\"model\",\"created\":0,\"owned_by\":\"mynet\"";
-                if (contextWindowCallback_)
-                {
-                    if (const size_t contextWindow = contextWindowCallback_(models[i]); contextWindow > 0)
+                    if (encoding::constantTimeEqual(token, key))
                     {
-                        body += ",\"context_window\":";
-                        body += std::to_string(contextWindow);
+                        authenticated = true;
+                        break;
                     }
                 }
-                body += "}";
             }
-            body += "]}";
-            std::vector<http::Header> hdrs = {{"Content-Type", "application/json"}};
-            if (!sendHttpResponse(200, "OK", hdrs, body)) [[unlikely]]
+            if (!authenticated)
             {
-                LOG_WARN("HandlerInboundOpenAi: models response dropped");
+                sendError(sink, 401, "Unauthorized", "invalid or missing Bearer API key", "authentication_error");
+                return;
             }
         }
 
-        void sendJsonError(int code, std::string_view statusText, std::string_view msg,
-                           std::string_view errType = "invalid_request_error")
+        std::string_view path = head.target;
+        if (const size_t query = path.find('?'); query != std::string_view::npos)
         {
-            std::vector<http::Header> hdrs = {{"Content-Type", "application/json"}};
-            if (!sendHttpResponse(code, statusText, hdrs, openai::renderErrorJson(msg, errType), false)) [[unlikely]]
-            {
-                LOG_WARN("HandlerInboundOpenAi: error response dropped");
-            }
-            setCloseAfterResponse(true);
+            path = path.substr(0, query);
+        }
+        const std::string prefix = basePath == "/" ? "" : std::string(basePath);
+        const bool isGet = head.method == http::method::kGet;
+        const bool isPost = head.method == http::method::kPost;
+
+        if (path == "/health" || path == "/healthz")
+        {
+            sendJson(sink, 200, "OK", R"({"status":"ok"})", head.keepAlive);
+            return;
         }
 
-        [[nodiscard]] Result<> sendHttpResponse(int code, std::string_view statusText,
-                                                const std::vector<http::Header> &headers, std::string_view body,
-                                                bool responseKeepAlive = true)
+        const std::string modelsPath = prefix + "/models";
+        const std::string chatPath = prefix + "/chat/completions";
+        if (path == modelsPath || path == "/v1/models")
         {
-            http::Response response;
-            response.statusCode = code;
-            response.statusText = statusText;
-            response.headers = headers;
-            response.body = body;
-            response.keepAlive = responseKeepAlive && parser_.keepAlive();
-            std::string wire = http::HttpSerializer<http::HTTP_MODE::RESPONSE>::serialize(response);
-            mynet::log::tracePayload("OpenAI inbound response", wire);
-            return pushResponse(std::move(wire));
+            if (!isGet)
+            {
+                sendError(sink, 405, "Method Not Allowed", "only GET is supported");
+                return;
+            }
+            sendModels(modelIds, modelsCallback, contextWindowCallback, sink, head.keepAlive);
+            return;
         }
-    };
+        if (path != chatPath && path != "/v1/chat/completions")
+        {
+            sendError(sink, 404, "Not Found", "unknown endpoint: " + std::string(path));
+            return;
+        }
+        if (!isPost)
+        {
+            sendError(sink, 405, "Method Not Allowed", "only POST is supported");
+            return;
+        }
+
+        auto json = mynet::json::Parser(body).parse();
+        if (!json)
+        {
+            sendError(sink, 400, "Bad Request", "invalid JSON: " + json.error());
+            return;
+        }
+        auto request = openai::parseChatRequestJson(*json);
+        if (!request)
+        {
+            sendError(sink, 400, "Bad Request", request.error());
+            return;
+        }
+        if (chatFallbackCallback)
+        {
+            chatFallbackCallback(*request, std::move(sink), std::move(routerFallback));
+            return;
+        }
+        if (!chatCallback)
+        {
+            sendError(sink, 501, "Not Implemented", "no OpenAI chat handler configured", "server_error");
+            return;
+        }
+        chatCallback(*request, std::move(sink));
+    }
+
+private:
+    static void sendJson(OpenAiResponseSink &sink, int status, std::string_view statusText, std::string body,
+                         bool keepAlive)
+    {
+        sink.sendJson(status, statusText, std::move(body), !keepAlive);
+    }
+
+    static void sendError(OpenAiResponseSink &sink, int status, std::string_view statusText, std::string message,
+                          std::string_view type = "invalid_request_error")
+    {
+        sink.sendJson(status, statusText, openai::renderErrorJson(message, type), true);
+    }
+
+    static void sendModels(const std::vector<std::string> &modelIds, const OpenAiModelsCallback &modelsCallback,
+                           const OpenAiContextWindowCallback &contextWindowCallback, OpenAiResponseSink &sink,
+                           bool keepAlive)
+    {
+        std::vector<std::string> models = modelIds;
+        if (modelsCallback)
+        {
+            if (auto live = modelsCallback(); !live.empty())
+            {
+                models = std::move(live);
+            }
+        }
+        std::string body = "{\"object\":\"list\",\"data\":[";
+        for (size_t i = 0; i < models.size(); ++i)
+        {
+            if (i != 0)
+            {
+                body.push_back(',');
+            }
+            body += "{\"id\":" + mynet::json::quote(models[i]) +
+                    ",\"object\":\"model\",\"created\":0,\"owned_by\":\"mynet\"";
+            if (contextWindowCallback)
+            {
+                if (const size_t contextWindow = contextWindowCallback(models[i]); contextWindow > 0)
+                {
+                    body += ",\"context_window\":" + std::to_string(contextWindow);
+                }
+            }
+            body.push_back('}');
+        }
+        body += "]}";
+        sendJson(sink, 200, "OK", std::move(body), keepAlive);
+    }
+};
+
+template <http::HttpInboundHandler HttpInboundT>
+void processOpenAiIncoming(HttpInboundT *raw, http::IncomingRequest incoming, std::string basePath,
+                           std::vector<std::string> apiKeys, OpenAiAuthCallback authCallback,
+                           std::vector<std::string> modelIds, OpenAiChatRequestCallback chatCallback,
+                           OpenAiChatRequestFallbackCallback chatFallbackCallback,
+                           OpenAiModelsCallback modelsCallback, OpenAiContextWindowCallback contextWindowCallback,
+                           std::optional<Address> forwardTarget = std::nullopt)
+{
+    const auto head = std::move(incoming.head);
+    auto control = std::make_shared<OpenAiResponseSink::ControlBlock>();
+    control->handler = raw;
+    control->keepAlive = head.keepAlive;
+    control->responseSink = std::move(incoming.response);
+    OpenAiResponseSink sink(control);
+
+    http::collectRequestBody(
+        incoming.body,
+        [raw, basePath = std::move(basePath), apiKeys = std::move(apiKeys), authCallback = std::move(authCallback),
+         modelIds = std::move(modelIds), chatCallback = std::move(chatCallback),
+         chatFallbackCallback = std::move(chatFallbackCallback), modelsCallback = std::move(modelsCallback),
+         contextWindowCallback = std::move(contextWindowCallback), forwardTarget = std::move(forwardTarget), head,
+         sink](std::string body) mutable
+        {
+            mynet::log::tracePayload("OpenAI inbound request body", body);
+            auto bodyBuffer = std::make_shared<std::string>(std::move(body));
+            OpenAiRouterFallbackCallback routerFallback = [raw, forwardTarget, head, bodyBuffer]()
+            {
+                if constexpr (requires { raw->forwardRequest(head, std::string_view{}, forwardTarget); })
+                {
+                    return raw->forwardRequest(head, *bodyBuffer, forwardTarget);
+                }
+                return false;
+            };
+            OpenAiRequestProcessor::handle(basePath, apiKeys, authCallback, modelIds, chatCallback,
+                                           chatFallbackCallback, modelsCallback, contextWindowCallback, head,
+                                           *bodyBuffer, std::move(sink), std::move(routerFallback));
+        },
+        [sink](const char *reason) mutable
+        {
+            sink.sendJson(400, "Bad Request",
+                          openai::renderErrorJson(reason != nullptr ? reason : "malformed HTTP request",
+                                                  "invalid_request_error"),
+                          true);
+        });
+}
+
+template <http::HttpInboundHandler HttpInboundT>
+void setOpenAiRequestHandler(HttpInboundT &inbound, std::string basePath, std::vector<std::string> apiKeys,
+                             OpenAiAuthCallback authCallback, std::vector<std::string> modelIds,
+                             OpenAiChatRequestCallback chatCallback,
+                             OpenAiChatRequestFallbackCallback chatFallbackCallback,
+                             OpenAiModelsCallback modelsCallback,
+                             OpenAiContextWindowCallback contextWindowCallback,
+                             std::optional<Address> forwardTarget = std::nullopt)
+{
+    HttpInboundT *raw = &inbound;
+    inbound.setRequestHandler(
+        [raw, basePath = std::move(basePath), apiKeys = std::move(apiKeys),
+         authCallback = std::move(authCallback), modelIds = std::move(modelIds),
+         chatCallback = std::move(chatCallback), chatFallbackCallback = std::move(chatFallbackCallback),
+         modelsCallback = std::move(modelsCallback), contextWindowCallback = std::move(contextWindowCallback),
+         forwardTarget = std::move(forwardTarget)](http::IncomingRequest incoming) mutable
+        {
+            processOpenAiIncoming(raw, std::move(incoming), basePath, apiKeys, authCallback, modelIds,
+                                  chatCallback, chatFallbackCallback, modelsCallback, contextWindowCallback,
+                                  forwardTarget);
+        });
+}
+
+/**
+ * @brief Compatibility adapter that adds OpenAI semantics to the generic HTTP/1 inbound handler.
+ */
+class HandlerInboundOpenAi : public HandlerInboundHttp
+{
+public:
+    using AuthCallback = OpenAiAuthCallback;
+    using ChatRequestCallback = OpenAiChatRequestCallback;
+    using ChatRequestFallbackCallback = OpenAiChatRequestFallbackCallback;
+    using ModelsCallback = OpenAiModelsCallback;
+    using ContextWindowCallback = OpenAiContextWindowCallback;
+
+private:
+    std::string basePath_{std::string(openai::kDefaultBasePath)};
+    std::vector<std::string> apiKeys_{};
+    std::vector<std::string> modelIds_{"mynet-agent"};
+    AuthCallback authCallback_{};
+    ChatRequestCallback chatCallback_{};
+    ChatRequestFallbackCallback chatFallbackCallback_{};
+    ModelsCallback modelsCallback_{};
+    ContextWindowCallback contextWindowCallback_{};
+    std::optional<Address> forwardTarget_{};
+
+    void configure()
+    {
+        setOpenAiRequestHandler(*this, basePath_, apiKeys_, authCallback_, modelIds_, chatCallback_,
+                                chatFallbackCallback_, modelsCallback_, contextWindowCallback_, forwardTarget_);
+    }
+
+public:
+    [[nodiscard]] bool canSplice() const noexcept override { return false; }
+
+    HandlerInboundOpenAi() { configure(); }
+    explicit HandlerInboundOpenAi(std::string apiKey, std::string basePath = std::string(openai::kDefaultBasePath))
+        : basePath_(basePath.empty() ? std::string(openai::kDefaultBasePath) : std::move(basePath))
+    {
+        if (!apiKey.empty())
+        {
+            apiKeys_.push_back(std::move(apiKey));
+        }
+        configure();
+    }
+
+    void setApiKey(std::string apiKey)
+    {
+        apiKeys_.clear();
+        if (!apiKey.empty())
+        {
+            apiKeys_.push_back(std::move(apiKey));
+        }
+        configure();
+    }
+    void setBasePath(std::string basePath)
+    {
+        basePath_ = basePath.empty() ? std::string(openai::kDefaultBasePath) : std::move(basePath);
+        while (basePath_.size() > 1 && basePath_.back() == '/')
+        {
+            basePath_.pop_back();
+        }
+        configure();
+    }
+    void setModels(std::vector<std::string> models)
+    {
+        modelIds_ = std::move(models);
+        configure();
+    }
+    void setAuthenticator(AuthCallback callback)
+    {
+        authCallback_ = std::move(callback);
+        configure();
+    }
+    void setOnChatRequest(ChatRequestCallback callback)
+    {
+        chatCallback_ = std::move(callback);
+        chatFallbackCallback_ = nullptr;
+        configure();
+    }
+    void setOnChatRequestWithRouterFallback(ChatRequestFallbackCallback callback)
+    {
+        chatCallback_ = nullptr;
+        chatFallbackCallback_ = std::move(callback);
+        configure();
+    }
+    void setModelsProvider(ModelsCallback callback)
+    {
+        modelsCallback_ = std::move(callback);
+        configure();
+    }
+    void setContextWindowProvider(ContextWindowCallback callback)
+    {
+        contextWindowCallback_ = std::move(callback);
+        configure();
+    }
+    void setTarget(const Address &target) noexcept
+    {
+        forwardTarget_ = target;
+        HandlerInboundHttp::setTarget(target);
+        configure();
+    }
+
+    [[nodiscard]] std::string_view protocolName() const noexcept { return "openai"; }
+    [[nodiscard]] bool parseFailed() const noexcept { return inboundStage() == InboundStage::ERROR; }
+    [[nodiscard]] bool hasChatCallback() const noexcept
+    {
+        return static_cast<bool>(chatCallback_) || static_cast<bool>(chatFallbackCallback_);
+    }
+};
+
 } // namespace mynet::handler

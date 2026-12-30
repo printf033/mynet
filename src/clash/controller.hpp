@@ -56,7 +56,8 @@ namespace mynet::clash
 
         void setReloadHandler(std::function<bool()> handler) { reloadHandler_ = std::move(handler); }
 
-        void handleRequest(http::Request request, http::ResponseSink sink, Handler *h = nullptr)
+        // @param h 调用方 handler 裸指针，供后续需要回投 reactor 线程的接口使用；当前路由未消费。
+        void handleRequest(http::Request request, http::ResponseSink sink, [[maybe_unused]] Handler *h = nullptr)
         {
             std::string_view fullPath = request.target;
             std::string_view path = fullPath;

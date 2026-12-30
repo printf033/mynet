@@ -42,21 +42,20 @@ namespace mynet
                 return std::unexpected(udpRes.error());
             }
 
-            auto h = std::make_unique<handler::HandlerOutboundHttp3>(target);
-            h->onConnect(*udpRes);
-            auto channel =
-                std::make_shared<http3::ClientChannel>(h.get(), *udpRes, serverHost_, transportConfig_.caFile);
-            if (!channel->isOpen())
+            auto handler =
+                std::make_unique<http3::HandlerOutboundHttp3>(target, *udpRes, serverHost_, transportConfig_.caFile);
+            handler->onConnect(*udpRes);
+            if (!handler->isOpen())
             {
                 ::close(*udpRes);
                 return std::unexpected(ERR::CONNECT_FAILED);
             }
-            h->setChannel(channel);
 
             OutboundDialResult res;
             res.fd = *udpRes;
-            res.handler = std::move(h);
-            res.channel = std::move(channel);
+            Stream *stream = handler.get();
+            res.handler = std::move(handler);
+            res.channel = std::shared_ptr<Stream>(stream, [](Stream *) noexcept {});
             res.outboundTag = tag_;
             res.targetEndpoint = target.toString();
             res.immediateConnected = true;

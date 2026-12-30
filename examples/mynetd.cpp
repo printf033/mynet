@@ -108,6 +108,7 @@ namespace
             apiController.reset();
             core.acceptors().registerAcceptor(
                 std::make_shared<mynet::AcceptorOpenAi>("openai-api", currentCfg.server.host, 4222));
+
             if (currentCfg.controller.enabled)
             {
                 apiController = std::make_shared<ControllerT>(&core, currentCfg.controller);
@@ -132,8 +133,9 @@ namespace
                 }
                 const bool sameHost = (currentCfg.server.host == "0.0.0.0" || inbound->host() == "0.0.0.0" ||
                                        inbound->host() == currentCfg.server.host);
-                if (inbound->type() != "datagram" && inbound->type() != "udp" && inbound->type() != "tun" &&
-                    sameHost && inbound->port() == currentCfg.server.port)
+                if (inbound->type() != "controller" && inbound->type() != "datagram" &&
+                    inbound->type() != "udp" && inbound->type() != "tun" && sameHost &&
+                    inbound->port() == currentCfg.server.port)
                 {
                     hasMainTcpInbound = true;
                     break;

@@ -83,7 +83,8 @@ namespace mynet
         {
             if (!datagram_.has_value())
             {
-                const_cast<Listener *>(this)->datagram();
+                // 仅借用非 const 重载惰性构造 datagram_，返回值本身不需要。
+                (void)const_cast<Listener *>(this)->datagram();
             }
             return *datagram_;
         }

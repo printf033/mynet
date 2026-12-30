@@ -10,6 +10,7 @@
 
 #include "../handler.hpp"
 #include "../http/message.hpp"
+#include "../listener.hpp"
 #include "../stream.hpp"
 #include "../quic/quic.hpp"
 #include "frame.hpp"
@@ -36,9 +37,13 @@
 
 namespace mynet::http3
 {
-    class HandlerOutboundHttp3 final : public mynet::Handler, public mynet::Stream
+    template <typename StreamHandler = Handler>
+        requires MandatoryMethodConnection<StreamHandler>
+    class HandlerOutboundHttp3 final : public StreamHandler, public mynet::Stream
     {
     public:
+        static constexpr TransportType transport = TransportType::UDP;
+        using Stream = StreamHandler;
         using ResponseHandler = std::function<void(const http::Response &)>;
         using BodyChunkHandler = std::function<void(std::string_view)>;
         using ErrorHandler = std::function<void(const char *)>;
@@ -178,7 +183,7 @@ namespace mynet::http3
             quic::appendShortHeaderPacket(packet, connectionId_, nextPacketNumber_++, payload);
             for (;;)
             {
-                const ssize_t sent = ::send(fd_, packet.data(), packet.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
+                const ssize_t sent = ::send(StreamHandler::fd_, packet.data(), packet.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
                 if (sent >= 0)
                 {
                     return sent == static_cast<ssize_t>(packet.size());
@@ -192,7 +197,7 @@ namespace mynet::http3
 
         [[nodiscard]] bool submitRequest()
         {
-            if (closed_ || failed_ || requestSubmitted_ || fd_ < 0 || requestContext_ == nullptr)
+            if (closed_ || failed_ || requestSubmitted_ || StreamHandler::fd_ < 0 || requestContext_ == nullptr)
             {
                 return false;
             }
@@ -492,7 +497,8 @@ namespace mynet::http3
 
     public:
         explicit HandlerOutboundHttp3(int fd = -1, bool ownsFd = false)
-            : ownsFd_(ownsFd)
+            : StreamHandler(),
+              ownsFd_(ownsFd)
         {
             onConnect(fd);
             if (!initializeConnectionId())
@@ -508,15 +514,15 @@ namespace mynet::http3
                 requestContext_->active.store(false, std::memory_order_release);
                 requestContext_->owner.store(nullptr, std::memory_order_release);
             }
-            if (ownsFd_ && fd_ >= 0)
+            if (ownsFd_ && StreamHandler::fd_ >= 0)
             {
-                ::close(fd_);
+                ::close(StreamHandler::fd_);
             }
         }
 
         [[nodiscard]] Result<http::OutgoingRequest> openRequest(http::RequestHead head)
         {
-            if (failed_ || closed_ || requestContext_ != nullptr || fd_ < 0)
+            if (failed_ || closed_ || requestContext_ != nullptr || StreamHandler::fd_ < 0)
             {
                 return std::unexpected(ERR::NOT_INITIALISED);
             }
@@ -540,7 +546,7 @@ namespace mynet::http3
             return http::OutgoingRequest{.request = std::move(requestSink), .response = std::move(responseReader)};
         }
 
-        void onConnect(int fd) noexcept override { mynet::Handler::onConnect(fd); }
+        void onConnect(int fd) noexcept override { StreamHandler::onConnect(fd); }
 
         void reset() noexcept override
         {
@@ -550,12 +556,12 @@ namespace mynet::http3
                 requestContext_->owner.store(nullptr, std::memory_order_release);
                 requestContext_.reset();
             }
-            if (ownsFd_ && fd_ >= 0)
+            if (ownsFd_ && StreamHandler::fd_ >= 0)
             {
-                ::close(fd_);
+                ::close(StreamHandler::fd_);
             }
             ownsFd_ = false;
-            mynet::Handler::reset();
+            StreamHandler::reset();
             closed_ = false;
             failed_ = !initializeConnectionId();
             requestSubmitted_ = false;
@@ -578,8 +584,11 @@ namespace mynet::http3
             onError_ = {};
         }
 
-        [[nodiscard]] int fd() const noexcept override { return mynet::Handler::fd_; }
-        [[nodiscard]] bool isOpen() const noexcept override { return fd_ >= 0 && !closed_ && !failed_; }
+        [[nodiscard]] int fd() const noexcept override { return StreamHandler::fd_; }
+        [[nodiscard]] bool isOpen() const noexcept override
+        {
+            return StreamHandler::fd_ >= 0 && !closed_ && !failed_;
+        }
         [[nodiscard]] bool isPassthrough() const noexcept override { return false; }
         [[nodiscard]] bool isFailed() const noexcept { return failed_; }
         [[nodiscard]] bool isResponseEnded() const noexcept
@@ -621,14 +630,14 @@ namespace mynet::http3
 
         [[nodiscard]] bool driveOnce()
         {
-            if (failed_ || fd_ < 0)
+            if (failed_ || StreamHandler::fd_ < 0)
             {
                 return false;
             }
             std::array<char, 65536> buffer{};
             for (;;)
             {
-                const ssize_t n = ::recv(fd_, buffer.data(), buffer.size(), MSG_DONTWAIT);
+                const ssize_t n = ::recv(StreamHandler::fd_, buffer.data(), buffer.size(), MSG_DONTWAIT);
                 if (n > 0)
                 {
                     if (!processPacket(std::string_view(buffer.data(), static_cast<size_t>(n))))
@@ -658,10 +667,10 @@ namespace mynet::http3
                 requestContext_->active.store(false, std::memory_order_release);
                 requestContext_->owner.store(nullptr, std::memory_order_release);
             }
-            if (ownsFd_ && fd_ >= 0)
+            if (ownsFd_ && StreamHandler::fd_ >= 0)
             {
-                ::close(fd_);
-                fd_ = -1;
+                ::close(StreamHandler::fd_);
+                StreamHandler::fd_ = -1;
             }
         }
         [[nodiscard]] Result<> sendPayload(std::string_view) noexcept override
@@ -673,7 +682,7 @@ namespace mynet::http3
         {
             if (!driveOnce())
             {
-                onParseError("custom HTTP/3 outbound transport failed");
+                this->onParseError("custom HTTP/3 outbound transport failed");
             }
         }
     };

@@ -1304,6 +1304,8 @@ TEST(ConfigLua, HotAndStartupAreBothRepresented)
     // 抽查几个语义明确的归属，防止整表被误改成同一类。
     EXPECT_EQ(mynet::reloadModeOf("connection.readChunkSize"), mynet::ReloadMode::Hot);
     EXPECT_EQ(mynet::reloadModeOf("server.tcpNoDelay"), mynet::ReloadMode::Hot);
+    EXPECT_EQ(mynet::reloadModeOf("server.host"), mynet::ReloadMode::Startup);
+    EXPECT_EQ(mynet::reloadModeOf("server.port"), mynet::ReloadMode::Startup);
     EXPECT_EQ(mynet::reloadModeOf("server.backlog"), mynet::ReloadMode::Startup);
     EXPECT_EQ(mynet::reloadModeOf("reactor.maxEvents"), mynet::ReloadMode::Startup);
     EXPECT_EQ(mynet::reloadModeOf("proactor.cqeWaitMs"), mynet::ReloadMode::Startup);
@@ -1551,6 +1553,13 @@ TEST(ConfigLua, LoadTransportAndTlsOnInboundAndOutbound)
                                     "      path = \"/lua-in\",\n"
                                     "      host = \"lua.in.test\"\n"
                                     "    }\n"
+                                    "  },\n"
+                                    "  {\n"
+                                    "    tag = \"openai-h2-lua\",\n"
+                                    "    protocol = \"openai\",\n"
+                                    "    host = \"127.0.0.1\",\n"
+                                    "    port = 0,\n"
+                                    "    httpVersion = \"http2\"\n"
                                     "  }\n"
                                     "}\n"
                                     "outbounds = {\n"
@@ -1572,10 +1581,12 @@ TEST(ConfigLua, LoadTransportAndTlsOnInboundAndOutbound)
 
     ASSERT_TRUE(mynet::reloadConfig(configPath));
     const auto netCfg = mynet::getMynetConfig();
-    ASSERT_EQ(netCfg.inbounds.size(), 1u);
+    ASSERT_EQ(netCfg.inbounds.size(), 2u);
     EXPECT_EQ(netCfg.inbounds[0].transport.type, mynet::transport::TransportType::WEBSOCKET);
     EXPECT_EQ(netCfg.inbounds[0].transport.path, "/lua-in");
     EXPECT_EQ(netCfg.inbounds[0].transport.host, "lua.in.test");
+    ASSERT_TRUE(netCfg.inbounds[1].httpVersion.has_value());
+    EXPECT_EQ(*netCfg.inbounds[1].httpVersion, mynet::http::HTTP_VERSION::HTTP2);
 
     ASSERT_EQ(netCfg.outbounds.size(), 1u);
     EXPECT_TRUE(netCfg.outbounds[0].transport.enableTls);

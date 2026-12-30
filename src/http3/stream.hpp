@@ -95,7 +95,7 @@ namespace mynet::http3
      * @brief HTTP/3 逻辑流模式（对应 http2/stream.hpp 的 HTTP_MODE 特化维度；
      * CONNECT 隧道是 HTTP/3 出站特有语义，故在 http3 命名空间内单独定义）。
      * - TUNNEL：CONNECT 隧道流（HandlerOutboundHttp3 使用）
-     * - REQUEST：客户端请求流（ClientChannel::openRequest 的流化形态，预留）
+     * - REQUEST：客户端请求流（HandlerOutboundHttp3::openRequest 的流化形态）
      * - RESPONSE：服务端响应流（入站侧，预留）
      */
     enum class StreamMode : uint8_t
@@ -115,7 +115,7 @@ namespace mynet::http3
     /**
      * @brief CONNECT 隧道模式的 HTTP/3 逻辑流：
      * readBytes 消费已接收的隧道字节，writeBytes 投递待发送的隧道字节，
-     * 两端由 Owner（如 ClientChannel 的隧道通道）负责实际收发。
+     * 两端由 Owner（如 HandlerOutboundHttp3 的隧道通道）负责实际收发。
      */
     template <typename Owner>
     class StreamHttp3<Owner, StreamMode::TUNNEL> final : public StreamHttp3Base

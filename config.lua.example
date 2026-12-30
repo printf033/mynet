@@ -24,6 +24,7 @@
 -- -----------------------------------------------------------------------------
 server = {
     -- 监听绑定的 IP 地址 [启动]
+    -- inbounds 未占用 server.port 时创建默认 mixed 入站；默认 OpenAI API 入口在 server.host:4222。
     host = "0.0.0.0",
 
     -- 监听端口号（合法区间 [1, 65535]）[启动]
@@ -512,7 +513,7 @@ agent = {
 --------------------------------------------------------------------------------
 channels = {
     {
-        name = "9router-local",
+        name = "9router",
         provider = "openai-compatible",
         baseUrl = "http://localhost:20128/v1",
         apiKey = "",

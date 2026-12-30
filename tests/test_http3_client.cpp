@@ -168,15 +168,13 @@ TEST(Http3Client, ConnectsAndCarriesBidirectionalTunnelData)
         if (requestFd)
         {
             {
-                auto requestChannel =
-                    std::make_shared<http3::ClientChannel>(*requestFd, "127.0.0.1", tlsConfig.certFile);
-                handler::HandlerOutboundHttp3 outbound;
-                outbound.setRequestChannel(requestChannel);
+                auto outbound = std::make_shared<http3::HandlerOutboundHttp3>(
+                    *requestFd, "127.0.0.1", tlsConfig.certFile);
                 http::RequestHead head;
                 head.method = "POST";
                 head.target = "/upload";
                 head.authority = "origin.example";
-                auto opened = outbound.openRequest(std::move(head));
+                auto opened = outbound->openRequest(std::move(head));
                 if (opened)
                 {
                     opened->response.setEvents({
@@ -189,12 +187,12 @@ TEST(Http3Client, ConnectsAndCarriesBidirectionalTunnelData)
                     if (write == http::WriteStatus::OK && finished)
                     {
                         const auto requestDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-                        while (!requestCompleted && requestChannel->isOpen() &&
+                        while (!requestCompleted && outbound->isOpen() &&
                                std::chrono::steady_clock::now() < requestDeadline)
                         {
                             pollfd event{*requestFd, POLLIN, 0};
                             (void)::poll(&event, 1, 20);
-                            (void)requestChannel->driveOnce();
+                            (void)outbound->driveOnce();
                         }
                     }
                 }

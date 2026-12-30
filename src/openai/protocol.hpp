@@ -2,11 +2,11 @@
 
 /**
  * @file openai/openai.hpp
- * @brief OpenAI 兼容协议核心编解码与入站/出站状态机处理器
- *        (HandlerInboundOpenAi / HandlerOutboundOpenAi)。
+ * @brief OpenAI 兼容协议核心编解码与出站状态机处理器
+ *        (OpenAiRequestProcessor / HandlerOutboundOpenAi)。
  *
  * 与 vless/trojan/http 等协议对齐并深度复用 mynet 基础设施：
- *  - HTTP/1.x 解析：由 OpenAI 入站/出站处理器组合 llhttp parser；
+ *  - HTTP 入站解析：复用通用 HTTP/1、HTTP/2 inbound；出站复用共享 HTTP client；
  *  - TLS / WebSocket / Reality 传输层：复用 Handler::TransportPipeline；
  *  - JSON 解析与序列化：复用 config/json.hpp (mynet::json::Parser / quote / dump)；
  *  - 恒定时间鉴权比对：复用 encoding::constantTimeEqual。

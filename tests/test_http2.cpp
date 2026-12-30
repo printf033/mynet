@@ -66,9 +66,9 @@ TEST(OpenAiHttp2, FiltersHopByHopHeadersAndUsesUrlScheme)
         {"TE", "trailers"},
     };
 
-    handler::HandlerOutboundOpenAi client("api.example", 8443, "/v1", "", std::move(request),
-                                          Address::fromHostPort("api.example", 8443), nullptr, nullptr, nullptr, true);
-    client.setHttpVersion(http::HTTP_VERSION::HTTP2);
+    handler::HandlerOutboundOpenAiHttp2 client("api.example", 8443, "/v1", "", std::move(request),
+                                               Address::fromHostPort("api.example", 8443), nullptr, nullptr, nullptr,
+                                               true);
     client.handle();
 
     std::string wire;
@@ -113,10 +113,9 @@ TEST(OpenAiHttp2, ReusesHttp2ClientForStreamingSseResponse)
     request.messages = {openai::ChatMessage::user("hello")};
     auto state = std::make_shared<handler::HandlerOutboundOpenAi::SharedState>();
     std::vector<openai::StreamDelta> deltas;
-    handler::HandlerOutboundOpenAi client("api.example", 443, "/v1", "", std::move(request),
-                                          Address::fromHostPort("api.example", 443), state,
-                                          [&deltas](const openai::StreamDelta &delta) { deltas.push_back(delta); });
-    client.setHttpVersion(http::HTTP_VERSION::HTTP2);
+    handler::HandlerOutboundOpenAiHttp2 client("api.example", 443, "/v1", "", std::move(request),
+                                               Address::fromHostPort("api.example", 443), state,
+                                               [&deltas](const openai::StreamDelta &delta) { deltas.push_back(delta); });
     client.handle();
     while (client.hasResponse())
     {
@@ -144,6 +143,67 @@ TEST(OpenAiHttp2, ReusesHttp2ClientForStreamingSseResponse)
     EXPECT_EQ(state->outcome.httpStatus, 200);
     ASSERT_EQ(deltas.size(), 1u);
     EXPECT_EQ(deltas.front().text, "hello");
+}
+
+TEST(OpenAiHttp1, ReusesHttp1ClientForStreamingSseResponse)
+{
+    openai::ChatCompletionRequest request;
+    request.model = "test-model";
+    request.stream = true;
+    request.messages = {openai::ChatMessage::user("hello")};
+    auto state = std::make_shared<handler::HandlerOutboundOpenAi::SharedState>();
+    std::vector<openai::StreamDelta> deltas;
+    handler::HandlerOutboundOpenAi client("api.example", 80, "/v1", "", std::move(request),
+                                          Address::fromHostPort("api.example", 80), state,
+                                          [&deltas](const openai::StreamDelta &delta) { deltas.push_back(delta); });
+    client.handle();
+    while (client.hasResponse())
+    {
+        (void)client.takeResponse();
+    }
+
+    const std::string payload = "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n";
+    const std::string response =
+        std::format("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{}"
+                    "\r\n{}\r\n0\r\n\r\n",
+                    std::format("{:x}", payload.size()), payload);
+    ASSERT_TRUE(client.appendRequest(response));
+    client.handle();
+
+    ASSERT_EQ(deltas.size(), 1u);
+    EXPECT_EQ(deltas.front().text, "hello");
+    EXPECT_TRUE(state->completed);
+    EXPECT_TRUE(state->outcome.ok());
+}
+
+TEST(OpenAiHttp1, SendsChunkedStreamingRequestThroughGenericHttpInbound)
+{
+    openai::ChatCompletionRequest request;
+    request.model = "test-model";
+    request.stream = true;
+    request.messages = {openai::ChatMessage::user("hello")};
+    handler::HandlerOutboundOpenAi client("api.example", 80, "/v1", "", std::move(request),
+                                          Address::fromHostPort("api.example", 80));
+    client.handle();
+    std::string wire;
+    while (client.hasResponse())
+    {
+        wire += client.takeResponse();
+    }
+
+    bool received = false;
+    handler::HandlerInboundOpenAi inbound;
+    inbound.setOnChatRequest([&received](const openai::ChatCompletionRequest &parsed, handler::OpenAiResponseSink sink)
+                             {
+                                 received = parsed.stream;
+                                 sink.sendJson(200, "OK", R"({"choices":[]})");
+                             });
+    for (size_t offset = 0; offset < wire.size(); offset += 7)
+    {
+        ASSERT_TRUE(inbound.appendRequest(std::string_view(wire).substr(offset, 7)));
+        inbound.handle();
+    }
+    EXPECT_TRUE(received);
 }
 
 namespace
@@ -186,10 +246,10 @@ TEST(OpenAiHttp2, FallsBackToHttp1WhenTlsDoesNotNegotiateH2)
         request.model = "test-model";
         request.messages = {openai::ChatMessage::user("hello")};
 
-        handler::HandlerOutboundOpenAi client("api.example", 443, "/v1", "", std::move(request),
-                                              Address::fromHostPort("api.example", 443), nullptr, nullptr, nullptr,
-                                              true);
-        client.setHttpVersion(http::HTTP_VERSION::HTTP2);
+        auto state = std::make_shared<handler::HandlerOutboundOpenAiHttp2::SharedState>();
+        handler::HandlerOutboundOpenAiHttp2 client("api.example", 443, "/v1", "", std::move(request),
+                                                   Address::fromHostPort("api.example", 443), state, nullptr, nullptr,
+                                                   true);
         client.addTransportLayer(std::make_unique<TestAlpnTransport>(protocol));
         client.handle();
 
@@ -204,7 +264,8 @@ TEST(OpenAiHttp2, FallsBackToHttp1WhenTlsDoesNotNegotiateH2)
         }
         else
         {
-            EXPECT_TRUE(wire.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"));
+            EXPECT_TRUE(state->retryHttp1);
+            EXPECT_TRUE(wire.empty());
         }
     }
 }
@@ -251,10 +312,17 @@ TEST(OpenAiLogging, LogsLocalRequestAndResponseBodiesAtTrace)
     openai::ChatCompletionRequest upstreamRequest;
     upstreamRequest.model = "upstream-model";
     upstreamRequest.messages = {openai::ChatMessage::user("upstream ping")};
+    auto upstreamState = std::make_shared<handler::HandlerOutboundOpenAi::SharedState>();
     handler::HandlerOutboundOpenAi upstream("api.example", 443, "/v1", "test-key", std::move(upstreamRequest),
-                                            Address::fromHostPort("api.example", 443));
+                                            Address::fromHostPort("api.example", 443), upstreamState);
     upstream.handle();
-    upstream.onBodyChunk(R"({"choices":[]})");
+    const std::string responseBody = R"({"choices":[{"message":{"content":"pong"}}]})";
+    ASSERT_TRUE(upstream.appendRequest(std::format(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", responseBody.size(),
+        responseBody)));
+    upstream.handle();
+    EXPECT_TRUE(upstreamState->completed);
+    EXPECT_EQ(upstreamState->outcome.text, "pong");
     EXPECT_NE(captured.find("OpenAI upstream request body"), std::string::npos);
     EXPECT_NE(captured.find("OpenAI upstream response body"), std::string::npos);
 }

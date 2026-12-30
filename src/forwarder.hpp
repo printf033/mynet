@@ -276,9 +276,6 @@ namespace mynet
     };
 
     /**
-     * @brief 传输层无关逻辑流抽象 (Stream)
-     *
-    /**
      * @brief 双向流式转发会话 (Stream Forwarding Session)
      *
      * 封装一对关联的入站处理器 (Inbound) 与出站处理器 (Outbound)，

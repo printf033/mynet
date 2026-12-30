@@ -1130,7 +1130,31 @@ namespace mynet
                         inCfg.enableSniffing = flag;
                     }
 
+                    bool httpVersionSpecified = false;
+                    if (readStringField(L, itemIdx, "httpVersion", s, valid))
+                    {
+                        httpVersionSpecified = true;
+                        if (s == "http1" || s == "http/1" || s == "http/1.1" || s == "1")
+                        {
+                            inCfg.httpVersion = http::HTTP_VERSION::HTTP1;
+                        }
+                        else if (s == "http2" || s == "http/2" || s == "h2" || s == "2")
+                        {
+                            inCfg.httpVersion = http::HTTP_VERSION::HTTP2;
+                        }
+                        else
+                        {
+                            printError("inbounds[{}].httpVersion expected 'http1' or 'http2', got '{}'", i, s);
+                            valid = false;
+                        }
+                    }
+
                     loadTransportSection(L, itemIdx, inCfg.transport, valid);
+                    if (!httpVersionSpecified && inCfg.protocol == "openai" &&
+                        inCfg.transport.alpnProtocols.find("h2") != std::string::npos)
+                    {
+                        inCfg.httpVersion = http::HTTP_VERSION::HTTP2;
+                    }
                     if (readStringField(L, itemIdx, "basePath", s, valid) ||
                         readStringField(L, itemIdx, "base_path", s, valid))
                     {

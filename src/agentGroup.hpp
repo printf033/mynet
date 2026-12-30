@@ -6,7 +6,7 @@
  *
  * 定位与职责：
  *  1. `AgentGroup` 由 `Core` 直接持有，与 `Router` 处于同级地位；
- *  2. 入站请求（如 `HandlerInboundOpenAi`）在 `Connection` 阶段直达 `AgentGroup`，无需绕经出站转发循环；
+ *  2. 通用 HTTP 入站中的 OpenAI 请求在 `Connection` 阶段直达 `AgentGroup`，无需绕经出站转发循环；
  *     若未命中启用的 Agent（或显式关闭/配置了代理目标），再回落到 `Router` -> `DialerManager` -> `Forwarder`；
  *  3. 核内工具 (`KernelRouterTool` / `KernelNetworkTool` / `AgentTeamTool`) 使 Agent 能直接读写 `Router`、
  *     查询/调度 `Forwarder` 与 `DialerManager` 并在组内多 Agent 之间委托协作与通信；
@@ -1852,7 +1852,7 @@ namespace mynet::agent
     /**
      * @brief 构建绑定至单个 AgentRuntime 的 OpenAI 入站请求处理回调（直连 OpenAiResponseSink）
      */
-    [[nodiscard]] inline handler::HandlerInboundOpenAi::ChatRequestCallback
+    [[nodiscard]] inline handler::OpenAiChatRequestCallback
     makeAgentChatHandler(std::shared_ptr<AgentRuntime> rt)
     {
         return [rt = std::move(rt)](const openai::ChatCompletionRequest &req, handler::OpenAiResponseSink sink)
@@ -1879,7 +1879,7 @@ namespace mynet::agent
     /**
      * @brief 构建直接绑定 Core AgentGroup 的 OpenAI 入站请求处理回调
      */
-    [[nodiscard]] inline handler::HandlerInboundOpenAi::ChatRequestCallback
+    [[nodiscard]] inline handler::OpenAiChatRequestCallback
     makeAgentChatHandler(std::shared_ptr<AgentGroup> group, std::string inboundTag = "")
     {
         return [group = std::move(group), inboundTag = std::move(inboundTag)](const openai::ChatCompletionRequest &req,

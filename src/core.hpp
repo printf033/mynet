@@ -318,44 +318,61 @@ namespace mynet
                     {
                         openaiAcc->setModels({inCfg.username});
                     }
-                    if (inCfg.transport.alpnProtocols.find("h2") != std::string::npos)
+                    const bool useHttp2 =
+                        inCfg.httpVersion == http::HTTP_VERSION::HTTP2 ||
+                        (!inCfg.httpVersion.has_value() &&
+                         inCfg.transport.alpnProtocols.find("h2") != std::string::npos);
+                    if (useHttp2)
                     {
                         openaiAcc->useHttpInbound<handler::HandlerInboundHttp2<>>();
-                        if (openaiAcc->apiKey().empty() && agentGroup_ != nullptr)
-                        {
-                            if (auto def = agentGroup_->defaultRuntime(); def != nullptr && !def->apiKey.empty())
-                            {
-                                openaiAcc->setApiKey(def->apiKey);
-                            }
-                        }
-                        const std::string tagForCb = inCfg.tag;
-                        openaiAcc->setModelsProvider(
-                            [this]() -> std::vector<std::string>
-                            {
-                                return (agentGroup_ != nullptr && agentGroup_->enabled()) ? agentGroup_->listModelIds()
-                                                                                          : std::vector<std::string>{};
-                            });
-                        openaiAcc->setContextWindowProvider(
-                            [this](std::string_view model) -> size_t
-                            { return (agentGroup_ != nullptr) ? agentGroup_->modelContextWindow(model) : 0; });
-                        openaiAcc->setOnChatRequest(
-                            [this, tagForCb](const openai::ChatCompletionRequest &req, handler::OpenAiResponseSink sink)
-                            {
-                                if (agentGroup_ != nullptr && agentGroup_->canHandleRequest(tagForCb, req.model))
-                                {
-                                    {
-                                        std::lock_guard<std::mutex> lock(mutex_);
-                                        syncAgentBindingsLocked();
-                                    }
-                                    agentGroup_->handleOpenAiRequest(tagForCb, req, std::move(sink));
-                                    return;
-                                }
-                                sink.sendJson(503, "Service Unavailable",
-                                              openai::renderErrorJson("no active agent or route available",
-                                                                      "service_unavailable"),
-                                              true);
-                            });
                     }
+                    else
+                    {
+                        openaiAcc->useHttpInbound<handler::HandlerInboundHttp>();
+                    }
+                    if (openaiAcc->apiKey().empty() && agentGroup_ != nullptr)
+                    {
+                        if (auto def = agentGroup_->defaultRuntime(); def != nullptr && !def->apiKey.empty())
+                        {
+                            openaiAcc->setApiKey(def->apiKey);
+                        }
+                    }
+                    const std::string tagForCb = inCfg.tag;
+                    AcceptorOpenAi *openaiAccPtr = openaiAcc.get();
+                    openaiAcc->setModelsProvider(
+                        [this]() -> std::vector<std::string>
+                        {
+                            return (agentGroup_ != nullptr && agentGroup_->enabled()) ? agentGroup_->listModelIds()
+                                                                                      : std::vector<std::string>{};
+                        });
+                    openaiAcc->setContextWindowProvider(
+                        [this](std::string_view model) -> size_t
+                        { return (agentGroup_ != nullptr) ? agentGroup_->modelContextWindow(model) : 0; });
+                    openaiAcc->setOnChatRequestWithRouterFallback(
+                        [this, tagForCb, openaiAccPtr](const openai::ChatCompletionRequest &req,
+                                                       handler::OpenAiResponseSink sink,
+                                                       handler::OpenAiRouterFallbackCallback routerFallback)
+                        {
+                            const bool routeOnly = openaiAccPtr->forwardTarget().has_value();
+                            if (!routeOnly && agentGroup_ != nullptr &&
+                                agentGroup_->canHandleRequest(tagForCb, req.model))
+                            {
+                                {
+                                    std::lock_guard<std::mutex> lock(mutex_);
+                                    syncAgentBindingsLocked();
+                                }
+                                agentGroup_->handleOpenAiRequest(tagForCb, req, std::move(sink));
+                                return;
+                            }
+                            if (routerFallback && routerFallback())
+                            {
+                                return;
+                            }
+                            sink.sendJson(503, "Service Unavailable",
+                                          openai::renderErrorJson("no active agent or route available",
+                                                                  "service_unavailable"),
+                                          true);
+                        });
                     acc = std::move(openaiAcc);
                 }
                 else if (inCfg.protocol == "datagram" || inCfg.protocol == "udp")
@@ -1535,40 +1552,40 @@ namespace mynet
                                             }
                                         });
 
-                                    // 核内 Agent 组与 Router 同级：OpenAI 入站流量在 Connection 阶段直接交付 AgentGroup，
-                                    // 无需绕经 Router + Forwarder；未启用或未命中 Agent 时再回落到上述 Router 原路由
-                                    if (auto *openAiIn = dynamic_cast<handler::HandlerInboundOpenAi *>(h);
-                                        openAiIn != nullptr && !openAiIn->hasChatCallback())
+                                    if (auto *openaiAcc = dynamic_cast<AcceptorOpenAi *>(acc.get());
+                                        openaiAcc != nullptr && !openaiAcc->hasChatCallback())
                                     {
-                                        auto *openAiAcc = dynamic_cast<AcceptorOpenAi *>(acc.get());
-                                        if (openAiAcc != nullptr && openAiAcc->apiKey().empty() &&
-                                            agentGroup_ != nullptr)
+                                        if (openaiAcc->apiKey().empty() && agentGroup_ != nullptr)
                                         {
                                             if (auto def = agentGroup_->defaultRuntime();
                                                 def != nullptr && !def->apiKey.empty())
                                             {
-                                                openAiIn->setApiKey(def->apiKey);
+                                                openaiAcc->setApiKey(def->apiKey);
                                             }
                                         }
-                                        openAiIn->setModelsProvider(
+                                        AcceptorOpenAi *openaiAccPtr = openaiAcc;
+                                        openaiAcc->setModelsProvider(
                                             [this]() -> std::vector<std::string>
                                             {
                                                 return (agentGroup_ != nullptr && agentGroup_->enabled())
                                                            ? agentGroup_->listModelIds()
                                                            : std::vector<std::string>{};
                                             });
-                                        openAiIn->setContextWindowProvider(
+                                        openaiAcc->setContextWindowProvider(
                                             [this](std::string_view model) -> size_t
                                             {
                                                 return (agentGroup_ != nullptr)
                                                            ? agentGroup_->modelContextWindow(model)
                                                            : 0;
                                             });
-                                        openAiIn->setOnChatRequest(
-                                            [this, openAiIn, inboundTag](const openai::ChatCompletionRequest &req,
-                                                                         handler::OpenAiResponseSink sink)
+                                        openaiAcc->setOnChatRequestWithRouterFallback(
+                                            [this, inboundTag, openaiAccPtr](
+                                                const openai::ChatCompletionRequest &req,
+                                                handler::OpenAiResponseSink sink,
+                                                handler::OpenAiRouterFallbackCallback routerFallback)
                                             {
-                                                if (agentGroup_ != nullptr && !openAiIn->targetAddress().has_value() &&
+                                                const bool routeOnly = openaiAccPtr->forwardTarget().has_value();
+                                                if (!routeOnly && agentGroup_ != nullptr &&
                                                     agentGroup_->canHandleRequest(inboundTag, req.model))
                                                 {
                                                     {
@@ -1578,62 +1595,15 @@ namespace mynet
                                                     agentGroup_->handleOpenAiRequest(inboundTag, req, std::move(sink));
                                                     return;
                                                 }
-                                                if (openAiIn->prepareRouterFallback() && openAiIn->hasRequestCallback())
+                                                if (routerFallback && routerFallback())
                                                 {
-                                                    openAiIn->triggerRequestCallback();
                                                     return;
                                                 }
-                                                sink.sendJson(503, "Service Unavailable",
-                                                              openai::renderErrorJson(
-                                                                  "no active agent or route available",
-                                                                  "service_unavailable"),
-                                                              true);
-                                            });
-                                    }
-                                    else if (auto *openAiAcc = dynamic_cast<AcceptorOpenAi *>(acc.get());
-                                             openAiAcc != nullptr && !openAiAcc->hasChatCallback())
-                                    {
-                                        if (openAiAcc->apiKey().empty() && agentGroup_ != nullptr)
-                                        {
-                                            if (auto def = agentGroup_->defaultRuntime();
-                                                def != nullptr && !def->apiKey.empty())
-                                            {
-                                                openAiAcc->setApiKey(def->apiKey);
-                                            }
-                                        }
-                                        openAiAcc->setModelsProvider(
-                                            [this]() -> std::vector<std::string>
-                                            {
-                                                return (agentGroup_ != nullptr && agentGroup_->enabled())
-                                                           ? agentGroup_->listModelIds()
-                                                           : std::vector<std::string>{};
-                                            });
-                                        openAiAcc->setContextWindowProvider(
-                                            [this](std::string_view model) -> size_t
-                                            {
-                                                return (agentGroup_ != nullptr)
-                                                           ? agentGroup_->modelContextWindow(model)
-                                                           : 0;
-                                            });
-                                        openAiAcc->setOnChatRequest(
-                                            [this, inboundTag](const openai::ChatCompletionRequest &req,
-                                                               handler::OpenAiResponseSink sink)
-                                            {
-                                                if (agentGroup_ != nullptr &&
-                                                    agentGroup_->canHandleRequest(inboundTag, req.model))
-                                                {
-                                                    {
-                                                        std::lock_guard<std::mutex> lock(mutex_);
-                                                        syncAgentBindingsLocked();
-                                                    }
-                                                    agentGroup_->handleOpenAiRequest(inboundTag, req, std::move(sink));
-                                                    return;
-                                                }
-                                                sink.sendJson(503, "Service Unavailable",
-                                                              openai::renderErrorJson(
-                                                                  "no active agent or route available",
-                                                                  "service_unavailable"),
-                                                              true);
+                                                sink.sendJson(
+                                                    503, "Service Unavailable",
+                                                    openai::renderErrorJson("no active agent or route available",
+                                                                            "service_unavailable"),
+                                                    true);
                                             });
                                     }
                                 }

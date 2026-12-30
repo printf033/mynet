@@ -88,6 +88,12 @@ namespace mynet::handler
         bool responsePending_{false};
         bool handling_{false};
         bool resumePending_{false};
+        struct PendingForwardRequest
+        {
+            std::string raw{};
+            Address target{};
+        };
+        std::optional<PendingForwardRequest> pendingForwardRequest_{};
         std::string uri_{};
         std::shared_ptr<ResponseContext> activeResponse_{};
         http::HttpParser<http::HTTP_MODE::REQUEST> parser_{};
@@ -132,6 +138,99 @@ namespace mynet::handler
 
         void setAuthenticator(AuthCallback cb) noexcept { authCallback_ = std::move(cb); }
 
+        [[nodiscard]] bool forwardRequest(const http::RequestHead &head, std::string_view body,
+                                          std::optional<Address> target = std::nullopt)
+        {
+            if (!requestCallback_ || pendingForwardRequest_.has_value())
+            {
+                return false;
+            }
+            if (!target.has_value())
+            {
+                if (!head.authority.empty())
+                {
+                    target = parseTargetAddress(head.authority, 80);
+                }
+                if (!target.has_value())
+                {
+                    for (const auto &[name, value] : head.headers)
+                    {
+                        if (http::iequals(name, "host"))
+                        {
+                            target = parseTargetAddress(value, 80);
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!target.has_value())
+            {
+                return false;
+            }
+
+            http::Request request = http::requestFromHead(head);
+            request.body = std::string(body);
+            pendingForwardRequest_ = PendingForwardRequest{
+                .raw = http::HttpSerializer<http::HTTP_MODE::REQUEST>::serialize(request),
+                .target = std::move(*target),
+            };
+            return true;
+        }
+
+        void completeForwardRequest()
+        {
+            if (!pendingForwardRequest_.has_value())
+            {
+                return;
+            }
+
+            if (requestBytes() > 0)
+            {
+                std::string remaining(requestBegin(), requestBytes());
+                requestBuffer_.reset();
+                if (!appendRequest(pendingForwardRequest_->raw) || !appendRequest(remaining))
+                {
+                    if (activeResponse_ && isActive(*activeResponse_))
+                    {
+                        failResponse(*activeResponse_, "failed to queue forwarded request");
+                    }
+                    pendingForwardRequest_.reset();
+                    return;
+                }
+            }
+            else if (!appendRequest(pendingForwardRequest_->raw))
+            {
+                if (activeResponse_ && isActive(*activeResponse_))
+                {
+                    failResponse(*activeResponse_, "failed to queue forwarded request");
+                }
+                pendingForwardRequest_.reset();
+                return;
+            }
+
+            const Address target = std::move(pendingForwardRequest_->target);
+            pendingForwardRequest_.reset();
+            if (activeResponse_)
+            {
+                activeResponse_->active.store(false, std::memory_order_release);
+                activeResponse_->owner.store(nullptr, std::memory_order_release);
+                activeResponse_->requestEvents = {};
+                activeResponse_->requestRxBuffer.clear();
+                removeExternalDetachHook(activeResponse_->detachToken);
+                activeResponse_.reset();
+            }
+            responsePending_ = false;
+            headersProcessed_ = false;
+            isConnectMethod_ = false;
+            uri_.clear();
+            closeAfterCurrentResponse_ = false;
+            streamState_ = StreamState::STREAMING;
+            targetAddress_ = target;
+            command_ = http::proxy::kCmdPlain;
+            setStage(InboundStage::STREAMING);
+            requestCallback_(command_, *targetAddress_);
+        }
+
         [[nodiscard]] bool isConnectMethod() const noexcept { return isConnectMethod_; }
         [[nodiscard]] inline InboundStage stage() const noexcept { return inboundStage(); }
 
@@ -154,6 +253,7 @@ namespace mynet::handler
             responsePending_ = false;
             handling_ = false;
             resumePending_ = false;
+            pendingForwardRequest_.reset();
             uri_.clear();
         }
 
@@ -272,7 +372,12 @@ namespace mynet::handler
 
         void handle() override
         {
-            if (streamState_ != StreamState::PARSING)
+            const auto requestBodyActive = [this]
+            {
+                return requestHandler_ && activeResponse_ != nullptr && isActive(*activeResponse_) &&
+                       !activeResponse_->requestCompleted;
+            };
+            if (streamState_ != StreamState::PARSING && !requestBodyActive())
             {
                 return;
             }
@@ -308,10 +413,20 @@ namespace mynet::handler
             do
             {
                 resumePending_ = false;
-                while (requestBytes() > 0 && !closeAfterCurrentResponse_ && !responsePending_ &&
-                       streamState_ == StreamState::PARSING)
+                while (requestBytes() > 0 && !closeAfterCurrentResponse_ &&
+                       (!responsePending_ || requestBodyActive()) &&
+                       (streamState_ == StreamState::PARSING || requestBodyActive()))
                 {
                     const auto result = parser_.parse({requestBegin(), requestBytes()});
+                    if (pendingForwardRequest_.has_value())
+                    {
+                        if (result.consumed > 0)
+                        {
+                            requestConsume(result.consumed);
+                        }
+                        completeForwardRequest();
+                        break;
+                    }
                     if (result.consumed > 0)
                     {
                         requestConsume(result.consumed);
@@ -603,7 +718,6 @@ namespace mynet::handler
             }
             flushAsyncWrite();
             closeAfterCurrentResponse_ = !context.requestKeepAlive;
-            setCloseAfterResponse(closeAfterCurrentResponse_);
         }
 
         [[nodiscard]] http::WriteStatus writeResponse(ResponseContext &context, std::string chunk)
@@ -708,6 +822,7 @@ namespace mynet::handler
             if (closeAfterCurrentResponse_)
             {
                 setCloseAfterResponse(true);
+                flushAsyncWrite();
                 return;
             }
             streamState_ = StreamState::PARSING;

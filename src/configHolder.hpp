@@ -446,6 +446,7 @@ namespace mynet
         std::string inetMask; ///< TUN 掩码 (TUN 专用)
         uint32_t mtu;         ///< TUN MTU (TUN 专用)
         transport::TransportConfig transport{}; ///< 可叠加传输层配置 (TLS / WebSocket / gRPC)
+        std::optional<http::HTTP_VERSION> httpVersion{}; ///< OpenAI 入站 HTTP 版本（默认 HTTP/1，ALPN 可选 HTTP/2）
     };
 
     /**
@@ -998,6 +999,13 @@ namespace mynet
         for (const auto &inCfg : inbounds)
         {
             if (inCfg.tag.empty() || inCfg.protocol.empty())
+            {
+                return false;
+            }
+            if (inCfg.httpVersion.has_value() &&
+                (inCfg.protocol != "openai" ||
+                 (*inCfg.httpVersion != http::HTTP_VERSION::HTTP1 &&
+                  *inCfg.httpVersion != http::HTTP_VERSION::HTTP2)))
             {
                 return false;
             }
