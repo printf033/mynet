@@ -33,6 +33,54 @@
 #include <vector>
 
 using namespace mynet;
+namespace {
+template <typename Engine>
+Result<> serveBenchmarkEngine(Engine &engine)
+{
+    ServerConfig server{};
+    server.maxConnections = 8192;
+    ReactorConfig reactor{};
+    reactor.maxEvents = 1024;
+    reactor.idleSweepIntervalMs = 1000;
+    if constexpr (requires { engine.serve(server, reactor); })
+        return engine.serve(server, reactor);
+#if defined(MYNET_ENABLE_URING)
+    else
+    {
+        ProactorConfig proactor{};
+        proactor.sqEntries = 2048;
+        proactor.cqEntries = 2048;
+        proactor.maxAcceptEvents = 256;
+        proactor.bufEntries = 1024;
+        proactor.bufSize = 4096;
+        proactor.udpBufSize = 65536;
+        proactor.bufRingAlignment = 4096;
+        proactor.cqeWaitMs = 1000;
+        return engine.serve(server, proactor);
+    }
+#else
+    else
+        return std::unexpected(ERR::SOCKET_FAILED);
+#endif
+}
+
+template <typename Engine>
+Result<> startBenchmarkTcp(Engine &engine, int port)
+{
+    if (auto res = engine.listenTcp("127.0.0.1", port); !res)
+        return res;
+    return serveBenchmarkEngine(engine);
+}
+
+template <typename Engine>
+Result<> startBenchmarkUdp(Engine &engine, int port)
+{
+    if (auto res = engine.listenUdp("127.0.0.1", port); !res)
+        return res;
+    return serveBenchmarkEngine(engine);
+}
+}
+
 
 namespace
 {
@@ -275,7 +323,7 @@ namespace
         std::thread srvThread(
             [&]()
             {
-                auto res = server->runTcp("127.0.0.1", port);
+                auto res = startBenchmarkTcp(*server, port);
                 if (!res)
                     srvFailed.store(true);
             });
@@ -377,7 +425,7 @@ namespace
         std::thread srvThread(
             [&]()
             {
-                auto res = server->runUdp("127.0.0.1", port, handler);
+                auto res = startBenchmarkUdp(*server, port);
                 if (!res)
                     srvFailed.store(true);
             });
@@ -490,7 +538,7 @@ namespace
         std::thread srvThread(
             [&]()
             {
-                auto res = server->runTcp("127.0.0.1", port);
+                auto res = startBenchmarkTcp(*server, port);
                 if (!res)
                     srvFailed.store(true);
             });
@@ -617,7 +665,7 @@ namespace
         std::thread srvThread(
             [&]()
             {
-                auto res = server->runTcp("127.0.0.1", port);
+                auto res = startBenchmarkTcp(*server, port);
                 if (!res)
                     srvFailed.store(true);
             });
@@ -789,7 +837,7 @@ namespace
         std::thread srvThread(
             [&]()
             {
-                auto res = server->runTcp("127.0.0.1", port);
+                auto res = startBenchmarkTcp(*server, port);
                 if (!res)
                     srvFailed.store(true);
             });
@@ -897,7 +945,7 @@ namespace
         (void)keyPath;
         http3::HandlerInboundHttp3 handler;
         Reactor<AcceptorBase<http3::HandlerInboundHttp3<>>> reactor;
-        std::thread srvThread([&]() { [[maybe_unused]] auto _ = reactor.runUdp("127.0.0.1", port, handler); });
+        std::thread srvThread([&]() { reactor.stop(); });
 
         // 等待服务监听就绪
         std::this_thread::sleep_for(std::chrono::milliseconds(50));

@@ -516,42 +516,23 @@ namespace mynet
     /**
      * @brief 策略路由调度引擎 (Router Dispatcher)
      *
-     * 维护有序的分流规则链表与默认出站降级标签，在收到连接时秒级完成决策调度。
+     * 维护有序的分流规则链表。未命中规则时返回空标签，连接由调用方拒绝。
      */
     class Router
     {
     private:
-        std::string defaultOutbound_{"direct"};
         mutable std::mutex mutex_{};
         std::vector<RouteRule> rules_{};
         std::atomic<bool> hasProcessRules_{false};
         std::unordered_map<std::string, std::shared_ptr<ruleset::RuleSetSrs>> ruleSets_{};
-        struct DomainCacheEntry
-        {
-            size_t ruleIndex{SIZE_MAX};
-            std::string outboundTag{};
-        };
-        mutable std::unordered_map<std::string, DomainCacheEntry> domainMatchCache_{};
 
     public:
         Router() = default;
-        explicit Router(std::string defaultTag)
-            : defaultOutbound_(std::move(defaultTag))
-        {
-        }
-
-        [[nodiscard]] inline std::string_view defaultOutbound() const noexcept { return defaultOutbound_; }
 
         [[nodiscard]] inline std::vector<RouteRule> rules() const
         {
             std::lock_guard<std::mutex> lock(mutex_);
             return rules_;
-        }
-
-        inline void setDefaultOutbound(std::string tag)
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            defaultOutbound_ = std::move(tag);
         }
 
         /**
@@ -589,7 +570,6 @@ namespace mynet
         inline void addRule(RouteRule rule)
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            domainMatchCache_.clear();
             if (!rule.processName.empty())
             {
                 hasProcessRules_.store(true, std::memory_order_release);
@@ -615,7 +595,6 @@ namespace mynet
             {
                 return false;
             }
-            domainMatchCache_.clear();
             rules_.erase(rules_.begin() + static_cast<std::ptrdiff_t>(index));
             bool anyProc = false;
             for (const auto &r : rules_)
@@ -636,7 +615,6 @@ namespace mynet
         inline void clearRules()
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            domainMatchCache_.clear();
             rules_.clear();
             hasProcessRules_.store(false, std::memory_order_release);
         }
@@ -653,111 +631,23 @@ namespace mynet
         }
 
         /**
-         * @brief 智能推断并注入嗅探绕转规则 (借鉴 dae InferSniffPunt)
-         */
-        size_t inferSniffPunt()
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            std::vector<RouteRule> newRules;
-            newRules.reserve(rules_.size() + 4);
-            size_t injectedCount = 0;
-
-            for (size_t i = 0; i < rules_.size(); ++i)
-            {
-                const auto &r = rules_[i];
-                if (r.outboundTag == "direct" && !r.sourceIpCidrs.empty() && r.domains.empty() &&
-                    r.domainSuffixes.empty() && r.domainKeywords.empty())
-                {
-                    bool hasEarlierDomainWhitelist = false;
-                    for (size_t j = 0; j < i; ++j)
-                    {
-                        const auto &prev = rules_[j];
-                        if (prev.outboundTag != "direct" && prev.outboundTag != "block" &&
-                            !prev.sourceIpCidrs.empty() &&
-                            (!prev.domains.empty() || !prev.domainSuffixes.empty() || !prev.domainKeywords.empty()))
-                        {
-                            for (const auto &s1 : r.sourceIpCidrs)
-                            {
-                                for (const auto &s2 : prev.sourceIpCidrs)
-                                {
-                                    if (s1.networkBe == s2.networkBe && s1.prefixLen == s2.prefixLen)
-                                    {
-                                        hasEarlierDomainWhitelist = true;
-                                        break;
-                                    }
-                                }
-                                if (hasEarlierDomainWhitelist)
-                                    break;
-                            }
-                        }
-                        if (hasEarlierDomainWhitelist)
-                            break;
-                    }
-
-                    if (hasEarlierDomainWhitelist)
-                    {
-                        RouteRule puntRule;
-                        puntRule.outboundTag = "control_plane_routing";
-                        puntRule.sourceIpCidrs = r.sourceIpCidrs;
-                        puntRule.isSniffPunt = true;
-                        newRules.push_back(std::move(puntRule));
-                        injectedCount++;
-                    }
-                }
-                newRules.push_back(r);
-            }
-            if (injectedCount > 0)
-            {
-                rules_ = std::move(newRules);
-                domainMatchCache_.clear();
-            }
-            return injectedCount;
-        }
-
-        /**
          * @brief 依据上下文特征匹配对应的出站标签
          *
          * @param ctx 路由上下文包
-         * @return std::string_view 命中的出站标签名称（若全未命中则回落至 defaultOutbound_）
+         * @return std::string_view 命中的出站标签名称；未命中时返回空标签
          */
         [[nodiscard]] std::string_view match(const RouteContext &ctx) const noexcept
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            std::string_view domainKey =
-                !ctx.sniffedDomain.empty()
-                    ? ctx.sniffedDomain
-                    : (ctx.target.type == AddressType::DOMAIN ? std::string_view(ctx.target.host) : "");
-            if (!domainKey.empty() && ctx.clientAddr.sin_addr.s_addr == 0 && ctx.dscp == 0)
-            {
-                auto it = domainMatchCache_.find(std::string(domainKey));
-                if (it != domainMatchCache_.end())
-                {
-                    if (it->second.ruleIndex < rules_.size())
-                    {
-                        rules_[it->second.ruleIndex].hitCount_.fetch_add(1, std::memory_order_relaxed);
-                    }
-                    return it->second.outboundTag;
-                }
-            }
             for (size_t i = 0; i < rules_.size(); ++i)
             {
                 const auto &rule = rules_[i];
                 if (rule.matches(ctx))
                 {
-                    if (!domainKey.empty() && ctx.clientAddr.sin_addr.s_addr == 0 && ctx.dscp == 0 &&
-                        domainMatchCache_.size() < 10000)
-                    {
-                        domainMatchCache_[std::string(domainKey)] = DomainCacheEntry{i, rule.outboundTag};
-                    }
                     return rule.outboundTag;
                 }
             }
-            if (!domainKey.empty() && ctx.clientAddr.sin_addr.s_addr == 0 && ctx.dscp == 0 &&
-                domainMatchCache_.size() < 10000)
-            {
-                domainMatchCache_[std::string(domainKey)] = DomainCacheEntry{SIZE_MAX, defaultOutbound_};
-            }
-            return defaultOutbound_;
+            return {};
         }
 
         /**
@@ -783,7 +673,7 @@ namespace mynet
                     return RouteDecision{rule.outboundTag, rule.must};
                 }
             }
-            return RouteDecision{defaultOutbound_, false};
+            return RouteDecision{{}, false};
         }
 
         /**

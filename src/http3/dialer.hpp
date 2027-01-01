@@ -43,7 +43,7 @@ namespace mynet
             }
 
             auto handler =
-                std::make_unique<http3::HandlerOutboundHttp3>(target, *udpRes, serverHost_, transportConfig_.caFile);
+                std::make_unique<http3::HandlerOutboundHttp3>(target, *udpRes, serverHost_, transportConfig_.tls.caFile);
             handler->onConnect(*udpRes);
             if (!handler->isOpen())
             {

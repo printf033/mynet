@@ -8,16 +8,7 @@ namespace mynet::test
     inline MynetConfig makeRuntimeTestConfig()
     {
         MynetConfig cfg{};
-        cfg.server.host = "127.0.0.1";
-        cfg.server.port = 0;
-        cfg.server.backlog = 128;
         cfg.server.maxConnections = 8192;
-        cfg.server.idleTimeoutSecs = 0;
-        cfg.server.tcpNoDelay = true;
-        cfg.server.tcpQuickAck = false;
-        cfg.server.enableSplice = true;
-        cfg.server.reuseAddr = true;
-        cfg.server.reusePort = true;
         cfg.server.engine = "reactor";
         cfg.reactor.maxEvents = 1024;
         cfg.reactor.idleSweepIntervalMs = 1000;
@@ -40,12 +31,6 @@ namespace mynet::test
         cfg.connection.maxDrainRounds = 64;
         cfg.datagram.maxDatagramBytes = (64 * 1024) - 1;
         cfg.datagram.maxPendingOutgoing = 1024;
-        cfg.security.minVersion = 0x0303;
-        cfg.security.maxVersion = 0;
-        cfg.security.sessionTimeout = 3600;
-        cfg.security.enableSessionTickets = true;
-        cfg.security.numTickets = 2;
-        cfg.security.sessionIdContext = "mynet";
         cfg.http1.maxUrlLength = 8192;
         cfg.http1.maxHeadersCount = 100;
         cfg.http1.maxHeaderFieldLength = 4096;
@@ -62,7 +47,6 @@ namespace mynet::test
         cfg.http3.maxHeaderBlockBytes = 64 * 1024;
         cfg.http3.maxHeaderEntries = 256;
         cfg.http3.port = 4433;
-        cfg.proxy.autoReplyConnectSuccess = true;
         cfg.forwarder.enableSplice = true;
         cfg.forwarder.propagateClose = true;
         cfg.forwarder.spliceChunkSize = 1024 * 1024;
@@ -73,13 +57,9 @@ namespace mynet::test
         cfg.forwarder.bufferChunkSize = 16 * 1024;
         cfg.forwarder.sessionIdleTimeoutSecs = 300;
         cfg.forwarder.udpSessionTimeoutSecs = 60;
-        cfg.router.defaultOutbound = "direct";
         cfg.dns.port = 53;
         cfg.dns.ttlSecs = 300;
         cfg.dns.enableCache = true;
-        cfg.controller.enabled = false;
-        cfg.controller.host = "127.0.0.1";
-        cfg.controller.port = 9090;
         cfg.agent.enabled = true;
         cfg.agent.workspace = ".";
         cfg.agent.model = "mynet-agent";

@@ -213,7 +213,7 @@ namespace mynet
      */
     struct ConfigFieldReload
     {
-        std::string_view path; ///< 形如 "server.backlog" 的点分路径
+        std::string_view path; ///< 形如 "server.maxConnections" 的点分路径
         ReloadMode mode;
     };
 
@@ -222,22 +222,11 @@ namespace mynet
      */
     struct ServerConfig
     {
-        std::string host;
-        uint16_t port;
-        int backlog;
         /// 连接上限，同时也是引擎的池容量（唯一真源）：
         /// Reactor 用它做连接池槽位数，Proactor 用它做会话池槽位数。
         ///
-        /// 注意这是**启动时预分配**的槽位数量，不是按需增长的上限：每个槽位连同
-        /// 其请求/响应缓冲区实测约 3 KiB，因此 65536 会一次性占掉约 190 MiB RSS。
-        /// 默认取 8192（约 24 MiB），按实际并发量调整。
+        /// 注意这是启动时预分配的槽位数量，不是按需增长的上限。
         size_t maxConnections;
-        int idleTimeoutSecs;
-        bool tcpNoDelay;
-        bool tcpQuickAck;
-        bool enableSplice;
-        bool reuseAddr;     ///< 是否开启 SO_REUSEADDR 允许快速复用处于 TIME_WAIT 状态的端口
-        bool reusePort;     ///< 是否开启 SO_REUSEPORT 允许多线程/多进程监听同一端口负载均衡
         std::string engine; ///< 运行引擎底层实现类型 ("reactor" 或 "proactor") [启动]
     };
 
@@ -291,40 +280,6 @@ namespace mynet
     };
 
     /**
-     * @brief TLS 安全传输与 ALPN 协商配置
-     */
-    struct SecurityConfig
-    {
-        /// 服务端证书路径；runSsl(ip, port) 无路径重载从这里取。
-        std::string certFile;
-        /// 服务端私钥路径；同上。
-        std::string keyFile;
-        /// CA 根证书路径（双向认证时使用）；空表示不加载自定义 CA。
-        std::string caFile;
-        /// TLS 1.2 及以下密码套件列表。留空 = 不调用 SSL_CTX_set_cipher_list，
-        /// 从而保留 libssl 从 openssl.cnf 读取的 system_default 策略。
-        /// 写 "DEFAULT" 会被归一为同样的"不调用"。
-        std::string ciphers;
-        /// TLS 1.3 密码套件列表（如 TLS_AES_256_GCM_SHA384 等）
-        std::string tls13CipherSuites;
-        /// ALPN 协议列表（逗号分隔）。空 = 不协商 ALPN，与引擎引入配置驱动前一致：
-        /// 服务端只有在确实实现某协议时才应宣告它，否则会对客户端撒谎。
-        std::string alpnProtocols;
-        /// 最低 TLS 版本（0x0303 即 TLS 1.2，RFC 5246；0x0304 为 TLS 1.3）
-        int minVersion;
-        /// 最高 TLS 版本（0 表示 OpenSSL 自动协商上限）
-        int maxVersion;
-        /// 服务端 TLS 会话缓存超时时间（秒）
-        long sessionTimeout;
-        /// 是否启用 TLS 会话凭证（Session Tickets，用于加速重连与会话恢复）
-        bool enableSessionTickets;
-        /// TLS 1.3 握手后发送的会话票据数量
-        size_t numTickets;
-        /// TLS 会话缓存标识上下文
-        std::string sessionIdContext;
-    };
-
-    /**
      * @brief HTTP/1.x 协议解析边界与安全限额配置
      */
     struct Http1Config
@@ -359,14 +314,6 @@ namespace mynet
         size_t maxHeaderBlockBytes;  ///< QPACK 编码首部块上限 (64 KiB)
         size_t maxHeaderEntries;     ///< QPACK 允许包含的最大首部条目数
         uint16_t port;               ///< HTTP/3 UDP 默认监听端口
-    };
-
-    /**
-     * @brief SOCKS5 代理处理器配置选项
-     */
-    struct ProxyConfig
-    {
-        bool autoReplyConnectSuccess; ///< CONNECT 成功时自动向客户端回发 0x00 响应
     };
 
     /**
@@ -411,7 +358,6 @@ namespace mynet
      */
     struct RouterConfig
     {
-        std::string defaultOutbound;        ///< 规则未命中时的默认出站节点标签
         std::vector<RouteRuleConfig> rules; ///< 策略路由规则列表
     };
 
@@ -432,10 +378,16 @@ namespace mynet
     struct InboundConfig
     {
         std::string tag;      ///< 入站标签名称 (供分流规则匹配)
-        std::string protocol; ///< 入站协议类型 ("mixed", "socks5", "http", "trojan", "direct", "tproxy",
+        std::string protocol; ///< 入站协议类型 ("mixed", "socks5", "http", "openai", "controller", "trojan", "direct", "tproxy",
                               ///< "vless", "hysteria2", "shadowsocks", "tun")
-        std::string host;     ///< 监听绑定地址
-        uint16_t port;        ///< 监听端口
+        std::string host{"0.0.0.0"}; ///< 监听绑定地址
+        uint16_t port{0};        ///< 监听端口；未声明则不创建监听
+        int backlog{128};     ///< 当前监听器的 TCP 连接等待队列长度
+        int idleTimeoutSecs{0}; ///< 当前入站连接空闲超时；0 表示禁用
+        bool tcpNoDelay{true}; ///< 当前入站连接是否开启 TCP_NODELAY
+        bool tcpQuickAck{false}; ///< 当前入站连接是否开启 TCP_QUICKACK
+        bool reuseAddr{true}; ///< 当前监听器是否开启 SO_REUSEADDR
+        bool reusePort{true}; ///< 当前监听器是否开启 SO_REUSEPORT
         std::string username; ///< 鉴权用户名 (可选)
         std::string password; ///< 鉴权密码或密钥 (可选)
         bool enableSniffing;  ///< 是否启用首包域名与协议嗅探
@@ -491,7 +443,10 @@ namespace mynet
         std::string preSharedKey;                ///< WireGuard 预共享密钥 (Base64)
         std::vector<std::string> localAddresses; ///< WireGuard / OpenVPN / Tailscale 本地网段
         std::string serverName;                  ///< ShadowTLS / AnyTLS / Naive 伪装域名
-        std::string url;                         ///< 测速 URL (UrlTest 专用)
+        http::HTTP_VERSION httpVersion{http::HTTP_VERSION::HTTP1}; ///< OpenAI 上游 HTTP 版本
+        std::string url;                         ///< 上游 URL 或测速 URL
+        std::string defaultModel;                ///< OpenAI outbound 模型名
+        size_t maxContextTokens{};                ///< OpenAI 模型上下文上限，0 表示不限制
         uint32_t intervalSecs;                   ///< 测速周期 (秒, UrlTest 专用)
         uint32_t toleranceMs;                    ///< 延迟抖动容差 (毫秒, UrlTest 专用)
         transport::TransportConfig transport{};  ///< 可叠加传输层配置 (TLS / WebSocket / gRPC)
@@ -548,17 +503,6 @@ namespace mynet
     };
 
     /**
-     * @brief Clash / sing-box 兼容 RESTful 控制平面 API 配置
-     */
-    struct ControllerConfig
-    {
-        bool enabled;       ///< 是否启用 RESTful 控制 API 监听
-        std::string host;   ///< API 绑定监听地址
-        uint16_t port;      ///< API 绑定监听端口
-        std::string secret; ///< API Bearer Token 访问密钥 (可选)
-    };
-
-    /**
      * @brief 核内多 Agent 协作组中单个命名成员配置
      */
     struct AgentMemberConfig
@@ -573,6 +517,7 @@ namespace mynet
         std::string upstreamApiKey;
         std::string upstreamModel;
         std::optional<http::HTTP_VERSION> upstreamHttpVersion;
+        std::string upstreamOutbound; ///< OpenAI API 上游 outbound tag
         std::string outbound;     ///< 大模型 API 出站策略（""/"router"=跟随路由, "direct"=直连, "block"=阻断, 其余=指定出站 tag）
         std::string toolOutbound; ///< 工具网络请求（如 web_fetch）出站策略（""=继承 outbound）
         std::string systemPrompt;
@@ -594,6 +539,7 @@ namespace mynet
         std::string upstreamApiKey;
         std::string upstreamModel;
         http::HTTP_VERSION upstreamHttpVersion{http::HTTP_VERSION::HTTP1};
+        std::string upstreamOutbound; ///< OpenAI API 上游 outbound tag
         std::string outbound;     ///< 大模型 API 出站策略（""/"router"=跟随路由, "direct"=直连, "block"=阻断, 其余=指定出站 tag）
         std::string toolOutbound; ///< 工具网络请求（如 web_fetch）出站策略（""=继承 outbound）
         std::string systemPrompt;
@@ -624,18 +570,15 @@ namespace mynet
         ProactorConfig proactor{};
         ConnectionConfig connection{};
         DatagramConfig datagram{};
-        SecurityConfig security{};
         Http1Config http1{};
         Http2Config http2{};
         Http3Config http3{};
-        ProxyConfig proxy{};
         ForwarderConfig forwarder{};
         RouterConfig router{};
         DnsConfig dns{};
         EbpfConfig ebpf{};
         FakeIPConfig fakeip{};
         GeoConfig geo{};
-        ControllerConfig controller{};
         AgentConfig agent{};
         std::vector<InboundConfig> inbounds{};
         std::vector<OutboundConfig> outbounds{};
@@ -644,21 +587,12 @@ namespace mynet
     /**
      * @brief 全部配置字段的生效时机登记表
      *
-     * 这张表是"热配置 / 启动配置"的唯一真源：README 的分类、测试的断言都从这里读。
-     * 新增字段时必须同步登记，tests/test_config_lua.cpp 会逐字段核对，漏登记即失败。
+     * 这张表是"热配置 / 启动配置"的唯一真源。
+     * 新增字段时必须同步登记。
      */
     inline constexpr ConfigFieldReload kConfigReloadMap[] = {
         // ---- server ----
-        {"server.host", ReloadMode::Startup},
-        {"server.port", ReloadMode::Startup},
-        {"server.backlog", ReloadMode::Startup},
         {"server.maxConnections", ReloadMode::Startup},
-        {"server.idleTimeoutSecs", ReloadMode::Startup},
-        {"server.tcpNoDelay", ReloadMode::Hot},
-        {"server.tcpQuickAck", ReloadMode::Hot},
-        {"server.enableSplice", ReloadMode::Hot},
-        {"server.reuseAddr", ReloadMode::Startup},
-        {"server.reusePort", ReloadMode::Startup},
         {"server.engine", ReloadMode::Startup},
         // ---- reactor ----
         {"reactor.maxEvents", ReloadMode::Startup},
@@ -685,19 +619,6 @@ namespace mynet
         // ---- datagram ----
         {"datagram.maxDatagramBytes", ReloadMode::Hot},
         {"datagram.maxPendingOutgoing", ReloadMode::Hot},
-        // ---- security ----
-        {"security.certFile", ReloadMode::Startup},
-        {"security.keyFile", ReloadMode::Startup},
-        {"security.caFile", ReloadMode::Startup},
-        {"security.ciphers", ReloadMode::Startup},
-        {"security.tls13CipherSuites", ReloadMode::Startup},
-        {"security.alpnProtocols", ReloadMode::Startup},
-        {"security.minVersion", ReloadMode::Startup},
-        {"security.maxVersion", ReloadMode::Startup},
-        {"security.sessionTimeout", ReloadMode::Startup},
-        {"security.enableSessionTickets", ReloadMode::Startup},
-        {"security.numTickets", ReloadMode::Startup},
-        {"security.sessionIdContext", ReloadMode::Startup},
         // ---- http1 ----
         {"http1.maxUrlLength", ReloadMode::Hot},
         {"http1.maxHeadersCount", ReloadMode::Hot},
@@ -717,8 +638,6 @@ namespace mynet
         {"http3.maxHeaderBlockBytes", ReloadMode::Hot},
         {"http3.maxHeaderEntries", ReloadMode::Hot},
         {"http3.port", ReloadMode::Startup},
-        // ---- proxy ----
-        {"proxy.autoReplyConnectSuccess", ReloadMode::Hot},
         // ---- forwarder ----
         {"forwarder.enableSplice", ReloadMode::Hot},
         {"forwarder.propagateClose", ReloadMode::Hot},
@@ -731,7 +650,6 @@ namespace mynet
         {"forwarder.sessionIdleTimeoutSecs", ReloadMode::Hot},
         {"forwarder.udpSessionTimeoutSecs", ReloadMode::Hot},
         // ---- router ----
-        {"router.defaultOutbound", ReloadMode::Hot},
         {"router.rules", ReloadMode::Hot},
         // ---- dns ----
         {"dns.servers", ReloadMode::Hot},
@@ -769,16 +687,12 @@ namespace mynet
         {"geo.geoIpPath", ReloadMode::Startup},
         {"geo.geoSitePath", ReloadMode::Startup},
         {"geo.autoReload", ReloadMode::Startup},
-        // ---- controller ----
-        {"controller.enabled", ReloadMode::Startup},
-        {"controller.host", ReloadMode::Startup},
-        {"controller.port", ReloadMode::Startup},
-        {"controller.secret", ReloadMode::Startup},
         // ---- agent ----
         {"agent.enabled", ReloadMode::Hot},
         {"agent.workspace", ReloadMode::Hot},
         {"agent.apiKey", ReloadMode::Hot},
         {"agent.model", ReloadMode::Hot},
+        {"agent.upstreamOutbound", ReloadMode::Hot},
         {"agent.upstreamUrl", ReloadMode::Hot},
         {"agent.upstreamApiKey", ReloadMode::Hot},
         {"agent.upstreamModel", ReloadMode::Hot},
@@ -803,7 +717,7 @@ namespace mynet
 
     /**
      * @brief 查询某个配置字段的生效时机
-     * @param path 形如 "server.backlog" 的点分路径
+     * @param path 形如 "server.maxConnections" 的点分路径
      * @return 登记表里的时机；未登记时返回 Startup（最保守：不承诺热生效）
      */
     [[nodiscard]] constexpr ReloadMode reloadModeOf(std::string_view path) noexcept
@@ -832,8 +746,7 @@ namespace mynet
      */
     [[nodiscard]] constexpr bool validServerConfig(const ServerConfig &cfg) noexcept
     {
-        return cfg.backlog >= 1 && cfg.maxConnections >= 1 && cfg.idleTimeoutSecs >= 0 &&
-               (cfg.engine == "reactor" || cfg.engine == "proactor");
+        return cfg.maxConnections >= 1 && (cfg.engine == "reactor" || cfg.engine == "proactor");
     }
 
     /**
@@ -887,11 +800,6 @@ namespace mynet
     /**
      * @brief 校验 TLS 安全配置是否处于可运行区间
      */
-    [[nodiscard]] constexpr bool validSecurityConfig(const SecurityConfig &cfg) noexcept
-    {
-        return cfg.minVersion >= 0x0303 && (cfg.maxVersion == 0 || cfg.maxVersion >= cfg.minVersion);
-    }
-
     /**
      * @brief 校验 HTTP/1.x 边界限额配置是否处于可运行区间
      */
@@ -918,14 +826,6 @@ namespace mynet
     }
 
     /**
-     * @brief 校验代理配置是否合法
-     */
-    [[nodiscard]] constexpr bool validProxyConfig(const ProxyConfig & /*cfg*/) noexcept
-    {
-        return true;
-    }
-
-    /**
      * @brief 校验转发中继引擎配置是否合法
      */
     [[nodiscard]] constexpr bool validForwarderConfig(const ForwarderConfig &cfg) noexcept
@@ -940,7 +840,15 @@ namespace mynet
      */
     [[nodiscard]] inline bool validRouterConfig(const RouterConfig &cfg) noexcept
     {
-        return !cfg.defaultOutbound.empty();
+        // Every route must name an explicit outbound.
+        for (const auto &rule : cfg.rules)
+        {
+            if (rule.outbound.empty())
+            {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -978,11 +886,6 @@ namespace mynet
     /**
      * @brief 校验 Controller 控制平面配置是否合法
      */
-    [[nodiscard]] inline bool validControllerConfig(const ControllerConfig &cfg) noexcept
-    {
-        return !cfg.host.empty();
-    }
-
     /**
      * @brief 校验 Agent 运行时配置是否合法
      */
@@ -999,6 +902,10 @@ namespace mynet
         for (const auto &inCfg : inbounds)
         {
             if (inCfg.tag.empty() || inCfg.protocol.empty())
+            {
+                return false;
+            }
+            if (inCfg.protocol != "tun" && (inCfg.backlog < 1 || inCfg.idleTimeoutSecs < 0))
             {
                 return false;
             }
@@ -1117,15 +1024,6 @@ namespace mynet
     }
 
     /**
-     * @brief 获取当前全局 TLS 安全配置的无锁快照
-     */
-    [[nodiscard]] inline const SecurityConfig &getSecurityConfig() noexcept
-    {
-        thread_local MynetConfigSnapshot snapshot(MynetConfigHolder::getInstance());
-        return snapshot.refConfig().security;
-    }
-
-    /**
      * @brief 获取当前全局 HTTP/1.x 边界限额配置的无锁快照
      */
     [[nodiscard]] inline const Http1Config &getHttp1Config() noexcept
@@ -1150,15 +1048,6 @@ namespace mynet
     {
         thread_local MynetConfigSnapshot snapshot(MynetConfigHolder::getInstance());
         return snapshot.refConfig().http3;
-    }
-
-    /**
-     * @brief 获取当前全局代理配置的无锁快照
-     */
-    [[nodiscard]] inline const ProxyConfig &getProxyConfig() noexcept
-    {
-        thread_local MynetConfigSnapshot snapshot(MynetConfigHolder::getInstance());
-        return snapshot.refConfig().proxy;
     }
 
     /**
@@ -1213,15 +1102,6 @@ namespace mynet
     {
         thread_local MynetConfigSnapshot snapshot(MynetConfigHolder::getInstance());
         return snapshot.refConfig().geo;
-    }
-
-    /**
-     * @brief 获取当前全局 Controller 控制平面配置的无锁快照
-     */
-    [[nodiscard]] inline const ControllerConfig &getControllerConfig() noexcept
-    {
-        thread_local MynetConfigSnapshot snapshot(MynetConfigHolder::getInstance());
-        return snapshot.refConfig().controller;
     }
 
     /**
@@ -1325,17 +1205,6 @@ namespace mynet
     }
 
     /**
-     * @brief 原子发布新的 TLS 安全专属配置
-     */
-    inline void publishSecurityConfig(SecurityConfig cfg)
-    {
-        contract_assert(validSecurityConfig(cfg));
-        auto mynetCfg = getMynetConfig();
-        mynetCfg.security = std::move(cfg);
-        publishMynetConfig(std::move(mynetCfg));
-    }
-
-    /**
      * @brief 原子发布新的 HTTP/1.x 专属配置
      */
     inline void publishHttp1Config(Http1Config cfg)
@@ -1365,17 +1234,6 @@ namespace mynet
         contract_assert(validHttp3Config(cfg));
         auto mynetCfg = getMynetConfig();
         mynetCfg.http3 = std::move(cfg);
-        publishMynetConfig(std::move(mynetCfg));
-    }
-
-    /**
-     * @brief 原子发布新的代理专属配置
-     */
-    inline void publishProxyConfig(ProxyConfig cfg)
-    {
-        contract_assert(validProxyConfig(cfg));
-        auto mynetCfg = getMynetConfig();
-        mynetCfg.proxy = std::move(cfg);
         publishMynetConfig(std::move(mynetCfg));
     }
 
@@ -1442,17 +1300,6 @@ namespace mynet
         contract_assert(validGeoConfig(cfg));
         auto mynetCfg = getMynetConfig();
         mynetCfg.geo = std::move(cfg);
-        publishMynetConfig(std::move(mynetCfg));
-    }
-
-    /**
-     * @brief 原子发布新的 Controller 控制平面配置
-     */
-    inline void publishControllerConfig(ControllerConfig cfg)
-    {
-        contract_assert(validControllerConfig(cfg));
-        auto mynetCfg = getMynetConfig();
-        mynetCfg.controller = std::move(cfg);
         publishMynetConfig(std::move(mynetCfg));
     }
 

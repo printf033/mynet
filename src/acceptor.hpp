@@ -78,6 +78,12 @@ namespace mynet
         TransportType transport_{TransportType::TCP};
         bool running_{false};
         bool enableSniffing_{true};
+        int backlog_{128};
+        bool reuseAddr_{true};
+        bool reusePort_{true};
+        bool tcpNoDelay_{true};
+        bool tcpQuickAck_{false};
+        int idleTimeoutSecs_{0};
         transport::TransportConfig transportConfig_{};
         std::shared_ptr<SSL_CTX> ownedSslCtx_{};
         SSL_CTX *externalSslCtx_{nullptr};
@@ -124,6 +130,35 @@ namespace mynet
         [[nodiscard]] inline bool running() const noexcept { return running_; }
         [[nodiscard]] inline bool isSniffingEnabled() const noexcept { return enableSniffing_; }
         inline void setSniffingEnabled(bool enable) noexcept { enableSniffing_ = enable; }
+        [[nodiscard]] inline int idleTimeoutSecs() const noexcept { return idleTimeoutSecs_; }
+        inline void setSocketConfig(int backlog, bool reuseAddr, bool reusePort, bool tcpNoDelay, bool tcpQuickAck,
+                                    int idleTimeoutSecs) noexcept
+        {
+            backlog_ = backlog;
+            reuseAddr_ = reuseAddr;
+            reusePort_ = reusePort;
+            tcpNoDelay_ = tcpNoDelay;
+            tcpQuickAck_ = tcpQuickAck;
+            idleTimeoutSecs_ = idleTimeoutSecs;
+        }
+
+        [[nodiscard]] inline bool tcpNoDelay() const noexcept { return tcpNoDelay_; }
+        [[nodiscard]] inline bool tcpQuickAck() const noexcept { return tcpQuickAck_; }
+
+        inline void configureAcceptedSocket(int fd) const noexcept
+        {
+            if (fd < 0 || transport_ != TransportType::TCP)
+            {
+                return;
+            }
+            int value = tcpNoDelay_ ? 1 : 0;
+            (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &value, sizeof(value));
+            if (tcpQuickAck_)
+            {
+                value = 1;
+                (void)::setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &value, sizeof(value));
+            }
+        }
 
         /**
          * @brief 启动监听（按协议实际需要的传输类型自动分流 TCP / UDP）
@@ -133,6 +168,8 @@ namespace mynet
          */
         virtual Result<> listen(int backlog = 128, bool reuseAddr = true, bool reusePort = true) noexcept
         {
+            (void)reuseAddr;
+            (void)reusePort;
             if (running_ && socket_.valid())
             {
                 return {};
@@ -140,7 +177,8 @@ namespace mynet
             close();
 
             socket_.transport = transport_;
-            auto res = socket_.listen(host_.c_str(), static_cast<int>(port_), backlog, reuseAddr, reusePort);
+            const int effectiveBacklog = backlog_ > 0 ? backlog_ : backlog;
+            auto res = socket_.listen(host_.c_str(), static_cast<int>(port_), effectiveBacklog, reuseAddr_, reusePort_);
             if (!res)
             {
                 LOG_ERROR("Acceptor '{}' ({}): listen {}:{} failed", tag_, type_, host_, port_);
@@ -212,12 +250,12 @@ namespace mynet
             ownedSslCtx_.reset();
             const bool usesQuic = transportConfig_.type == transport::TransportType::QUIC || type_ == "http3";
             if (usesQuic && externalSslCtx_ == nullptr &&
-                (transportConfig_.certFile.empty() || transportConfig_.keyFile.empty()))
+                (transportConfig_.tls.certFile.empty() || transportConfig_.tls.keyFile.empty()))
             {
                 return std::unexpected(ERR::SSL_CONFIG_FAILED);
             }
             if ((transportConfig_.enableTls || transportConfig_.type == transport::TransportType::TLS || usesQuic) &&
-                externalSslCtx_ == nullptr && !transportConfig_.certFile.empty() && !transportConfig_.keyFile.empty())
+                externalSslCtx_ == nullptr && !transportConfig_.tls.certFile.empty() && !transportConfig_.tls.keyFile.empty())
             {
                 auto ctxRes = transport::createSharedServerSslContext(
                     transportConfig_, usesQuic ? TlsProtocolType::DatagramQuic : TlsProtocolType::StreamTcp);
@@ -233,19 +271,6 @@ namespace mynet
         [[nodiscard]] inline const transport::TransportConfig &transportConfig() const noexcept
         {
             return transportConfig_;
-        }
-
-        inline Result<> configureTls(std::string certFile, std::string keyFile, std::string alpnProtocols = "")
-        {
-            transport::TransportConfig cfg = transportConfig_;
-            cfg.enableTls = true;
-            cfg.certFile = std::move(certFile);
-            cfg.keyFile = std::move(keyFile);
-            if (!alpnProtocols.empty())
-            {
-                cfg.alpnProtocols = std::move(alpnProtocols);
-            }
-            return setTransportConfig(std::move(cfg));
         }
 
         inline void setSslContext(SSL_CTX *ctx) noexcept { externalSslCtx_ = ctx; }

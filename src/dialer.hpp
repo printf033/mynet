@@ -111,6 +111,10 @@ namespace mynet
             {
                 return std::unexpected(dialRes.error());
             }
+            if (!connector_.flushTcpPrefix(dialRes->fd))
+            {
+                LOG_WARN("Dialer '{}': TCP prefix injection failed", tag_);
+            }
 
             auto h = std::make_unique<HandlerType>(std::forward<Args>(args)..., target);
             h->onConnect(dialRes->fd);

@@ -71,33 +71,50 @@ namespace mynet::transport
     };
 
     /**
+     * @brief 单个传输节点的 TLS 配置
+     *
+     * TLS 参数属于具体的 inbound/outbound，不存在全局安全配置。
+     */
+    struct TlsConfig
+    {
+        std::string certFile;            ///< 服务端 TLS 证书路径
+        std::string keyFile;             ///< 服务端 TLS 私钥路径
+        std::string caFile;              ///< CA 根证书路径（可选）
+        std::string ciphers;             ///< TLS 1.2 及以下密码套件
+        std::string tls13CipherSuites;   ///< TLS 1.3 密码套件
+        std::string alpnProtocols;       ///< ALPN 协商列表（逗号分隔）
+        int minVersion;                  ///< 最低 TLS 版本，由 Lua transport.tls.minVersion 明确指定
+        int maxVersion;                  ///< 最高 TLS 版本，0 表示 Lua 明确选择 OpenSSL 的最高版本
+        long sessionTimeout;              ///< 服务端会话缓存超时（秒）
+        bool enableSessionTickets;       ///< 是否启用 Session Tickets
+        size_t numTickets;                ///< TLS 1.3 Session Tickets 数量
+        std::string sessionIdContext;     ///< 服务端会话 ID 上下文
+    };
+
+    /**
      * @brief 传输层统一配置参数
      */
     struct TransportConfig
     {
-        TransportType type;
+        TransportType type{TransportType::TCP};
         std::string path;                ///< WebSocket 路径或 gRPC service 名
         std::string host;                ///< HTTP Host / SNI 报头覆盖
         std::string serviceName;         ///< gRPC 专属 service 命名 (如 "TunService")
-        uint32_t maxEarlyData;           ///< 0-RTT Early-Data 限制 (WebSocket / TLS 1.3)
+        uint32_t maxEarlyData{};         ///< 0-RTT Early-Data 限制 (WebSocket / TLS 1.3)
         std::string earlyDataHeaderName; ///< Early Data 携带 HTTP 请求头名 (如 "Sec-WebSocket-Protocol")
-        bool enableTls;                  ///< 是否在该传输链最外层启用 TLS
+        bool enableTls{};                ///< 是否在该传输链最外层启用 TLS
+        bool tlsConfigured{};             ///< Lua 是否显式提供了完整 transport.tls
         std::string sni;                 ///< 客户端 SNI 主机名（空则回退 host）
-        std::string alpnProtocols;       ///< TLS ALPN 协商列表（逗号分隔）
-        std::string certFile;            ///< 服务端 TLS 证书路径
-        std::string keyFile;             ///< 服务端 TLS 私钥路径
-        std::string caFile;              ///< CA 根证书路径（可选）
+        TlsConfig tls{};                 ///< 当前节点独立的 TLS 配置
         std::string utlsFingerprint;     ///< uTLS 客户端指纹 ("chrome", "firefox", "safari", "ios", "random")
-        bool enableReality;              ///< 是否启用 REALITY 伪装传输
+        bool enableReality{};            ///< 是否启用 REALITY 伪装传输
         std::string realityPublicKey;    ///< REALITY 服务端 X25519 公钥 (Base64url)
         std::string realityPrivateKey;   ///< REALITY 服务端 X25519 私钥 (Base64url)
         std::string realityShortId;      ///< REALITY ShortID (Hex, 0-16 hex chars)
         std::string realityServerName;   ///< REALITY 伪装目标域名
-        bool acmeEnabled;                ///< 是否启用 ACME 自动证书
+        bool acmeEnabled{};              ///< 是否启用 ACME 自动证书
         std::vector<std::string> acmeDomains;
         std::string acmeEmail;
-
-        TransportConfig() = default;
     };
 
     /**

@@ -44,11 +44,6 @@ namespace mynet::clash
     public:
         explicit Controller(CoreT *core, std::string secret = "") : core_(core), secret_(std::move(secret)) {}
 
-        explicit Controller(CoreT *core, const ControllerConfig &cfg)
-            : Controller(core, cfg.secret)
-        {
-        }
-
         Controller(const Controller &) = delete;
         Controller &operator=(const Controller &) = delete;
         Controller(Controller &&) = delete;
@@ -117,6 +112,8 @@ namespace mynet::clash
             }
             else if (path == "/traffic")
                 respond(200, "application/json", handleTraffic());
+            else if (path == "/inbounds")
+                respond(200, "application/json", handleInbounds());
             else if (path == "/rules")
                 respond(200, "application/json", handleRules());
             else if (path == "/proxies")
@@ -181,6 +178,27 @@ namespace mynet::clash
             }
             std::ostringstream ss;
             ss << R"({"up":)" << up << R"(,"down":)" << down << "}";
+            return ss.str();
+        }
+
+        [[nodiscard]] std::string handleInbounds() const
+        {
+            if (core_ == nullptr)
+                return R"({"inbounds":[]})";
+            const auto config = core_->mynetConfig();
+            std::ostringstream ss;
+            ss << R"({"inbounds":[)";
+            for (size_t i = 0; i < config.inbounds.size(); ++i)
+            {
+                if (i > 0)
+                    ss << ",";
+                const auto &inbound = config.inbounds[i];
+                ss << R"({"tag":)" << json::quote(inbound.tag)
+                   << R"(,"protocol":)" << json::quote(inbound.protocol)
+                   << R"(,"host":)" << json::quote(inbound.host)
+                   << R"(,"port":)" << inbound.port << "}";
+            }
+            ss << "]}";
             return ss.str();
         }
 
@@ -547,11 +565,22 @@ namespace mynet::clash
         std::shared_ptr<Controller<CoreT>> controller_{};
 
     public:
-        AcceptorController(std::shared_ptr<Controller<CoreT>> controller, std::string host = "127.0.0.1",
-                           uint16_t port = 9090)
-            : Acceptor("controller", "controller", std::move(host), port, false),
+        AcceptorController(std::shared_ptr<Controller<CoreT>> controller, std::string tag = "controller",
+                           std::string host = "127.0.0.1", uint16_t port = 9090)
+            : Acceptor(std::move(tag), "controller", std::move(host), port, false),
               controller_(std::move(controller))
         {
+        }
+
+        AcceptorController(std::shared_ptr<Controller<CoreT>> controller, std::string host, uint16_t port)
+            : AcceptorController(std::move(controller), "controller", std::move(host), port)
+        {
+        }
+
+        inline void setSocketConfig(int backlog, bool reuseAddr, bool reusePort, bool tcpNoDelay, bool tcpQuickAck,
+                                    int idleTimeoutSecs) noexcept
+        {
+            Acceptor::setSocketConfig(backlog, reuseAddr, reusePort, tcpNoDelay, tcpQuickAck, idleTimeoutSecs);
         }
 
         [[nodiscard]] bool match(std::span<const uint8_t> initialBytes) const noexcept override

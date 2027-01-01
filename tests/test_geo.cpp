@@ -81,7 +81,7 @@ TEST(GeoTest, GeoSiteCategorization)
 
 TEST(GeoTest, RouterIntegrationWithGeoRules)
 {
-    Router router("proxy"); // 默认出站走 proxy
+    Router router;
 
     // 规则 1：私网 IP 与国内 IP 走直连 (direct)
     router.addRule(RouteRule::to("direct").geoIp("private").geoIp("cn"));

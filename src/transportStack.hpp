@@ -29,16 +29,17 @@ namespace mynet::transport
     [[nodiscard]] inline Result<SSL_CTX *>
     createSharedServerSslContext(const TransportConfig &cfg, TlsProtocolType protocol = TlsProtocolType::StreamTcp)
     {
-        if (cfg.certFile.empty() || cfg.keyFile.empty())
+        if (cfg.tls.certFile.empty() || cfg.tls.keyFile.empty())
         {
             return std::unexpected(ERR::SSL_CONFIG_FAILED);
         }
-        SecurityConfig sec = getSecurityConfig();
-        sec.alpnProtocols =
-            cfg.alpnProtocols.empty() && protocol == TlsProtocolType::DatagramQuic ? "h3" : cfg.alpnProtocols;
-        sec.caFile = cfg.caFile;
-        auto alpnList = mynet::detail::splitAlpnList(sec.alpnProtocols);
-        return mynet::detail::createServerContext(cfg.certFile.c_str(), cfg.keyFile.c_str(), sec,
+        transport::TlsConfig tls = cfg.tls;
+        if (protocol == TlsProtocolType::DatagramQuic && tls.alpnProtocols != "h3")
+        {
+            return std::unexpected(ERR::SSL_CONFIG_FAILED);
+        }
+        auto alpnList = mynet::detail::splitAlpnList(tls.alpnProtocols);
+        return mynet::detail::createServerContext(cfg.tls.certFile.c_str(), cfg.tls.keyFile.c_str(), tls,
                                                   alpnList.empty() ? nullptr : &alpnList, protocol);
     }
 
@@ -51,9 +52,11 @@ namespace mynet::transport
         const bool useTls = cfg.enableTls || cfg.type == TransportType::TLS;
         if (useTls)
         {
-            SecurityConfig sec = getSecurityConfig();
-            sec.alpnProtocols = cfg.alpnProtocols;
-            sec.caFile = cfg.caFile;
+            if (!cfg.tlsConfigured)
+            {
+                return std::unexpected(ERR::SSL_CONFIG_FAILED);
+            }
+            transport::TlsConfig tls = cfg.tls;
 
             if (isServer)
             {
@@ -63,12 +66,12 @@ namespace mynet::transport
                 }
                 else
                 {
-                    if (cfg.certFile.empty() || cfg.keyFile.empty())
+                    if (cfg.tls.certFile.empty() || cfg.tls.keyFile.empty())
                     {
                         return std::unexpected(ERR::SSL_CONFIG_FAILED);
                     }
                     auto tlsRes =
-                        mynet::tls::TlsTransport::createServer(cfg.certFile.c_str(), cfg.keyFile.c_str(), sec);
+                        mynet::tls::TlsTransport::createServer(cfg.tls.certFile.c_str(), cfg.tls.keyFile.c_str(), tls);
                     if (!tlsRes)
                     {
                         return std::unexpected(tlsRes.error());
@@ -99,11 +102,11 @@ namespace mynet::transport
                         rCfg.shortId = *sidOpt;
                     }
                     handler.addTransportLayer(std::make_unique<mynet::tls::RealityTlsTransport>(
-                        std::move(sni), std::move(rCfg), cfg.alpnProtocols));
+                        std::move(sni), std::move(rCfg), tls.alpnProtocols));
                 }
                 else
                 {
-                    auto tlsRes = mynet::tls::TlsTransport::createClient(std::move(sni), sec);
+                    auto tlsRes = mynet::tls::TlsTransport::createClient(std::move(sni), tls);
                     if (!tlsRes)
                     {
                         return std::unexpected(tlsRes.error());
@@ -146,7 +149,7 @@ namespace mynet::transport
         else if (cfg.type == TransportType::QUIC)
         {
             std::string qSni = !cfg.sni.empty() ? cfg.sni : cfg.host;
-            std::string qAlpn = cfg.alpnProtocols.empty() ? "h3" : cfg.alpnProtocols;
+            std::string qAlpn = cfg.tls.alpnProtocols.empty() ? "h3" : cfg.tls.alpnProtocols;
             handler.addTransportLayer(
                 std::make_unique<mynet::quic::QuicTransport>(isServer, std::move(qSni), std::move(qAlpn)));
         }

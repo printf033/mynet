@@ -105,6 +105,7 @@ namespace mynet
                 return true;
             }
             syncToChild(child);
+            child.setOnConnectResult([this](bool success) { this->notifyConnectResult(success); });
             child.drive();
             syncFromChild(child);
             if (child.isEstablished())
@@ -128,6 +129,15 @@ namespace mynet
     public:
         using Handler::Handler;
         ~Multiplexer() noexcept override = default;
+
+        void notifyConnectResult(bool success) noexcept override
+        {
+            Handler::notifyConnectResult(success);
+            if (auto *child = activeChild(); child != nullptr)
+            {
+                child->notifyConnectResult(success);
+            }
+        }
 
         [[nodiscard]] bool isPassthrough() const noexcept override
         {

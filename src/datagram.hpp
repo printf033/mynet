@@ -692,17 +692,18 @@ namespace mynet
         }
 
         template <typename Callback>
-        size_t drain(Callback &&cb) noexcept
+        size_t drain(Callback &&cb, size_t maxPayloadBytes = 65536) noexcept
         {
             if (fd_ < 0)
                 return 0;
             uint8_t buf[65536];
+            const size_t receiveCapacity = std::clamp<size_t>(maxPayloadBytes, 512, sizeof(buf));
             size_t count = 0;
             while (true)
             {
                 sockaddr_in peer{};
                 socklen_t len = sizeof(peer);
-                const ssize_t n = ::recvfrom(fd_, buf, sizeof(buf), 0,
+                const ssize_t n = ::recvfrom(fd_, buf, receiveCapacity, 0,
                                              reinterpret_cast<sockaddr *>(&peer), &len);
                 if (n < 0)
                 {

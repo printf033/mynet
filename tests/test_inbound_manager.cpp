@@ -277,7 +277,7 @@ TEST(InboundManagerTest, ProactorServeTcpAcceptAndStop)
         [&]()
         {
             ServerConfig srv{};
-            srv.idleTimeoutSecs = 5;
+            srv.maxConnections = 128;
             ProactorConfig pc{};
             pc.sqEntries = 64;
             pc.cqEntries = 128;

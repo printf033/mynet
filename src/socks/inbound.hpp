@@ -23,17 +23,9 @@ namespace mynet::handler
         AuthCallback authCallback_{nullptr};
 
         std::string userId_{};
-        bool autoReplyConnectSuccess_{true};
 
     public:
-        HandlerInboundSocks4() noexcept
-            : autoReplyConnectSuccess_(getProxyConfig().autoReplyConnectSuccess)
-        {
-        }
-        explicit HandlerInboundSocks4(const ProxyConfig &cfg) noexcept
-            : autoReplyConnectSuccess_(cfg.autoReplyConnectSuccess)
-        {
-        }
+        HandlerInboundSocks4() noexcept = default;
         ~HandlerInboundSocks4() noexcept override = default;
 
         HandlerInboundSocks4(const HandlerInboundSocks4 &) = delete;
@@ -46,14 +38,11 @@ namespace mynet::handler
         [[nodiscard]] Socks4Stage stage() const noexcept { return socks4Stage_; }
         [[nodiscard]] std::string_view userId() const noexcept { return userId_; }
 
-        void configure(const ProxyConfig &cfg) noexcept { autoReplyConnectSuccess_ = cfg.autoReplyConnectSuccess; }
-
         void reset() noexcept override
         {
             Handler::reset();
             socks4Stage_ = Socks4Stage::REQUEST;
             userId_.clear();
-            autoReplyConnectSuccess_ = getProxyConfig().autoReplyConnectSuccess;
         }
 
         void onMessageComplete() noexcept {}
@@ -182,10 +171,17 @@ namespace mynet::handler
                 return false;
             }
 
-            if (autoReplyConnectSuccess_)
-            {
-                sendReply(socks4::kRepSuccess, port, ipBe);
-            }
+            setOnConnectResult(
+                [this, port, ipBe](bool success)
+                {
+                    sendReply(success ? socks4::kRepSuccess : socks4::kRepRejected, port, ipBe);
+                    if (!success)
+                    {
+                        socks4Stage_ = Socks4Stage::ERROR;
+                        setStage(InboundStage::ERROR);
+                        setCloseAfterResponse(true);
+                    }
+                });
 
             socks4Stage_ = Socks4Stage::STREAMING;
             setStage(InboundStage::STREAMING);
@@ -213,17 +209,9 @@ namespace mynet::handler
         AuthCallback authCallback_{nullptr};
 
         uint8_t selectedMethod_{socks5::kMethodNoAcceptable};
-        bool autoReplyConnectSuccess_{true};
 
     public:
-        HandlerInboundSocks5() noexcept
-            : autoReplyConnectSuccess_(getProxyConfig().autoReplyConnectSuccess)
-        {
-        }
-        explicit HandlerInboundSocks5(const ProxyConfig &cfg) noexcept
-            : autoReplyConnectSuccess_(cfg.autoReplyConnectSuccess)
-        {
-        }
+        HandlerInboundSocks5() noexcept = default;
         ~HandlerInboundSocks5() noexcept override = default;
 
         HandlerInboundSocks5(const HandlerInboundSocks5 &) = delete;
@@ -232,8 +220,6 @@ namespace mynet::handler
         HandlerInboundSocks5 &operator=(HandlerInboundSocks5 &&) = delete;
 
         void setAuthenticator(AuthCallback cb) noexcept { authCallback_ = std::move(cb); }
-        void setAutoReply(bool autoReply) noexcept { autoReplyConnectSuccess_ = autoReply; }
-        void configure(const ProxyConfig &cfg) noexcept { autoReplyConnectSuccess_ = cfg.autoReplyConnectSuccess; }
 
         [[nodiscard]] Socks5Stage stage() const noexcept { return socks5Stage_; }
         [[nodiscard]] uint8_t selectedMethod() const noexcept { return selectedMethod_; }
@@ -510,10 +496,17 @@ namespace mynet::handler
                 return false;
             }
 
-            if (autoReplyConnectSuccess_)
-            {
-                sendReply(socks5::kRepSuccess);
-            }
+            setOnConnectResult(
+                [this](bool success)
+                {
+                    sendReply(success ? socks5::kRepSuccess : socks5::kRepGeneralFailure);
+                    if (!success)
+                    {
+                        socks5Stage_ = Socks5Stage::ERROR;
+                        setStage(InboundStage::ERROR);
+                        setCloseAfterResponse(true);
+                    }
+                });
 
             socks5Stage_ = Socks5Stage::STREAMING;
             setStage(InboundStage::STREAMING);
@@ -540,19 +533,12 @@ namespace mynet::handler
 
     private:
         SocksProtocolVersion version_{SocksProtocolVersion::UNKNOWN};
-        ProxyConfig proxyCfg_{};
-        bool hasCustomProxyCfg_{false};
         AuthCallback authCallback_{nullptr};
         HandlerInboundSocks4 *s4Ptr_{nullptr};
         HandlerInboundSocks5 *s5Ptr_{nullptr};
 
     public:
         HandlerInboundSocks() noexcept = default;
-        explicit HandlerInboundSocks(const ProxyConfig &cfg) noexcept
-            : proxyCfg_(cfg),
-              hasCustomProxyCfg_(true)
-        {
-        }
         ~HandlerInboundSocks() noexcept override = default;
 
         HandlerInboundSocks(const HandlerInboundSocks &) = delete;
@@ -576,6 +562,19 @@ namespace mynet::handler
 
         [[nodiscard]] SocksProtocolVersion version() const noexcept { return version_; }
 
+        void notifyConnectResult(bool success) noexcept override
+        {
+            Handler::notifyConnectResult(success);
+            if (s4Ptr_ != nullptr)
+            {
+                s4Ptr_->notifyConnectResult(success);
+            }
+            if (s5Ptr_ != nullptr)
+            {
+                s5Ptr_->notifyConnectResult(success);
+            }
+        }
+
         [[nodiscard]] const std::optional<Address> &targetAddress() const noexcept
         {
             if (s4Ptr_ != nullptr)
@@ -587,16 +586,6 @@ namespace mynet::handler
                 return s5Ptr_->targetAddress();
             }
             return targetAddress_;
-        }
-
-        void configure(const ProxyConfig &cfg) noexcept
-        {
-            proxyCfg_ = cfg;
-            hasCustomProxyCfg_ = true;
-            if (s4Ptr_ != nullptr)
-                s4Ptr_->configure(cfg);
-            if (s5Ptr_ != nullptr)
-                s5Ptr_->configure(cfg);
         }
 
         void reset() noexcept override
@@ -619,8 +608,7 @@ namespace mynet::handler
                 if (firstByte == socks4::kVersion)
                 {
                     version_ = SocksProtocolVersion::SOCKS4;
-                    s4Ptr_ = hasCustomProxyCfg_ ? &emplaceChild<HandlerInboundSocks4>(proxyCfg_)
-                                                : &emplaceChild<HandlerInboundSocks4>();
+                    s4Ptr_ = &emplaceChild<HandlerInboundSocks4>();
                     if (authCallback_)
                     {
                         auto fn = authCallback_;
@@ -630,8 +618,7 @@ namespace mynet::handler
                 else if (firstByte == socks5::kVersion)
                 {
                     version_ = SocksProtocolVersion::SOCKS5;
-                    s5Ptr_ = hasCustomProxyCfg_ ? &emplaceChild<HandlerInboundSocks5>(proxyCfg_)
-                                                : &emplaceChild<HandlerInboundSocks5>();
+                    s5Ptr_ = &emplaceChild<HandlerInboundSocks5>();
                     if (authCallback_)
                     {
                         s5Ptr_->setAuthenticator(authCallback_);

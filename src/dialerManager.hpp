@@ -385,20 +385,20 @@ namespace mynet
     /**
      * @brief 统一拨号器管理器 (DialerManager)
      *
-     * 维护系统所有出站节点的注册表，默认自动预置 direct 与 block 两个标准出口。
+     * 维护系统所有出站节点的注册表。direct 与 block 是可显式写入路由规则的内置出口，
+     * 不作为未指定出站时的回退目标。
      */
     class DialerManager
     {
     private:
         mutable std::mutex mutex_{};
         std::unordered_map<std::string, std::shared_ptr<Dialer>> dialers_{};
-        std::string defaultTag_{"direct"};
         std::atomic<bool> running_{false};
 
     public:
         DialerManager()
         {
-            // 默认自动装配 direct 与 block 标准出口
+            // 保留内核必须的标准出口；用户定义的节点仍然全部来自 outbounds 配置。
             registerDialer(std::make_shared<DialerDirect>("direct"));
             registerDialer(std::make_shared<DialerBlock>("block"));
         }
@@ -453,20 +453,12 @@ namespace mynet
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 dialers_.clear();
-                defaultTag_ = "direct";
             }
             registerDialer(std::make_shared<DialerDirect>("direct"));
             registerDialer(std::make_shared<DialerBlock>("block"));
         }
 
         [[nodiscard]] inline bool isRunning() const noexcept { return running_.load(std::memory_order_acquire); }
-
-        [[nodiscard]] inline std::string_view defaultTag() const noexcept { return defaultTag_; }
-        inline void setDefaultTag(std::string tag)
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            defaultTag_ = std::move(tag);
-        }
 
         /**
          * @brief 注册一个拨号器节点 (Dialer)
@@ -545,11 +537,11 @@ namespace mynet
          */
         Result<OutboundDialResult> dialForwarder(std::string_view tag, const Address &target, DialContext ctx = {})
         {
-            std::shared_ptr<Dialer> dl = get(tag);
-            if (dl == nullptr)
+            if (tag.empty())
             {
-                dl = get(defaultTag_);
+                return std::unexpected(ERR::CONNECT_FAILED);
             }
+            std::shared_ptr<Dialer> dl = get(tag);
             if (dl == nullptr)
             {
                 return std::unexpected(ERR::CONNECT_FAILED);
@@ -563,11 +555,11 @@ namespace mynet
         Result<std::unique_ptr<Connection>> dialConnection(std::string_view tag, const Address &target,
                                                            DialContext ctx = {})
         {
-            std::shared_ptr<Dialer> dl = get(tag);
-            if (dl == nullptr)
+            if (tag.empty())
             {
-                dl = get(defaultTag_);
+                return std::unexpected(ERR::CONNECT_FAILED);
             }
+            std::shared_ptr<Dialer> dl = get(tag);
             if (dl == nullptr)
             {
                 return std::unexpected(ERR::CONNECT_FAILED);
@@ -580,11 +572,11 @@ namespace mynet
          */
         Result<int> dialDatagram(std::string_view tag, const Address &target)
         {
-            std::shared_ptr<Dialer> dl = get(tag);
-            if (dl == nullptr)
+            if (tag.empty())
             {
-                dl = get(defaultTag_);
+                return std::unexpected(ERR::CONNECT_FAILED);
             }
+            std::shared_ptr<Dialer> dl = get(tag);
             if (dl == nullptr)
             {
                 return std::unexpected(ERR::CONNECT_FAILED);

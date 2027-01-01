@@ -64,7 +64,7 @@ namespace mynet::agent
     };
 
     /**
-     * @brief 核内策略路由直接控制工具（与 Router 同级，支持查看/增删规则与切换默认出站）
+     * @brief 核内策略路由直接控制工具（与 Router 同级，支持查看/增删显式规则）
      */
     class KernelRouterTool final : public Tool
     {
@@ -77,12 +77,11 @@ namespace mynet::agent
         [[nodiscard]] std::string_view name() const noexcept override { return "kernel_router"; }
         [[nodiscard]] std::string_view description() const noexcept override
         {
-            return "Inspect or update mynet Core policy routing rules (list, add_rule, remove_rule, set_default, "
-                   "clear).";
+            return "Inspect or update mynet Core policy routing rules (list, add_rule, remove_rule, clear).";
         }
         [[nodiscard]] std::string_view parametersSchema() const noexcept override
         {
-            return R"({"type":"object","properties":{"action":{"type":"string","enum":["list","add_rule","remove_rule","set_default","clear"]},"outbound":{"type":"string"},"domain":{"type":"string"},"domain_suffix":{"type":"string"},"domain_keyword":{"type":"string"},"cidr":{"type":"string"},"inbound":{"type":"string"},"index":{"type":"integer"}},"required":["action"]})";
+            return R"({"type":"object","properties":{"action":{"type":"string","enum":["list","add_rule","remove_rule","clear"]},"outbound":{"type":"string"},"domain":{"type":"string"},"domain_suffix":{"type":"string"},"domain_keyword":{"type":"string"},"cidr":{"type":"string"},"inbound":{"type":"string"},"index":{"type":"integer"}},"required":["action"]})";
         }
         [[nodiscard]] bool isReadOnly(const json::Value &args) const noexcept override
         {
@@ -110,7 +109,7 @@ namespace mynet::agent
 
             if (action == "list")
             {
-                std::string out = "default_outbound: " + std::string(bridge_.router->defaultOutbound()) + "\n";
+                std::string out = "default_outbound: <none> (explicit rules only)\n";
                 const auto rules = bridge_.router->rules();
                 out += "rules (" + std::to_string(rules.size()) + "):\n";
                 for (size_t i = 0; i < rules.size(); ++i)
@@ -141,21 +140,6 @@ namespace mynet::agent
                     out += '\n';
                 }
                 return out;
-            }
-            if (action == "set_default")
-            {
-                const std::string_view ob = args["outbound"].asString("");
-                if (ob.empty())
-                {
-                    return std::unexpected("missing `outbound`");
-                }
-                if (!validOutbound(ob))
-                {
-                    return std::unexpected("unknown outbound tag: " + std::string(ob));
-                }
-                bridge_.router->setDefaultOutbound(std::string(ob));
-                bridge_.notifyRouterChanged();
-                return "default outbound updated to `" + std::string(ob) + "`";
             }
             if (action == "add_rule")
             {
@@ -746,6 +730,7 @@ namespace mynet::agent
         std::string upstreamApiKey;
         std::string upstreamModel;
         http::HTTP_VERSION upstreamHttpVersion{http::HTTP_VERSION::HTTP1};
+        std::string upstreamOutbound;
         std::string outbound;
         std::string toolOutbound;
         AgentConfig agentConfig{};
@@ -773,23 +758,24 @@ namespace mynet::agent
             apiKey = c.apiKey;
             modelName = c.model;
 
-            const bool upstreamChanged = (upstreamUrl != c.upstreamUrl || upstreamApiKey != c.upstreamApiKey ||
-                                          upstreamModel != c.upstreamModel ||
+            const bool upstreamChanged = (upstreamOutbound != c.upstreamOutbound || upstreamUrl != c.upstreamUrl ||
+                                          upstreamApiKey != c.upstreamApiKey || upstreamModel != c.upstreamModel ||
                                           upstreamHttpVersion != c.upstreamHttpVersion);
             upstreamUrl = c.upstreamUrl;
             upstreamApiKey = c.upstreamApiKey;
             upstreamModel = c.upstreamModel;
             upstreamHttpVersion = c.upstreamHttpVersion;
+            upstreamOutbound = c.upstreamOutbound;
             outbound = c.outbound;
             toolOutbound = c.toolOutbound;
             agentConfig = c;
 
-            if (upstreamChanged && configManagedDialer_)
+            if (upstreamChanged && (configManagedDialer_ || !c.upstreamOutbound.empty() || !upstreamOutbound.empty()))
             {
                 dialer.reset();
                 configManagedDialer_ = false;
             }
-            if (!upstreamUrl.empty() && dialer == nullptr)
+            if (upstreamOutbound.empty() && !upstreamUrl.empty() && dialer == nullptr)
             {
                 if (auto dl = DialerOpenAi::fromUrl("agent-" + id, upstreamUrl, upstreamApiKey, upstreamModel); dl)
                 {
@@ -1473,7 +1459,8 @@ namespace mynet::agent
          */
         inline void syncBindings(const handler::HandlerOutboundHttp::ClientLoopHooks &hooks,
                                  const CoreKernelBridge &bridge,
-                                 const std::shared_ptr<DialerOpenAi> &fallbackDialer = nullptr)
+                                 const std::shared_ptr<DialerOpenAi> &upstreamDialer = nullptr,
+                                 std::string_view upstreamOutbound = {})
         {
             std::lock_guard<std::mutex> lk(mu_);
             lastHooks_ = hooks;
@@ -1488,9 +1475,12 @@ namespace mynet::agent
                 auto &rt = *it->second;
                 rt.loopHooks = hooks;
                 rt.kernelBridge = bridge;
-                if (rt.dialer == nullptr && fallbackDialer != nullptr)
+                if (!rt.upstreamOutbound.empty() && rt.upstreamOutbound == upstreamOutbound && upstreamDialer != nullptr)
                 {
-                    rt.dialer = fallbackDialer;
+                    rt.dialer = upstreamDialer;
+                    rt.dialer->setDefaultModel(rt.upstreamModel);
+                    rt.dialer->setApiKey(rt.upstreamApiKey);
+                    rt.dialer->setHttpVersion(rt.upstreamHttpVersion);
                 }
                 if (rt.dialer != nullptr)
                 {

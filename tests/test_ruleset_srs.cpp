@@ -126,7 +126,7 @@ TEST(SrsTest, MatcherEvaluation)
 
 TEST(SrsTest, RouterRuleSetIntegration)
 {
-    Router router("direct");
+    Router router;
 
     RuleSetSrs blockRules;
     SrsRule r;

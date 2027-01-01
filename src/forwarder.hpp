@@ -352,6 +352,7 @@ namespace mynet
         sockaddr_in outboundTargetAddr_{};
         bool outboundConnecting_{false};
         bool outboundConnectDeferred_{false};
+        bool connectResultNotified_{false};
         bool proactorManaged_{false};
         std::string proactorSendBuf_{};
         size_t proactorSendOffset_{0};
@@ -579,6 +580,15 @@ namespace mynet
         inline void setOnStateChange(StateChangeCallback cb) noexcept { onStateChange_ = std::move(cb); }
         inline void setOnClose(CloseCallback cb) noexcept { onClose_ = std::move(cb); }
 
+        inline void notifyInboundConnectResult(bool success) noexcept
+        {
+            if (!connectResultNotified_ && inbound_ != nullptr)
+            {
+                connectResultNotified_ = true;
+                inbound_->notifyConnectResult(success);
+            }
+        }
+
         inline void setState(ForwardSessionState newState) noexcept
         {
             if (state_ != newState)
@@ -732,6 +742,11 @@ namespace mynet
 
             // 1. 握手残余数据预冲刷：排空握手期间在用户态缓冲区堆积的早期业务载荷
             size_t preFlushed = flushPrebuffered();
+
+            if (!outboundConnecting_ && !outboundConnectDeferred_)
+            {
+                notifyInboundConnectResult(outbound_ == nullptr || outbound_->outboundStage() != handler::OutboundStage::ERROR);
+            }
 
             // 2. 冲刷已生成的出站与入站协议头/握手报文 (如 SOCKS5 Greeting, Trojan Header, VLESS Header, HTTP CONNECT
             // 等)；若处于 Proactor 延迟异步建连阶段则等待 connect CQE 后再发
@@ -1988,6 +2003,7 @@ namespace mynet
          */
         inline void markOutboundClosed() noexcept
         {
+            notifyInboundConnectResult(false);
             outboundClosed_ = true;
             if (config_.propagateClose && inbound_ != nullptr &&
                 (outbound_ == nullptr || outbound_->requestBytes() == 0))

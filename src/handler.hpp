@@ -71,6 +71,7 @@ namespace mynet
         }
         [[nodiscard]] virtual bool canSplice() const noexcept { return isPassthrough(); }
         using RequestCallback = std::function<void(uint8_t cmd, const Address &target)>;
+        using ConnectResultCallback = std::function<void(bool success)>;
         using DatagramCallback = std::function<void(const sockaddr_in &peer, const Address &target,
                                                     const char *data, size_t n)>;
 
@@ -111,6 +112,7 @@ namespace mynet
         std::optional<Address> targetAddress_{std::nullopt};
         uint8_t command_{0};
         RequestCallback requestCallback_{nullptr};
+        ConnectResultCallback connectResultCallback_{nullptr};
 
         // 业务层高频核心缓冲与队列
         RequestBuffer requestBuffer_{};
@@ -507,6 +509,7 @@ namespace mynet
             targetAddress_.reset();
             command_ = 0;
             requestCallback_ = nullptr;
+            connectResultCallback_ = nullptr;
 
             const auto &connCfg = getConnectionConfig();
             maxRequestBytes_ = connCfg.maxRequestBytes;
@@ -554,6 +557,14 @@ namespace mynet
 
         // ---- 代理业务状态机 ----
         void setOnRequest(RequestCallback cb) noexcept { requestCallback_ = std::move(cb); }
+        virtual void setOnConnectResult(ConnectResultCallback cb) noexcept { connectResultCallback_ = std::move(cb); }
+        virtual void notifyConnectResult(bool success) noexcept
+        {
+            if (connectResultCallback_)
+            {
+                connectResultCallback_(success);
+            }
+        }
         void setOnDatagram(DatagramCallback cb) noexcept
         {
             if (auto *ds = ensureDatagramState(); ds != nullptr)

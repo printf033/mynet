@@ -22,8 +22,18 @@ TEST(Http3Client, ConnectsAndCarriesBidirectionalTunnelData)
 {
     using namespace mynet;
     transport::TransportConfig tlsConfig{};
-    tlsConfig.certFile = std::string(MYNET_TEST_CERT_DIR) + "/ser.crt";
-    tlsConfig.keyFile = std::string(MYNET_TEST_CERT_DIR) + "/ser.key";
+    tlsConfig.tlsConfigured = true;
+    tlsConfig.tls.certFile = std::string(MYNET_TEST_CERT_DIR) + "/ser.crt";
+    tlsConfig.tls.keyFile = std::string(MYNET_TEST_CERT_DIR) + "/ser.key";
+    tlsConfig.tls.minVersion = TLS1_3_VERSION;
+    tlsConfig.tls.maxVersion = TLS1_3_VERSION;
+    tlsConfig.tls.ciphers = "";
+    tlsConfig.tls.tls13CipherSuites = "";
+    tlsConfig.tls.alpnProtocols = "h3";
+    tlsConfig.tls.sessionTimeout = 3600;
+    tlsConfig.tls.enableSessionTickets = true;
+    tlsConfig.tls.numTickets = 2;
+    tlsConfig.tls.sessionIdContext = "test-http3";
     auto contextResult = transport::createSharedServerSslContext(tlsConfig, TlsProtocolType::DatagramQuic);
     ASSERT_TRUE(contextResult);
     std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> tls(*contextResult, SSL_CTX_free);
@@ -65,9 +75,13 @@ TEST(Http3Client, ConnectsAndCarriesBidirectionalTunnelData)
 
     Reactor<AcceptorBase<http3::HandlerInboundHttp3>> reactor;
     std::atomic<bool> serverStarted{false};
+    const auto runtimeConfig = mynet::getMynetConfig();
+    const auto listenResult = reactor.listenUdp("127.0.0.1", 0);
+    ASSERT_TRUE(listenResult.has_value());
     std::thread serverThread(
         [&]
-        { serverStarted.store(reactor.runUdp("127.0.0.1", 0, serverHandler).has_value(), std::memory_order_release); });
+        { serverStarted.store(reactor.serve(runtimeConfig.server, runtimeConfig.reactor).has_value(),
+                               std::memory_order_release); });
 
     uint16_t serverPort = 0;
     for (size_t i = 0; i < 200 && serverPort == 0; ++i)
@@ -93,7 +107,17 @@ TEST(Http3Client, ConnectsAndCarriesBidirectionalTunnelData)
     {
         DialerHttp3 dialer("test", "127.0.0.1", serverPort);
         transport::TransportConfig clientTls{};
-        clientTls.caFile = tlsConfig.certFile;
+        clientTls.tlsConfigured = true;
+        clientTls.tls.caFile = tlsConfig.tls.certFile;
+        clientTls.tls.minVersion = TLS1_3_VERSION;
+        clientTls.tls.maxVersion = TLS1_3_VERSION;
+        clientTls.tls.ciphers = "";
+        clientTls.tls.tls13CipherSuites = "";
+        clientTls.tls.alpnProtocols = "h3";
+        clientTls.tls.sessionTimeout = 3600;
+        clientTls.tls.enableSessionTickets = true;
+        clientTls.tls.numTickets = 2;
+        clientTls.tls.sessionIdContext = "test-http3-client";
         dialer.setTransportConfig(std::move(clientTls));
         auto dial = dialer.dialForwarder(Address::fromDomain("origin.example", 80));
         if (dial)
@@ -169,7 +193,7 @@ TEST(Http3Client, ConnectsAndCarriesBidirectionalTunnelData)
         {
             {
                 auto outbound = std::make_shared<http3::HandlerOutboundHttp3>(
-                    *requestFd, "127.0.0.1", tlsConfig.certFile);
+                    *requestFd, "127.0.0.1", tlsConfig.tls.certFile);
                 http::RequestHead head;
                 head.method = "POST";
                 head.target = "/upload";

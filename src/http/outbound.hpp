@@ -922,7 +922,6 @@ namespace mynet::handler
                                       });
 
             ServerConfig srvCfg = getServerConfig();
-            srvCfg.idleTimeoutSecs = 0;
             if (auto sRes = reactor.serve(srvCfg, getReactorConfig()); !sRes && !state->completed && errOut.empty())
             {
                 errOut = "reactor error: ";

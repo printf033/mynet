@@ -65,6 +65,9 @@ namespace mynet
         bool peerGone_{false};
         uint64_t timerId_{0};
         std::chrono::steady_clock::time_point lastActive_{std::chrono::steady_clock::now()};
+        bool tcpNoDelay_{true};
+        bool tcpQuickAck_{false};
+        int idleTimeoutSecs_{0};
 
         // 写出缓冲与背压监控
         std::deque<std::string> writeQueue_{};
@@ -198,7 +201,7 @@ namespace mynet
 
         inline void applyQuickAck() noexcept
         {
-            if (isTcp() && config().server.tcpQuickAck && fd_ >= 0)
+            if (isTcp() && tcpQuickAck_ && fd_ >= 0)
             {
                 int val = 1;
                 ::setsockopt(fd_, IPPROTO_TCP, TCP_QUICKACK, &val, sizeof(val));
@@ -209,10 +212,21 @@ namespace mynet
         {
             if (isTcp() && fd_ >= 0)
             {
-                int val = 1;
+                int val = tcpNoDelay_ ? 1 : 0;
                 ::setsockopt(fd_, IPPROTO_TCP, TCP_NODELAY, &val, sizeof(val));
             }
         }
+
+    public:
+        inline void setTcpSocketOptions(bool noDelay, bool quickAck, int idleTimeoutSecs = 0) noexcept
+        {
+            tcpNoDelay_ = noDelay;
+            tcpQuickAck_ = quickAck;
+            idleTimeoutSecs_ = idleTimeoutSecs;
+            applyNoDelay();
+            applyQuickAck();
+        }
+        [[nodiscard]] inline int idleTimeoutSecs() const noexcept { return idleTimeoutSecs_; }
     };
 
     inline int Handler::fd() const noexcept

@@ -16,8 +16,18 @@ TEST(Http3Acceptor, DoesNotAttachStreamTransportPipeline)
     mynet::AcceptorHttp3 acceptor;
     mynet::transport::TransportConfig config{};
     config.type = mynet::transport::TransportType::QUIC;
-    config.certFile = std::string(MYNET_TEST_CERT_DIR) + "/ser.crt";
-    config.keyFile = std::string(MYNET_TEST_CERT_DIR) + "/ser.key";
+    config.tlsConfigured = true;
+    config.tls.certFile = std::string(MYNET_TEST_CERT_DIR) + "/ser.crt";
+    config.tls.keyFile = std::string(MYNET_TEST_CERT_DIR) + "/ser.key";
+    config.tls.minVersion = TLS1_3_VERSION;
+    config.tls.maxVersion = TLS1_3_VERSION;
+    config.tls.ciphers = "";
+    config.tls.tls13CipherSuites = "";
+    config.tls.alpnProtocols = "h3";
+    config.tls.sessionTimeout = 3600;
+    config.tls.enableSessionTickets = true;
+    config.tls.numTickets = 2;
+    config.tls.sessionIdContext = "test-http3-acceptor";
     ASSERT_TRUE(acceptor.setTransportConfig(std::move(config)));
 
     auto handler = acceptor.buildConfiguredHandler();

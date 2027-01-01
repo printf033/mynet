@@ -27,7 +27,7 @@ namespace mynet
     /**
      * @brief Standard TLS negotiation settings alias.
      *
-     * 统一收拢至 configHolder.hpp 中的 SecurityConfig，消除重复定义。
+     * 统一收拢至 configHolder.hpp 中的 transport::TlsConfig，消除重复定义。
      */
 
     namespace detail
@@ -70,21 +70,9 @@ namespace mynet
             return protocols;
         }
 
-        /**
-         * @brief 由 security 配置节构造 TLS 协商选项。
-         *
-         * 引擎在调用方未显式传入 TlsOptions 时走这里，使 config.lua 的
-         * security.ciphers / security.alpnProtocols 成为唯一默认真相来源，
-         * 而不是在引擎头文件里另写一份默认值。
-         */
-        [[nodiscard]] inline SecurityConfig tlsOptionsFrom(const SecurityConfig &security)
+        [[nodiscard]] inline bool validTlsOptions(const transport::TlsConfig &options) noexcept
         {
-            return security;
-        }
-
-        [[nodiscard]] inline bool validTlsOptions(const SecurityConfig &options) noexcept
-        {
-            if (!validSecurityConfig(options))
+            if (options.minVersion < 0x0303 || (options.maxVersion != 0 && options.maxVersion < options.minVersion))
             {
                 return false;
             }
@@ -150,20 +138,16 @@ namespace mynet
             return index;
         }
 
-        [[nodiscard]] inline Result<> configureTlsContext(SSL_CTX *ctx, SecurityConfig &options, bool server,
+        [[nodiscard]] inline Result<> configureTlsContext(SSL_CTX *ctx, transport::TlsConfig &options, bool server,
                                                           const std::vector<std::string> *alpnList = nullptr,
                                                           TlsProtocolType proto = TlsProtocolType::StreamTcp) noexcept
         {
             if (proto == TlsProtocolType::DatagramQuic)
             {
-                // RFC 9001: QUIC 强制要求 TLS 1.3
-                if (options.minVersion < 0x0304)
+                // RFC 9001: QUIC 强制要求 TLS 1.3，且 ALPN 必须由 Lua 明确配置为 h3。
+                if (options.minVersion < 0x0304 || options.alpnProtocols != "h3")
                 {
-                    options.minVersion = 0x0304;
-                }
-                if (options.alpnProtocols.empty())
-                {
-                    options.alpnProtocols = "h3";
+                    return std::unexpected(ERR::SSL_CONFIG_FAILED);
                 }
             }
 
@@ -180,7 +164,11 @@ namespace mynet
 
                 // 开启服务端会话缓存与 Session ID 上下文（支持 Session Resumption 会话恢复）
                 SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_SERVER);
-                const std::string_view sidCtx = options.sessionIdContext.empty() ? "mynet" : options.sessionIdContext;
+                const std::string_view sidCtx = options.sessionIdContext;
+                if (sidCtx.empty() || sidCtx.size() > SSL_MAX_SSL_SESSION_ID_LENGTH)
+                {
+                    return std::unexpected(ERR::SSL_CONFIG_FAILED);
+                }
                 SSL_CTX_set_session_id_context(ctx, reinterpret_cast<const unsigned char *>(sidCtx.data()),
                                                static_cast<unsigned int>(sidCtx.size()));
                 if (options.sessionTimeout > 0)
@@ -223,15 +211,21 @@ namespace mynet
                 delete previous;
                 SSL_CTX_set_alpn_select_cb(ctx, selectServerAlpn, ownedAlpnList);
             }
-            // 服务端 CA：配置了就启用双向认证。此时客户端必须出示由该 CA 签发的证书，
-            // 否则握手直接失败——这比"配置了 CA 但只是摆设"安全得多。
-            if (server && !options.caFile.empty())
+            // 每个 TLS 端点的 CA 都必须在自己的 transport.tls.caFile 中明确配置。
+            // 服务端配置 CA 时启用 mTLS；客户端配置 CA 时验证上游证书。
+            if (!options.caFile.empty())
             {
                 if (SSL_CTX_load_verify_locations(ctx, options.caFile.c_str(), nullptr) != 1)
                 {
                     return std::unexpected(ERR::SSL_CA_FAILED);
                 }
-                SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
+                SSL_CTX_set_verify(ctx, server ? (SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT)
+                                               : SSL_VERIFY_PEER,
+                                   nullptr);
+            }
+            else if (!server)
+            {
+                return std::unexpected(ERR::SSL_CA_FAILED);
             }
             return {};
         }
@@ -255,7 +249,7 @@ namespace mynet
          * 支持 TCP Stream TLS 与 QUIC (HTTP/3) Datagram TLS。
          */
         [[nodiscard]] inline Result<SSL_CTX *>
-        createServerContext(const char *crt, const char *key, SecurityConfig &options,
+        createServerContext(const char *crt, const char *key, transport::TlsConfig &options,
                             const std::vector<std::string> *alpnList = nullptr,
                             TlsProtocolType proto = TlsProtocolType::StreamTcp) noexcept
         {
@@ -301,7 +295,7 @@ namespace mynet
         }
 
         [[nodiscard]] inline Result<SSL_CTX *>
-        createServerContext(const char *crt, const char *key, SecurityConfig &options, TlsProtocolType proto) noexcept
+        createServerContext(const char *crt, const char *key, transport::TlsConfig &options, TlsProtocolType proto) noexcept
         {
             return createServerContext(crt, key, options, nullptr, proto);
         }
@@ -394,7 +388,7 @@ namespace mynet
          * @return 成功返回 {}，失败返回 ERR
          */
         [[nodiscard]] Result<> addDomain(std::string_view domain, const char *crt, const char *key,
-                                         SecurityConfig &options)
+                                         transport::TlsConfig &options)
         {
             DomainEntry entry;
             entry.alpnList = detail::splitAlpnList(options.alpnProtocols);
@@ -422,7 +416,7 @@ namespace mynet
          * @brief 在线热重载 / 替换指定域名的证书与私钥（原子性指针替换，不中断服务）
          */
         [[nodiscard]] Result<> reloadDomain(std::string_view domain, const char *crt, const char *key,
-                                            SecurityConfig &options)
+                                            transport::TlsConfig &options)
         {
             return addDomain(domain, crt, key, options);
         }

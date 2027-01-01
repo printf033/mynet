@@ -11,16 +11,15 @@ using namespace mynet;
 using namespace mynet::handler;
 
 // =============================================================================
-// 1. 默认出站与注册表基础测试
+// 1. 内置出站与注册表基础测试
 // =============================================================================
 
-TEST(OutboundManagerTest, DefaultOutbounds)
+TEST(OutboundManagerTest, BuiltinOutbounds)
 {
     DialerManager mgr;
     EXPECT_GE(mgr.size(), 2u);
     EXPECT_TRUE(mgr.has("direct"));
     EXPECT_TRUE(mgr.has("block"));
-    EXPECT_EQ(mgr.defaultTag(), "direct");
 
     auto directOb = mgr.get("direct");
     ASSERT_NE(directOb, nullptr);

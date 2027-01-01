@@ -637,7 +637,7 @@ TEST(CoreTest, ProactorEndToEndOutboundAsyncConnectRecvSend)
     (void)proactor.loop().runAfter(std::chrono::milliseconds(1500), [&]() { proactor.stop(); });
 
     ServerConfig srv{};
-    srv.idleTimeoutSecs = 5;
+    srv.maxConnections = 128;
     ProactorConfig pc{};
     pc.sqEntries = 64;
     pc.cqEntries = 128;

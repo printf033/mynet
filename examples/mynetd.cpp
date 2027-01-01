@@ -19,7 +19,6 @@
 #include "connection.hpp"
 #include "http/inbound.hpp"
 #include "http/outbound.hpp"
-#include "openai/acceptor.hpp"
 #include "socks/socks4_protocol.hpp"
 #include "socks/inbound.hpp"
 #include "socks/socks5_protocol.hpp"
@@ -48,7 +47,7 @@
 namespace
 {
 
-    std::function<void()> g_stopHandler{nullptr};
+    volatile std::sig_atomic_t g_stopRequested{0};
     volatile std::sig_atomic_t g_reloadRequested{0};
 
     void handleSignal(int sig) noexcept
@@ -59,10 +58,7 @@ namespace
         }
         else if (sig == SIGINT || sig == SIGTERM)
         {
-            if (g_stopHandler)
-            {
-                g_stopHandler();
-            }
+            g_stopRequested = 1;
         }
     }
 
@@ -101,51 +97,26 @@ namespace
         mynet::Core<EngineTpl> core(cfg);
 
         using ControllerT = mynet::clash::Controller<mynet::Core<EngineTpl>>;
-        std::shared_ptr<ControllerT> apiController{nullptr};
+        std::vector<std::shared_ptr<ControllerT>> apiControllers;
         std::function<bool()> reloadConfigNow;
         auto registerExternalAcceptors = [&](const mynet::MynetConfig &currentCfg)
         {
-            apiController.reset();
-            core.acceptors().registerAcceptor(
-                std::make_shared<mynet::AcceptorOpenAi>("openai-api", currentCfg.server.host, 4222));
-
-            if (currentCfg.controller.enabled)
+            apiControllers.clear();
+            // Every listener, including the REST controller, must be declared in inbounds.
+            for (const auto &inbound : currentCfg.inbounds)
             {
-                apiController = std::make_shared<ControllerT>(&core, currentCfg.controller);
-                apiController->setReloadHandler([&reloadConfigNow]() { return reloadConfigNow(); });
-                core.acceptors().registerAcceptor(std::make_shared<mynet::clash::AcceptorController<
-                                                   mynet::Core<EngineTpl>>>(apiController, currentCfg.controller.host,
-                                                                            currentCfg.controller.port));
-                if (currentCfg.controller.port != currentCfg.server.port)
-                {
-                    core.acceptors().registerAcceptor(std::make_shared<mynet::clash::AcceptorController<
-                                                       mynet::Core<EngineTpl>>>(apiController, currentCfg.server.host,
-                                                                                currentCfg.server.port));
-                }
-            }
-
-            bool hasMainTcpInbound = false;
-            for (const auto &inbound : core.acceptors().acceptors())
-            {
-                if (inbound == nullptr)
+                if (inbound.protocol != "controller" || inbound.port == 0)
                 {
                     continue;
                 }
-                const bool sameHost = (currentCfg.server.host == "0.0.0.0" || inbound->host() == "0.0.0.0" ||
-                                       inbound->host() == currentCfg.server.host);
-                if (inbound->type() != "controller" && inbound->type() != "datagram" &&
-                    inbound->type() != "udp" && inbound->type() != "tun" && sameHost &&
-                    inbound->port() == currentCfg.server.port)
-                {
-                    hasMainTcpInbound = true;
-                    break;
-                }
-            }
-            if (!hasMainTcpInbound && currentCfg.server.port > 0)
-            {
-                core.acceptors().registerAcceptor(
-                    std::make_shared<mynet::AcceptorMixed>("default-mixed", currentCfg.server.host,
-                                                           currentCfg.server.port));
+                auto controller = std::make_shared<ControllerT>(&core, inbound.password);
+                controller->setReloadHandler([&reloadConfigNow]() { return reloadConfigNow(); });
+                apiControllers.push_back(controller);
+                auto acceptor = std::make_shared<mynet::clash::AcceptorController<mynet::Core<EngineTpl>>>(
+                    controller, inbound.tag, inbound.host, inbound.port);
+                acceptor->setSocketConfig(inbound.backlog, inbound.reuseAddr, inbound.reusePort, inbound.tcpNoDelay,
+                                          inbound.tcpQuickAck, inbound.idleTimeoutSecs);
+                core.acceptors().registerAcceptor(std::move(acceptor));
             }
         };
         reloadConfigNow = [&]() -> bool
@@ -161,7 +132,7 @@ namespace
             registerExternalAcceptors(reloadedCfg);
             if (core.isRunning())
             {
-                if (auto res = core.restartAfterReconfigure(reloadedCfg.server.backlog); !res)
+                if (auto res = core.restartAfterReconfigure(); !res)
                 {
                     LOG_ERROR("Configuration reload failed while restarting listeners: {}",
                               mynet::toString(res.error()));
@@ -181,7 +152,7 @@ namespace
         }
 
         // 启动入站监听与出站管理器
-        if (auto res = core.start(cfg.server.backlog); !res)
+        if (auto res = core.start(); !res)
         {
             LOG_FATAL("Failed to start mynet core engine: {}", mynet::toString(res.error()));
             return 1;
@@ -194,8 +165,7 @@ namespace
             LOG_INFO("  * Inbound [{}] protocol='{}' listening on {}:{} (fd: {})", inbound->tag(), inbound->type(),
                      inbound->host(), inbound->port(), inbound->listenFd());
         }
-        LOG_INFO("Default outbound: '{}', active route rules: {}", core.router().defaultOutbound(),
-                 core.router().rules().size());
+        LOG_INFO("Explicit route rules: {} (unmatched traffic has no outbound)", core.router().rules().size());
 
         // 启动可选的 Throne UDS RPC 服务
         using ThroneServiceT = mynet::throne::ThroneIpcService<mynet::Core<EngineTpl>>;
@@ -209,12 +179,15 @@ namespace
         }
 
         // 运行编译期绑定的 Core 内置 I/O 引擎
-        g_stopHandler = [&core]() { core.quit(); };
-        g_reloadRequested = 0;
         const uint64_t reloadPollTimerId = core.engine().loop().runEvery(
             std::chrono::milliseconds(100),
-            [&reloadConfigNow]()
+            [&core, &reloadConfigNow]()
             {
+                if (g_stopRequested != 0)
+                {
+                    core.quit();
+                    return;
+                }
                 if (g_reloadRequested != 0)
                 {
                     g_reloadRequested = 0;
@@ -228,7 +201,6 @@ namespace
             LOG_ERROR("Server engine error: {}", mynet::toString(runRes.error()));
             exitCode = 1;
         }
-        g_stopHandler = nullptr;
         if (reloadPollTimerId != 0)
         {
             [[maybe_unused]] auto _ = core.engine().loop().cancelTimer(reloadPollTimerId);
@@ -394,16 +366,18 @@ int main(int argc, char *argv[])
                   << "     - Inbounds declared:  " << testCore.acceptors().size() << "\n"
                   << "     - Outbounds declared: " << testCore.dialers().size() << "\n"
                   << "     - Route rules loaded: " << testCore.router().rules().size() << "\n"
-                  << "     - Default outbound:   '" << testCore.router().defaultOutbound() << "'\n"
+                  << "     - Routing policy:     explicit rules only\n"
                   << "     - Splice zero-copy:   " << (cfg.forwarder.enableSplice ? "ENABLED" : "DISABLED") << "\n";
         if (testCore.ebpf() != nullptr)
         {
             std::cout << "     - dae eBPF engine:    ENABLED (iface: " << cfg.ebpf.wanInterface << ")\n";
         }
-        if (cfg.controller.enabled)
+        for (const auto &inbound : cfg.inbounds)
         {
-            std::cout << "     - Control API:        ENABLED (" << cfg.controller.host << ":" << cfg.controller.port
-                      << ")\n";
+            if (inbound.protocol == "controller")
+            {
+                std::cout << "     - Control API:        ENABLED (" << inbound.host << ":" << inbound.port << ")\n";
+            }
         }
         testCore.stop();
         return 0;

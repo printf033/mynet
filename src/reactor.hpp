@@ -417,7 +417,8 @@ namespace mynet
         template <typename... Protocols, typename TupleT, typename HandlerArrayT>
         inline void drainProtocolUdp(Listener &listener, size_t listenerIdx, Handler *externalUdpHandler,
                                      HandlerArrayT &udpHandlers, TupleT &acceptors,
-                                     const std::function<void(Handler &)> &configureHandler)
+                                     const std::function<void(Handler &)> &configureHandler,
+                                     size_t maxPayloadBytes = 65536)
         {
             const int udpFd = listener.fd();
             if (udpFd < 0)
@@ -490,7 +491,7 @@ namespace mynet
                             dgram.sendPackets(batch, view.peer);
                         }
                     }
-                });
+                }, maxPayloadBytes);
         }
     } // namespace detail
 
@@ -1190,133 +1191,6 @@ namespace mynet
             return {};
         }
 
-        // ---- 运行核心服务 (Run Overloads) ----
-
-        [[nodiscard]] Result<> runTcp(const char *ip, int port, const ServerConfig &server,
-                                      const ReactorConfig &reactor)
-        {
-            if constexpr (!kHasTcp)
-            {
-                LOG_ERROR("Reactor::runTcp: this Reactor has no TCP protocols configured");
-                return std::unexpected(ERR::SOCKET_FAILED);
-            }
-            else
-            {
-                if (auto err = listenTcp(ip, port, server.backlog, server.reuseAddr, server.reusePort); !err)
-                {
-                    reset();
-                    return err;
-                }
-                Result<> rc = serve(server, reactor);
-                reset();
-                return rc;
-            }
-        }
-
-        [[nodiscard]] Result<> runTcp(const char *ip, int port)
-        {
-            const MynetConfig cfg = getMynetConfig();
-            return runTcp(ip, port, cfg.server, cfg.reactor);
-        }
-
-        [[nodiscard]] Result<> runTcp()
-        {
-            const MynetConfig cfg = getMynetConfig();
-            return runTcp(cfg.server.host.c_str(), static_cast<int>(cfg.server.port), cfg.server, cfg.reactor);
-        }
-
-        [[nodiscard]] Result<> runUdp(const char *ip, int port, const ServerConfig &server,
-                                      const ReactorConfig &reactor)
-        {
-            if constexpr (!kHasUdp)
-            {
-                LOG_ERROR("Reactor::runUdp: this Reactor has no UDP protocols configured");
-                return std::unexpected(ERR::SOCKET_FAILED);
-            }
-            else
-            {
-                if (auto err = listenUdp(ip, port, server.reuseAddr, server.reusePort); !err)
-                {
-                    reset();
-                    return err;
-                }
-                if (externalUdpHandler_ != nullptr)
-                {
-                    externalUdpHandler_->onConnect(udpFd());
-                }
-                Result<> rc = serve(server, reactor);
-                reset();
-                return rc;
-            }
-        }
-
-        [[nodiscard]] Result<> runUdp(const char *ip, int port)
-        {
-            const MynetConfig cfg = getMynetConfig();
-            return runUdp(ip, port, cfg.server, cfg.reactor);
-        }
-
-        [[nodiscard]] Result<> runUdp()
-        {
-            const MynetConfig cfg = getMynetConfig();
-            return runUdp(cfg.server.host.c_str(), static_cast<int>(cfg.server.port), cfg.server, cfg.reactor);
-        }
-
-        template <typename H>
-        [[nodiscard]] Result<> runUdp(const char *ip, int port, H &handler, const ReactorConfig &reactor)
-        {
-            struct UdpHandlerGuard
-            {
-                Handler *&slot;
-                explicit UdpHandlerGuard(Handler *&s, Handler *h) noexcept : slot(s) { slot = h; }
-                ~UdpHandlerGuard() noexcept
-                {
-                    if (slot != nullptr)
-                    {
-                        slot->notifyExternalClosed();
-                    }
-                    slot = nullptr;
-                }
-            } guard(externalUdpHandler_, &handler);
-            if (!handler.hasLoopScheduler())
-            {
-                handler.setLoopScheduler([this](std::function<void()> task) { loop_.queueInLoop(std::move(task)); },
-                                         [this, &handler]() { flushUdpHandler(handler); },
-                                         [this]() { return loop_.isInLoopThread(); });
-            }
-            if (udpTimerId_ == 0)
-            {
-                udpTimerId_ = loop_.runEvery(std::chrono::milliseconds(10), [this]
-                {
-                    if (externalUdpHandler_ != nullptr)
-                    {
-                        externalUdpHandler_->onTimer();
-                    }
-                    for (auto &udpHandler : udpHandlers_)
-                    {
-                        if (udpHandler != nullptr)
-                        {
-                            udpHandler->onTimer();
-                        }
-                    }
-                });
-            }
-            return runUdp(ip, port, getServerConfig(), reactor);
-        }
-
-        template <typename H>
-        [[nodiscard]] Result<> runUdp(const char *ip, int port, H &handler)
-        {
-            return runUdp(ip, port, handler, getReactorConfig());
-        }
-
-        template <typename H>
-        [[nodiscard]] Result<> runUdp(H &handler)
-        {
-            const MynetConfig cfg = getMynetConfig();
-            return runUdp(cfg.server.host.c_str(), static_cast<int>(cfg.server.port), handler, cfg.reactor);
-        }
-
         [[nodiscard]] Result<> serve(const ServerConfig &server, const ReactorConfig &reactor)
         {
             if (loop_.epollFd() < 0) [[unlikely]]
@@ -1343,12 +1217,8 @@ namespace mynet
                 }
             }
 
-            if (server.idleTimeoutSecs > 0)
-            {
-                idleTimeout_ = std::chrono::seconds(server.idleTimeoutSecs);
-                idleTimerId_ =
-                    loop_.runEvery(std::chrono::milliseconds(reactor.idleSweepIntervalMs), [this] { sweepIdle(); });
-            }
+            idleTimerId_ =
+                loop_.runEvery(std::chrono::milliseconds(reactor.idleSweepIntervalMs), [this] { sweepIdle(); });
 
             return loop_.run();
         }
@@ -1703,7 +1573,7 @@ namespace mynet
 
         inline void sweepIdle()
         {
-            if (idleTimeout_.count() <= 0 || connections_.empty())
+            if (connections_.empty())
             {
                 return;
             }
@@ -1711,7 +1581,8 @@ namespace mynet
             std::vector<Connection *> expired;
             for (const auto &[fd, conn] : connections_)
             {
-                if (conn != nullptr && (now - conn->lastActive()) > idleTimeout_)
+                if (conn != nullptr && conn->idleTimeoutSecs() > 0 &&
+                    (now - conn->lastActive()) > std::chrono::seconds(conn->idleTimeoutSecs()))
                 {
                     expired.push_back(conn);
                 }
@@ -1734,7 +1605,6 @@ namespace mynet
         size_t maxConnections_{getServerConfig().maxConnections};
 
         EventLoop loop_{};
-        std::chrono::seconds idleTimeout_{0};
         uint64_t idleTimerId_{0};
         uint64_t udpTimerId_{0};
     };

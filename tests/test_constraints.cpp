@@ -236,10 +236,16 @@ namespace
     /// 必须把被测类型作为模板参数传进来：非依赖表达式里的约束失败在 GCC 下是硬错误，
     /// 不是替换失败；依赖形式才能让 requires 表达式求值为 false。
     template <typename E>
-    concept CanRunTcp = requires(E &e) { e.runTcp("0.0.0.0", 0); };
+    concept CanServeReactor = requires(E &e, const ServerConfig &server, const ReactorConfig &reactor) {
+        { e.serve(server, reactor) } -> std::same_as<Result<>>;
+    };
 
-    template <typename E, typename H>
-    concept CanRunUdp = requires(E &e, H &h) { e.runUdp("0.0.0.0", 0, h); };
+#if defined(MYNET_ENABLE_URING)
+    template <typename E>
+    concept CanServeProactor = requires(E &e, const ServerConfig &server, const ProactorConfig &proactor) {
+        { e.serve(server, proactor) } -> std::same_as<Result<>>;
+    };
+#endif
 
     template <typename E>
     concept HasLoopParity =
@@ -544,44 +550,23 @@ TEST(Constraints, AcceptorAndDialerPlaceholderZeroOverhead)
     EXPECT_EQ(singleReactor.listenerCount(), 0u);
 }
 
-TEST(Constraints, EveryRunOverloadIsInstantiable)
+TEST(Constraints, CurrentEngineServeInterfacesAreInstantiable)
 {
-    const mynet::MynetConfig saved = mynet::getMynetConfig();
-    mynet::MynetConfig poison = saved;
-    poison.server.host = "256.256.256.256";
-    poison.server.port = 1;
-    mynet::publishMynetConfig(poison);
-
-    mynet::Reactor<mynet::AcceptorBase<mynet::EmptyInbound>> reactor;
-
+    static_assert(CanServeReactor<Reactor<AcceptorBase<EmptyInbound>>>);
 #if defined(MYNET_ENABLE_URING)
-    mynet::Proactor<mynet::AcceptorBase<mynet::EmptyInbound>> proactor;
+    static_assert(CanServeProactor<Proactor<AcceptorBase<EmptyInbound>>>);
 #endif
-
-    [[maybe_unused]] auto r1 = reactor.runTcp("1.2.3.4", 0);
-    [[maybe_unused]] auto r2 = reactor.runTcp();
-    [[maybe_unused]] auto r3 = reactor.runUdp("1.2.3.4", 0);
-    [[maybe_unused]] auto r4 = reactor.runUdp();
-
-#if defined(MYNET_ENABLE_URING)
-    [[maybe_unused]] auto r5 = proactor.runTcp("1.2.3.4", 0);
-    [[maybe_unused]] auto r6 = proactor.runTcp();
-    [[maybe_unused]] auto r7 = proactor.runUdp("1.2.3.4", 0);
-    [[maybe_unused]] auto r8 = proactor.runUdp();
-#endif
-
-    mynet::publishMynetConfig(saved);
     SUCCEED();
 }
 
 TEST(Constraints, ReactorAndProactorLoopParity)
 {
-    static_assert(CanRunTcp<Reactor<AcceptorBase<EmptyInbound>>>);
+    static_assert(CanServeReactor<Reactor<AcceptorBase<EmptyInbound>>>);
     static_assert(HasLoopParity<Reactor<AcceptorBase<EmptyInbound>>>);
     EXPECT_TRUE((HasLoopParity<Reactor<AcceptorBase<EmptyInbound>>>));
 
 #if defined(MYNET_ENABLE_URING)
-    static_assert(CanRunTcp<Proactor<AcceptorBase<EmptyInbound>>>);
+    static_assert(CanServeProactor<Proactor<AcceptorBase<EmptyInbound>>>);
     static_assert(HasLoopParity<Proactor<AcceptorBase<EmptyInbound>>>);
     static_assert(requires(Proactor<AcceptorBase<EmptyInbound>> &p, ForwarderLoopHooks &h, const sockaddr_in &sin,
                            std::function<void(int)> cb) {

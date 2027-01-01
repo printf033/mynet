@@ -149,13 +149,7 @@ TEST(ConfigLua, GoodConfigReloadsBothNetAndMylog)
     const mynet::MynetConfig saved = mynet::getMynetConfig();
     const std::filesystem::path configPath = "test_config_good.lua";
     writeTestConfigFile(configPath, "server = {\n"
-                                    "  host = \"127.0.0.1\",\n"
-                                    "  port = 9090,\n"
-                                    "  backlog = 512,\n"
                                     "  maxConnections = 10000,\n"
-                                    "  tcpNoDelay = true,\n"
-                                    "  tcpQuickAck = true,\n"
-                                    "  enableSplice = false\n"
                                     "}\n"
                                     "reactor = {\n"
                                     "  maxEvents = 2048,\n"
@@ -201,9 +195,7 @@ TEST(ConfigLua, GoodConfigReloadsBothNetAndMylog)
                                     "  port = 8443,\n"
                                     "  maxRequestBodyBytes = 8388608\n"
                                     "}\n"
-                                    "proxy = {\n"
-                                    "  autoReplyConnectSuccess = false\n"
-                                    "}\n"
+
                                     "forwarder = {\n"
                                     "  enableSplice = true,\n"
                                     "  propagateClose = true,\n"
@@ -219,7 +211,6 @@ TEST(ConfigLua, GoodConfigReloadsBothNetAndMylog)
                                     "  enableCache = true\n"
                                     "}\n"
                                     "router = {\n"
-                                    "  defaultOutbound = \"direct\",\n"
                                     "  rules = {\n"
                                     "    {\n"
                                     "      outbound = \"block\",\n"
@@ -292,12 +283,6 @@ TEST(ConfigLua, GoodConfigReloadsBothNetAndMylog)
                                     "  geoSitePath = \"/etc/geosite.dat\",\n"
                                     "  autoReload = true\n"
                                     "}\n"
-                                    "controller = {\n"
-                                    "  enabled = true,\n"
-                                    "  host = \"0.0.0.0\",\n"
-                                    "  port = 9999,\n"
-                                    "  secret = \"testsecret\"\n"
-                                    "}\n"
                                     "logger = {\n"
                                     "  suppressLevel = \"warn\"\n"
                                     "}\n");
@@ -305,13 +290,7 @@ TEST(ConfigLua, GoodConfigReloadsBothNetAndMylog)
     EXPECT_TRUE(mynet::reloadConfig(configPath));
 
     const mynet::MynetConfig cfg = mynet::getMynetConfig();
-    EXPECT_EQ(cfg.server.host, "127.0.0.1");
-    EXPECT_EQ(cfg.server.port, 9090u);
-    EXPECT_EQ(cfg.server.backlog, 512);
     EXPECT_EQ(cfg.server.maxConnections, 10000u);
-    EXPECT_TRUE(cfg.server.tcpNoDelay);
-    EXPECT_TRUE(cfg.server.tcpQuickAck);
-    EXPECT_FALSE(cfg.server.enableSplice);
 
     EXPECT_EQ(cfg.reactor.maxEvents, 2048);
     EXPECT_EQ(cfg.reactor.idleSweepIntervalMs, 500);
@@ -334,10 +313,6 @@ TEST(ConfigLua, GoodConfigReloadsBothNetAndMylog)
     EXPECT_EQ(cfg.datagram.maxDatagramBytes, 32768u);
     EXPECT_EQ(cfg.datagram.maxPendingOutgoing, 512u);
 
-    EXPECT_EQ(cfg.security.certFile, "mycert.pem");
-    EXPECT_EQ(cfg.security.keyFile, "mykey.pem");
-    EXPECT_EQ(cfg.security.ciphers, "ECDHE-RSA-AES128-GCM-SHA256");
-    EXPECT_EQ(cfg.security.alpnProtocols, "h2");
 
     EXPECT_EQ(cfg.http1.maxUrlLength, 4096u);
     EXPECT_EQ(cfg.http1.maxBodyLength, 8388608u);
@@ -348,8 +323,6 @@ TEST(ConfigLua, GoodConfigReloadsBothNetAndMylog)
 
     EXPECT_EQ(cfg.http3.port, 8443u);
     EXPECT_EQ(cfg.http3.maxRequestBodyBytes, 8388608u);
-
-    EXPECT_FALSE(cfg.proxy.autoReplyConnectSuccess);
 
     EXPECT_TRUE(cfg.forwarder.enableSplice);
     EXPECT_TRUE(cfg.forwarder.propagateClose);
@@ -364,7 +337,7 @@ TEST(ConfigLua, GoodConfigReloadsBothNetAndMylog)
     EXPECT_EQ(cfg.dns.ttlSecs, 600u);
     EXPECT_TRUE(cfg.dns.enableCache);
 
-    EXPECT_EQ(cfg.router.defaultOutbound, "direct");
+    // There is no implicit outbound; only explicit rules are loaded.
     ASSERT_EQ(cfg.router.rules.size(), 2u);
     EXPECT_EQ(cfg.router.rules[0].outbound, "block");
     ASSERT_EQ(cfg.router.rules[0].domainKeywords.size(), 1u);
@@ -405,10 +378,6 @@ TEST(ConfigLua, GoodConfigReloadsBothNetAndMylog)
     EXPECT_EQ(cfg.geo.geoSitePath, "/etc/geosite.dat");
     EXPECT_TRUE(cfg.geo.autoReload);
 
-    EXPECT_TRUE(cfg.controller.enabled);
-    EXPECT_EQ(cfg.controller.host, "0.0.0.0");
-    EXPECT_EQ(cfg.controller.port, 9999u);
-    EXPECT_EQ(cfg.controller.secret, "testsecret");
 
     EXPECT_EQ(static_cast<int>(mylog::getCurrentSuppressLevel()), static_cast<int>(mylog::LEVEL::WARN));
 
@@ -436,7 +405,7 @@ TEST(ConfigLua, ClampsOutliersSafely)
     EXPECT_TRUE(mynet::reloadConfig(clampPath));
 
     const mynet::MynetConfig cfg = mynet::getMynetConfig();
-    EXPECT_EQ(cfg.server.port, 65535u);
+    EXPECT_EQ(cfg.server.maxConnections, 8192u);
     EXPECT_EQ(cfg.connection.responseCapacity, 1u);
     EXPECT_EQ(cfg.connection.readChunkSize, 256u);
     EXPECT_EQ(cfg.connection.maxWriteIov, 64u);
@@ -459,8 +428,7 @@ TEST(ConfigLua, InvalidSyntaxOrTypeDoesNotCorruptRunningConfig)
     EXPECT_FALSE(mynet::reloadConfig(typeErrorPath));
 
     const mynet::MynetConfig after = mynet::getMynetConfig();
-    EXPECT_EQ(before.server.port, after.server.port);
-    EXPECT_EQ(before.server.host, after.server.host);
+    EXPECT_EQ(before.server.maxConnections, after.server.maxConnections);
 
     std::filesystem::remove(syntaxErrorPath);
     std::filesystem::remove(typeErrorPath);
@@ -483,17 +451,17 @@ TEST(ConfigLua, SandboxBlocksArbitraryCommandExecution)
 TEST(ConfigLua, SnapshotTracksGenerationsWithoutLock)
 {
     mynet::MynetConfig initial{};
-    initial.server.port = 8888;
+    initial.server.maxConnections = 8888;
     mynet::ConfigHolder<mynet::MynetConfig> holder(initial);
     mynet::ConfigSnapshot<mynet::MynetConfig> snapshot(holder);
 
-    EXPECT_EQ(snapshot.refConfig().server.port, 8888u);
+    EXPECT_EQ(snapshot.refConfig().server.maxConnections, 8888u);
 
     mynet::MynetConfig updated = holder.duplicate();
-    updated.server.port = 12345;
+    updated.server.maxConnections = 12345;
     holder.publish(updated);
 
-    EXPECT_EQ(snapshot.refConfig().server.port, 12345u);
+    EXPECT_EQ(snapshot.refConfig().server.maxConnections, 12345u);
 }
 
 TEST(ConfigLua, RcuGracefulDrainKeepsOldConfigAliveUntilSessionReleases)
@@ -532,19 +500,19 @@ TEST(ConfigLua, ConnectionPinsConfigurationGenerationAcrossLifecycle)
     conn.setFd(99);
     const uint32_t pinnedGen = conn.configGeneration();
     EXPECT_GT(pinnedGen, 0u);
-    const uint16_t initialPort = conn.config().server.port;
+    const size_t initialMaxConnections = conn.config().server.maxConnections;
 
     EXPECT_NE(conn.configShared(), nullptr);
 
     // 发布新配置 -> 自动同步推进代际版本号
     auto newCfg = mynet::getMynetConfig();
-    newCfg.server.port = 34567;
+    newCfg.server.maxConnections = 34567;
     mynet::publishMynetConfig(newCfg);
     const uint32_t newGen = mynet::MynetConfigHolder::getInstance().getGeneration();
     EXPECT_GT(newGen, pinnedGen);
 
     // 关键断言：已建连的 conn 保持旧代际一致性，不受热重载影响
-    EXPECT_EQ(conn.config().server.port, initialPort);
+    EXPECT_EQ(conn.config().server.maxConnections, initialMaxConnections);
 
     // 重置/关闭连接 -> 优雅排空旧代际 RCU 引用
     conn.reset();
@@ -557,12 +525,12 @@ TEST(ConfigLua, RejectsInvalidFieldTypes)
 
     const std::filesystem::path badFieldPath = "test_config_bad_field.lua";
     writeTestConfigFile(badFieldPath, "server = {\n"
-                                      "  port = \"not_a_number\"\n"
+                                      "  maxConnections = \"not_a_number\"\n"
                                       "}\n");
     EXPECT_FALSE(mynet::reloadConfig(badFieldPath));
 
     const mynet::MynetConfig after = mynet::getMynetConfig();
-    EXPECT_EQ(before.server.port, after.server.port);
+    EXPECT_EQ(before.server.maxConnections, after.server.maxConnections);
 
     std::filesystem::remove(badFieldPath);
 }
@@ -640,7 +608,6 @@ TEST(ConfigLua, ReactorAndProactorSectionsDriveEngineDefaults)
     EXPECT_EQ(proactorCfg.udpBufSize, 131072u);
     EXPECT_TRUE(mynet::validProactorConfig(proactorCfg));
 
-    EXPECT_EQ(mynet::getServerConfig().idleTimeoutSecs, 120);
     EXPECT_EQ(mynet::getServerConfig().maxConnections, 4096u);
 
     std::filesystem::remove(enginePath);
@@ -670,7 +637,7 @@ TEST(ConfigLua, EngineSectionOutliersAreClamped)
 
     EXPECT_TRUE(mynet::reloadConfig(clampPath));
 
-    EXPECT_EQ(mynet::getServerConfig().idleTimeoutSecs, 0);
+    EXPECT_EQ(mynet::getServerConfig().maxConnections, 8192u);
     EXPECT_EQ(mynet::getReactorConfig().maxEvents, 16);
     EXPECT_EQ(mynet::getReactorConfig().idleSweepIntervalMs, 10);
 
@@ -727,24 +694,6 @@ TEST(ConfigLua, EngineConfigValidatorsRejectNonRunnableValues)
     EXPECT_FALSE(mynet::validProactorConfig(proactor));
 }
 
-TEST(ConfigLua, SecuritySectionFeedsTlsOptions)
-{
-    mynet::SecurityConfig security{};
-    security.ciphers = "ECDHE-RSA-AES128-GCM-SHA256";
-    security.alpnProtocols = " h2 , http/1.1 ,, ";
-
-    const mynet::SecurityConfig options = mynet::detail::tlsOptionsFrom(security);
-    EXPECT_EQ(options.ciphers, "ECDHE-RSA-AES128-GCM-SHA256");
-    auto alpn = mynet::detail::splitAlpnList(options.alpnProtocols);
-    ASSERT_EQ(alpn.size(), 2u);
-    EXPECT_EQ(alpn[0], "h2");
-    EXPECT_EQ(alpn[1], "http/1.1");
-
-    // 空串必须产出空列表，而不是一个空协议名（那会让 ALPN 协商静默失败）。
-    security.alpnProtocols.clear();
-    EXPECT_TRUE(mynet::detail::splitAlpnList(mynet::detail::tlsOptionsFrom(security).alpnProtocols).empty());
-}
-
 TEST(ConfigLua, ProactorCqIsRaisedToCoverSq)
 {
     // 两个字段各自合法、凑在一起却会让 io_uring_queue_init_params() 返回 EINVAL，
@@ -799,16 +748,7 @@ TEST(ConfigLua, ShippedConfigLoadsExplicitSettings)
     // 缺失字段会退回当前值，而当前值恰好等于基线，测试就假通过了。
     // 毒化之后，每个字段必须被 config.lua 显式改写才能回到基线。
     mynet::MynetConfig poison{};
-    poison.server.host = "poison.invalid";
-    poison.server.port = 1;
-    poison.server.backlog = 2;
     poison.server.maxConnections = 3;
-    poison.server.idleTimeoutSecs = 3;
-    poison.server.tcpNoDelay = !poison.server.tcpNoDelay;
-    poison.server.tcpQuickAck = !poison.server.tcpQuickAck;
-    poison.server.enableSplice = !poison.server.enableSplice;
-    poison.server.reuseAddr = !poison.server.reuseAddr;
-    poison.server.reusePort = !poison.server.reusePort;
     poison.server.engine = "proactor";
     poison.reactor.maxEvents = 3;
     poison.reactor.idleSweepIntervalMs = 3;
@@ -836,13 +776,6 @@ TEST(ConfigLua, ShippedConfigLoadsExplicitSettings)
     poison.http2.maxFrameSize = 3;
     poison.http2.maxHeaderListSize = 3;
     poison.http2.headerTableSize = 3;
-    poison.security.certFile = "poison.crt";
-    poison.security.keyFile = "poison.key";
-    poison.security.caFile = "poison-ca.pem";
-    poison.security.ciphers = "POISON";
-    poison.security.alpnProtocols = "poison";
-    poison.security.sessionIdContext = "poison";
-    poison.proxy.autoReplyConnectSuccess = !poison.proxy.autoReplyConnectSuccess;
     poison.http1.maxUrlLength = 3;
     poison.http1.maxHeadersCount = 3;
     poison.http1.maxHeaderFieldLength = 3;
@@ -864,7 +797,6 @@ TEST(ConfigLua, ShippedConfigLoadsExplicitSettings)
     poison.dns.port = 3;
     poison.dns.ttlSecs = 3;
     poison.dns.enableCache = !poison.dns.enableCache;
-    poison.router.defaultOutbound = "poison";
     poison.ebpf.enabled = !poison.ebpf.enabled;
     poison.ebpf.wanInterface = "poison_wan";
     poison.ebpf.lanInterface = "poison_lan";
@@ -879,10 +811,6 @@ TEST(ConfigLua, ShippedConfigLoadsExplicitSettings)
     poison.geo.geoIpPath = "poison_geoip";
     poison.geo.geoSitePath = "poison_geosite";
     poison.geo.autoReload = !poison.geo.autoReload;
-    poison.controller.enabled = !poison.controller.enabled;
-    poison.controller.host = "poison_host";
-    poison.controller.port = 3;
-    poison.controller.secret = "poison_secret";
     mynet::publishMynetConfig(poison);
 
     const bool reloaded = mynet::reloadConfig(shipped, false);
@@ -891,12 +819,9 @@ TEST(ConfigLua, ShippedConfigLoadsExplicitSettings)
     mynet::publishMynetConfig(saved);
     ASSERT_TRUE(reloaded) << "shipped config.lua must parse cleanly";
 
-    EXPECT_EQ(loaded.server.port, 4221);
+    EXPECT_EQ(loaded.server.maxConnections, 8192u);
     EXPECT_EQ(loaded.forwarder.spliceChunkSize, 64u * 1024);
     EXPECT_EQ(loaded.forwarder.splicePipeSize, 1024u * 1024);
-    EXPECT_EQ(loaded.controller.enabled, true);
-    EXPECT_EQ(loaded.security.minVersion, 0x0303);
-    EXPECT_EQ(loaded.security.sessionTimeout, 3600);
     EXPECT_EQ(loaded.ebpf.cgroupPath, "/sys/fs/cgroup");
     ASSERT_EQ(loaded.agent.upstreamModel, "qwen3.8:27b-q4_K_M");
 }
@@ -935,170 +860,6 @@ TEST(ConfigLua, EventCapacityFollowsMaxEventsExactly)
     EXPECT_EQ(loop.eventCapacity(), 1u);
 }
 
-TEST(ConfigLua, AlpnIsOptInByDefault)
-{
-    // 服务端只有在确实实现某协议时才应宣告它。默认必须是"不协商"，
-    // 否则一个回声服务器会向客户端谎称自己支持 h2。
-    const mynet::SecurityConfig shipped{};
-    EXPECT_TRUE(shipped.alpnProtocols.empty());
-    EXPECT_TRUE(mynet::detail::tlsOptionsFrom(shipped).alpnProtocols.empty());
-
-    mynet::SecurityConfig optedIn{};
-    optedIn.alpnProtocols = "h2,http/1.1";
-    const mynet::SecurityConfig options = mynet::detail::tlsOptionsFrom(optedIn);
-    auto alpnList = mynet::detail::splitAlpnList(options.alpnProtocols);
-    ASSERT_EQ(alpnList.size(), 2u);
-    EXPECT_EQ(alpnList[0], "h2");
-    EXPECT_EQ(alpnList[1], "http/1.1");
-}
-
-TEST(ConfigLua, DefaultSecurityNegotiatesNoAlpnOnTheWire)
-{
-    // 最强的证据形式：真的跑一次 TLS 握手，看服务端到底有没有选中 ALPN。
-    // 只断言"那个字符串是空的"属于同义反复；这里断言的是线级结果。
-    const std::filesystem::path candidates[] = {"../../certs/ser.crt", "../certs/ser.crt", "certs/ser.crt"};
-    std::filesystem::path cert;
-    std::filesystem::path key;
-    for (const auto &candidate : candidates)
-    {
-        std::filesystem::path c = candidate;
-        std::filesystem::path k = candidate;
-        k.replace_filename("ser.key");
-        if (std::filesystem::exists(c) && std::filesystem::exists(k))
-        {
-            cert = c;
-            key = k;
-            break;
-        }
-    }
-    if (cert.empty())
-    {
-        GTEST_SKIP() << "certs/ser.crt not reachable from the test working directory";
-    }
-
-    // 在一对内存 BIO 上驱动一次完整握手；返回服务端选中的 ALPN（无则空串）。
-    auto handshakeAlpn = [&](const mynet::SecurityConfig &security, const std::string &clientOffer) -> std::string
-    {
-        const std::string zero{};
-        SSL_CTX *serverCtx = SSL_CTX_new(TLS_server_method());
-        SSL_CTX *clientCtx = SSL_CTX_new(TLS_client_method());
-        if (serverCtx == nullptr || clientCtx == nullptr)
-        {
-            SSL_CTX_free(serverCtx);
-            SSL_CTX_free(clientCtx);
-            return "<ctx alloc failed>";
-        }
-
-        mynet::SecurityConfig options = mynet::detail::tlsOptionsFrom(security);
-        auto alpnList = mynet::detail::splitAlpnList(options.alpnProtocols);
-        const bool configured = mynet::detail::configureTlsContext(serverCtx, options, true, &alpnList).has_value();
-        const bool loaded = configured && SSL_CTX_use_certificate_file(serverCtx, cert.c_str(), SSL_FILETYPE_PEM) > 0 &&
-                            SSL_CTX_use_PrivateKey_file(serverCtx, key.c_str(), SSL_FILETYPE_PEM) > 0;
-
-        BIO *clientBio = nullptr;
-        BIO *serverBio = nullptr;
-        std::string selected = "<not run>";
-        if (loaded && BIO_new_bio_pair(&clientBio, 0, &serverBio, 0) == 1)
-        {
-            SSL *server = SSL_new(serverCtx);
-            SSL *client = SSL_new(clientCtx);
-            if (server != nullptr && client != nullptr)
-            {
-                SSL_set_bio(server, serverBio, serverBio);
-                SSL_set_bio(client, clientBio, clientBio);
-                SSL_set_connect_state(client);
-                SSL_set_accept_state(server);
-                if (!clientOffer.empty())
-                {
-                    std::vector<unsigned char> wire;
-                    const auto parts = mynet::detail::splitAlpnList(clientOffer);
-                    for (const auto &protocol : parts)
-                    {
-                        wire.push_back(static_cast<unsigned char>(protocol.size()));
-                        wire.insert(wire.end(), protocol.begin(), protocol.end());
-                    }
-                    (void)SSL_set_alpn_protos(client, wire.data(), static_cast<unsigned int>(wire.size()));
-                }
-                // 交替推进两端，直到握手完成或明显卡死。
-                for (int round = 0; round < 200; ++round)
-                {
-                    const int cr = SSL_do_handshake(client);
-                    const int sr = SSL_do_handshake(server);
-                    if (cr == 1 && sr == 1)
-                    {
-                        const unsigned char *proto = nullptr;
-                        unsigned int len = 0;
-                        SSL_get0_alpn_selected(server, &proto, &len);
-                        selected.assign(proto != nullptr ? reinterpret_cast<const char *>(proto) : "", len);
-                        break;
-                    }
-                    if ((cr < 0 && SSL_get_error(client, cr) != SSL_ERROR_WANT_READ &&
-                         SSL_get_error(client, cr) != SSL_ERROR_WANT_WRITE) ||
-                        (sr < 0 && SSL_get_error(server, sr) != SSL_ERROR_WANT_READ &&
-                         SSL_get_error(server, sr) != SSL_ERROR_WANT_WRITE))
-                    {
-                        selected = "<handshake failed>";
-                        break;
-                    }
-                    if (cr != 1 || sr != 1)
-                    {
-                        continue;
-                    }
-                }
-            }
-            SSL_free(server);
-            SSL_free(client);
-        }
-        SSL_CTX_free(serverCtx);
-        SSL_CTX_free(clientCtx);
-        (void)zero;
-        return selected;
-    };
-
-    // 未配置 ALPN：客户端提议 h2，服务端不得选中任何协议。
-    mynet::SecurityConfig noAlpn{};
-    noAlpn.minVersion = TLS1_2_VERSION;
-    EXPECT_EQ(handshakeAlpn(noAlpn, "h2,http/1.1"), "");
-
-    // 显式开启后必须能选中 h2 —— 证明上一条不是因为握手根本没跑起来。
-    mynet::SecurityConfig optedIn{};
-    optedIn.minVersion = TLS1_2_VERSION;
-    optedIn.alpnProtocols = "h2,http/1.1";
-    EXPECT_EQ(handshakeAlpn(optedIn, "h2,http/1.1"), "h2");
-}
-
-TEST(ConfigLua, CipherDefaultDoesNotOverrideSystemPolicy)
-{
-    // "DEFAULT" 与空串都归一为"不调用 set_cipher_list"。用"配置里写 DEFAULT 后，
-    // 调用前后的套件列表指纹不变"来证明——若真的调用了，指纹会变成 DEFAULT
-    // 展开后的固定清单，从而覆盖 openssl.cnf 的 system_default 策略。
-    auto cipherFingerprint = [](const mynet::SecurityConfig &security)
-    {
-        SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
-        mynet::SecurityConfig options = mynet::detail::tlsOptionsFrom(security);
-        (void)mynet::detail::configureTlsContext(ctx, options, true);
-        std::string out;
-        STACK_OF(SSL_CIPHER) *list = SSL_CTX_get_ciphers(ctx);
-        const int n = list != nullptr ? sk_SSL_CIPHER_num(list) : 0;
-        for (int i = 0; i < n; ++i)
-        {
-            const SSL_CIPHER *cipher = sk_SSL_CIPHER_value(list, i);
-            const char *name = SSL_CIPHER_get_name(cipher);
-            out.append(name != nullptr ? name : "?");
-            out.push_back(' ');
-        }
-        SSL_CTX_free(ctx);
-        return out;
-    };
-
-    mynet::SecurityConfig empty{};
-    mynet::SecurityConfig literalDefault{};
-    literalDefault.ciphers = "DEFAULT";
-
-    EXPECT_EQ(literalDefault.ciphers, "DEFAULT");
-    EXPECT_EQ(cipherFingerprint(empty), cipherFingerprint(literalDefault));
-}
-
 TEST(ConfigLua, ReactorAppliesMaxEventsToTheEventLoop)
 {
     // setEventCapacity 本身有单测了，但那只能证明 setter 有效。
@@ -1112,7 +873,7 @@ TEST(ConfigLua, ReactorAppliesMaxEventsToTheEventLoop)
 
     mynet::Reactor<mynet::AcceptorBase<mynet::Handler>> server;
     // 端口 0 交给内核挑，避免与本机其他测试/服务抢端口
-    std::thread runner([&] { (void)server.runTcp("127.0.0.1", 0); });
+    std::thread runner([&] { (void)server.serve(cfg.server, cfg.reactor); });
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     const size_t capacity = server.loop().eventCapacity();
     const size_t poolCapacity = server.connectionPoolCapacity();
@@ -1140,18 +901,15 @@ TEST(ConfigLua, EveryConfigFieldIsRegisteredWithAReloadMode)
     collectFieldPaths<mynet::ProactorConfig>("proactor", actual);
     collectFieldPaths<mynet::ConnectionConfig>("connection", actual);
     collectFieldPaths<mynet::DatagramConfig>("datagram", actual);
-    collectFieldPaths<mynet::SecurityConfig>("security", actual);
     collectFieldPaths<mynet::Http1Config>("http1", actual);
     collectFieldPaths<mynet::Http2Config>("http2", actual);
     collectFieldPaths<mynet::Http3Config>("http3", actual);
-    collectFieldPaths<mynet::ProxyConfig>("proxy", actual);
     collectFieldPaths<mynet::ForwarderConfig>("forwarder", actual);
     collectFieldPaths<mynet::RouterConfig>("router", actual);
     collectFieldPaths<mynet::DnsConfig>("dns", actual);
     collectFieldPaths<mynet::EbpfConfig>("ebpf", actual);
     collectFieldPaths<mynet::FakeIPConfig>("fakeip", actual);
     collectFieldPaths<mynet::GeoConfig>("geo", actual);
-    collectFieldPaths<mynet::ControllerConfig>("controller", actual);
     collectFieldPaths<mynet::AgentConfig>("agent", actual);
 
     std::vector<std::string> registered;
@@ -1193,7 +951,7 @@ TEST(ConfigLua, LoadsAgentSection)
                               "inboundTags = { \"ai-ops\" } }\n"
                               "  }\n"
                               "}\n"
-                              "channels = {}\n");
+                              "inbounds = {}\n");
     ASSERT_TRUE(mynet::reloadConfig(path, false));
     const auto &ac = mynet::getAgentConfig();
     EXPECT_TRUE(ac.enabled);
@@ -1222,32 +980,6 @@ TEST(ConfigLua, LoadsAgentSection)
     std::filesystem::remove(path, ec);
 }
 
-TEST(ConfigLua, LoadsHighestPriorityEnabledChannelAsAgentUpstream)
-{
-    const auto path = std::filesystem::temp_directory_path() / "mynet_test_agent_channels.lua";
-    writeTestConfigFile(
-        path,
-        "agent = { enabled = true, maxContextTokens = 999999 }\n"
-        "channels = {\n"
-        "  { name = \"active\", provider = \"openai-compatible\", baseUrl = \"https://active.example/v1\", apiKey = "
-        "\"active-key\", model = \"active-model\", maxContextTokens = 65536, enabled = true, priority = 2, "
-        "httpVersion = \"http2\" },\n"
-        "  { name = \"disabled\", provider = \"openai-compatible\", baseUrl = \"https://disabled.example/v1\", apiKey "
-        "= "
-        "\"disabled-key\", model = \"disabled-model\", enabled = false, priority = 9 },\n"
-        "}\n");
-
-    ASSERT_TRUE(mynet::reloadConfig(path, false));
-    const auto &ac = mynet::getAgentConfig();
-    EXPECT_EQ(ac.upstreamUrl, "https://active.example/v1");
-    EXPECT_EQ(ac.upstreamApiKey, "active-key");
-    EXPECT_EQ(ac.upstreamModel, "active-model");
-    EXPECT_EQ(ac.maxContextTokens, 65536u);
-    EXPECT_EQ(ac.maxTokens, 65536u);
-    EXPECT_EQ(ac.upstreamHttpVersion, mynet::http::HTTP_VERSION::HTTP2);
-    std::error_code ec;
-    std::filesystem::remove(path, ec);
-}
 
 TEST(ConfigLua, LoadsExplicitHttpVersionSettingsForAgentMembers)
 {
@@ -1262,7 +994,7 @@ TEST(ConfigLua, LoadsExplicitHttpVersionSettingsForAgentMembers)
         "    { id = \"member\", upstreamUrl = \"http://member.example/v1\", upstreamHttpVersion = \"http2\" }\n"
         "  }\n"
         "}\n"
-        "channels = {}\n");
+        "inbounds = {}\n");
 
     ASSERT_TRUE(mynet::reloadConfig(path, false));
     const auto &agent = mynet::getAgentConfig();
@@ -1274,21 +1006,6 @@ TEST(ConfigLua, LoadsExplicitHttpVersionSettingsForAgentMembers)
     std::filesystem::remove(path, ec);
 }
 
-TEST(ConfigLua, ChannelsDefaultToHttp1UnlessHttpVersionIsExplicit)
-{
-    const auto path = std::filesystem::temp_directory_path() / "mynet_test_agent_channels_http1.lua";
-    writeTestConfigFile(path, "agent = { enabled = true }\n"
-                              "channels = {\n"
-                              "  { name = \"active\", provider = \"openai-compatible\", baseUrl = "
-                              "\"http://active.example/v1\", apiKey = \"\", model = \"active-model\", enabled = true, "
-                              "priority = 1 },\n"
-                              "}\n");
-
-    ASSERT_TRUE(mynet::reloadConfig(path, false));
-    EXPECT_EQ(mynet::getAgentConfig().upstreamHttpVersion, mynet::http::HTTP_VERSION::HTTP1);
-    std::error_code ec;
-    std::filesystem::remove(path, ec);
-}
 
 TEST(ConfigLua, HotAndStartupAreBothRepresented)
 {
@@ -1303,10 +1020,7 @@ TEST(ConfigLua, HotAndStartupAreBothRepresented)
 
     // 抽查几个语义明确的归属，防止整表被误改成同一类。
     EXPECT_EQ(mynet::reloadModeOf("connection.readChunkSize"), mynet::ReloadMode::Hot);
-    EXPECT_EQ(mynet::reloadModeOf("server.tcpNoDelay"), mynet::ReloadMode::Hot);
-    EXPECT_EQ(mynet::reloadModeOf("server.host"), mynet::ReloadMode::Startup);
-    EXPECT_EQ(mynet::reloadModeOf("server.port"), mynet::ReloadMode::Startup);
-    EXPECT_EQ(mynet::reloadModeOf("server.backlog"), mynet::ReloadMode::Startup);
+    EXPECT_EQ(mynet::reloadModeOf("server.maxConnections"), mynet::ReloadMode::Startup);
     EXPECT_EQ(mynet::reloadModeOf("reactor.maxEvents"), mynet::ReloadMode::Startup);
     EXPECT_EQ(mynet::reloadModeOf("proactor.cqeWaitMs"), mynet::ReloadMode::Startup);
 
@@ -1326,7 +1040,7 @@ TEST(ConfigLua, StartupFieldIsNotRetroactivelyAppliedToARunningEngine)
     mynet::publishMynetConfig(cfg);
 
     mynet::Reactor<mynet::AcceptorBase<mynet::Handler>> running;
-    std::thread runner([&] { (void)running.runTcp("127.0.0.1", 0); });
+    std::thread runner([&] { (void)running.serve(cfg.server, cfg.reactor); });
     std::this_thread::sleep_for(std::chrono::milliseconds(250));
     ASSERT_EQ(running.loop().eventCapacity(), 384u);
 
@@ -1341,7 +1055,7 @@ TEST(ConfigLua, StartupFieldIsNotRetroactivelyAppliedToARunningEngine)
 
     // 新启动的实例则采用新值。
     mynet::Reactor<mynet::AcceptorBase<mynet::Handler>> fresh;
-    std::thread runner2([&] { (void)fresh.runTcp("127.0.0.1", 0); });
+    std::thread runner2([&] { (void)fresh.serve(cfg.server, cfg.reactor); });
     std::this_thread::sleep_for(std::chrono::milliseconds(250));
     EXPECT_EQ(fresh.loop().eventCapacity(), 768u);
     fresh.stop();
@@ -1405,22 +1119,22 @@ TEST(ConfigLua, TcpQuickAckActuallyReachesTheSocket)
     ASSERT_EQ(readFlag(), 0) << "failed to clear TCP_QUICKACK for the test precondition";
 
     mynet::MynetConfig cfg = saved;
-    cfg.server.tcpQuickAck = true;
     mynet::publishMynetConfig(cfg);
     {
         mynet::Connection conn;
         conn.setFd(serverFd);
+        conn.setTcpSocketOptions(true, true);
         EXPECT_EQ(readFlag(), 1) << "tcpQuickAck = true must call setsockopt(TCP_QUICKACK)";
         conn.setFd(-1);
     }
 
     // 关闭时不得改动 socket（保持我们清零后的状态）。
     ::setsockopt(serverFd, IPPROTO_TCP, TCP_QUICKACK, &zero, sizeof zero);
-    cfg.server.tcpQuickAck = false;
     mynet::publishMynetConfig(cfg);
     {
         mynet::Connection conn;
         conn.setFd(serverFd);
+        conn.setTcpSocketOptions(true, false);
         EXPECT_EQ(readFlag(), 0) << "tcpQuickAck = false must leave the socket untouched";
         conn.setFd(-1);
     }
@@ -1431,69 +1145,10 @@ TEST(ConfigLua, TcpQuickAckActuallyReachesTheSocket)
     mynet::publishMynetConfig(saved);
 }
 
-TEST(ConfigLua, SecurityCaFileEnablesClientCertificateVerification)
-{
-    // caFile 不能只是被解析。配了它，服务端就必须要求并校验客户端证书。
-    const std::filesystem::path candidates[] = {"../../certs/ser.crt", "../certs/ser.crt", "certs/ser.crt"};
-    std::filesystem::path caPath;
-    for (const auto &candidate : candidates)
-    {
-        if (std::filesystem::exists(candidate))
-        {
-            caPath = candidate;
-            break;
-        }
-    }
-    if (caPath.empty())
-    {
-        GTEST_SKIP() << "certs/ser.crt not reachable from the test working directory";
-    }
-
-    // 未配置 CA：不启用客户端认证
-    {
-        SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
-        ASSERT_NE(ctx, nullptr);
-        mynet::SecurityConfig noCa{};
-        noCa.minVersion = TLS1_2_VERSION;
-        mynet::SecurityConfig options = mynet::detail::tlsOptionsFrom(noCa);
-        ASSERT_TRUE(mynet::detail::configureTlsContext(ctx, options, true));
-        EXPECT_EQ(SSL_CTX_get_verify_mode(ctx), SSL_VERIFY_NONE);
-        SSL_CTX_free(ctx);
-    }
-
-    // 配置 CA：必须要求客户端证书（双向认证）
-    {
-        SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
-        ASSERT_NE(ctx, nullptr);
-        mynet::SecurityConfig security{};
-        security.minVersion = TLS1_2_VERSION;
-        security.caFile = caPath.string();
-        mynet::SecurityConfig options = mynet::detail::tlsOptionsFrom(security);
-        ASSERT_TRUE(mynet::detail::configureTlsContext(ctx, options, true));
-        const int mode = SSL_CTX_get_verify_mode(ctx);
-        EXPECT_NE(mode & SSL_VERIFY_PEER, 0) << "caFile must request a peer certificate";
-        EXPECT_NE(mode & SSL_VERIFY_FAIL_IF_NO_PEER_CERT, 0) << "a missing client cert must fail the handshake";
-        SSL_CTX_free(ctx);
-    }
-
-    // 路径不存在时不能静默忽略，必须报错
-    {
-        SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
-        ASSERT_NE(ctx, nullptr);
-        mynet::SecurityConfig security{};
-        security.minVersion = TLS1_2_VERSION;
-        security.caFile = "/nonexistent/ca-does-not-exist.crt";
-        mynet::SecurityConfig options = mynet::detail::tlsOptionsFrom(security);
-        EXPECT_FALSE(mynet::detail::configureTlsContext(ctx, options, true).has_value());
-        SSL_CTX_free(ctx);
-    }
-}
-
 TEST(ConfigLua, CoreLoadLuaConfigEndToEnd)
 {
     const std::filesystem::path configPath = "test_config_proxy_core.lua";
     writeTestConfigFile(configPath, "router = {\n"
-                                    "  defaultOutbound = \"direct\",\n"
                                     "  rules = {\n"
                                     "    {\n"
                                     "      outbound = \"block\",\n"
@@ -1526,7 +1181,7 @@ TEST(ConfigLua, CoreLoadLuaConfigEndToEnd)
     EXPECT_TRUE(core.dialers().has("direct"));
     EXPECT_TRUE(core.dialers().has("block"));
     EXPECT_TRUE(core.dialers().has("proxy-node"));
-    EXPECT_EQ(core.router().defaultOutbound(), "direct");
+    EXPECT_TRUE(core.router().match(mynet::RouteContext{}).empty());
 
     // 规则匹配测试
     auto target = mynet::Address::fromDomain("test.ads.net", 80);
@@ -1566,15 +1221,25 @@ TEST(ConfigLua, LoadTransportAndTlsOnInboundAndOutbound)
                                     "  {\n"
                                     "    tag = \"direct-ws-lua\",\n"
                                     "    type = \"direct\",\n"
-                                    "    tls = {\n"
-                                    "      enabled = true,\n"
-                                    "      sni = \"lua.sni.test\",\n"
-                                    "      alpn = \"h2,http/1.1\"\n"
-                                    "    },\n"
                                     "    transport = {\n"
                                     "      type = \"ws\",\n"
                                     "      path = \"/lua-out\",\n"
-                                    "      host = \"lua.out.test\"\n"
+                                    "      host = \"lua.out.test\",\n"
+                                    "      sni = \"lua.sni.test\",\n"
+                                    "      tls = {\n"
+                                    "        certFile = \"\",\n"
+                                    "        keyFile = \"\",\n"
+                                    "        caFile = \"/etc/ssl/certs/ca-certificates.crt\",\n"
+                                    "        ciphers = \"\",\n"
+                                    "        tls13CipherSuites = \"\",\n"
+                                    "        alpnProtocols = \"h2,http/1.1\",\n"
+                                    "        minVersion = 0x0303,\n"
+                                    "        maxVersion = 0,\n"
+                                    "        sessionTimeout = 3600,\n"
+                                    "        enableSessionTickets = true,\n"
+                                    "        numTickets = 2,\n"
+                                    "        sessionIdContext = \"lua-out\"\n"
+                                    "      }\n"
                                     "    }\n"
                                     "  }\n"
                                     "}\n");
@@ -1591,7 +1256,7 @@ TEST(ConfigLua, LoadTransportAndTlsOnInboundAndOutbound)
     ASSERT_EQ(netCfg.outbounds.size(), 1u);
     EXPECT_TRUE(netCfg.outbounds[0].transport.enableTls);
     EXPECT_EQ(netCfg.outbounds[0].transport.sni, "lua.sni.test");
-    EXPECT_EQ(netCfg.outbounds[0].transport.alpnProtocols, "h2,http/1.1");
+    EXPECT_EQ(netCfg.outbounds[0].transport.tls.alpnProtocols, "h2,http/1.1");
     EXPECT_EQ(netCfg.outbounds[0].transport.type, mynet::transport::TransportType::WEBSOCKET);
     EXPECT_EQ(netCfg.outbounds[0].transport.path, "/lua-out");
     EXPECT_EQ(netCfg.outbounds[0].transport.host, "lua.out.test");

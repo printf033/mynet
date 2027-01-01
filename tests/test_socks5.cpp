@@ -108,32 +108,6 @@ TEST(ProxyAddressTest, IPv6Codec)
 
 // ---- HandlerInboundSocks5 测试 ----
 
-TEST(HandlerSocks5Test, ProxyConfigConstruction)
-{
-    ProxyConfig cfg{};
-    cfg.autoReplyConnectSuccess = false;
-    HandlerInboundSocks5 handler(cfg);
-
-    // 握手
-    feed(handler, std::vector<uint8_t>{0x05, 0x01, 0x00});
-    handler.handle();
-    EXPECT_EQ(handler.stage(), Socks5Stage::REQUEST);
-    [[maybe_unused]] auto _ = handler.takeResponse();
-
-    // CONNECT 请求
-    std::vector<uint8_t> req = {0x05, 0x01, 0x00, 0x01, 1, 2, 3, 4, 0x00, 80};
-    feed(handler, req);
-    handler.handle();
-
-    EXPECT_EQ(handler.stage(), Socks5Stage::STREAMING);
-    // 因为设置了 autoReplyConnectSuccess = false，此时不应自动向客户端回送响应
-    EXPECT_FALSE(handler.hasResponse());
-
-    // 重新应用配置
-    cfg.autoReplyConnectSuccess = true;
-    handler.configure(cfg);
-}
-
 TEST(HandlerSocks5Test, NoAuthConnectIPv4Success)
 {
     HandlerInboundSocks5 handler;

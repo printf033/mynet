@@ -17,9 +17,13 @@ TEST(Http3CustomOutbound, ExchangesRequestAndResponseWithCustomInbound)
     Server serverHandler;
     mynet::Reactor<mynet::AcceptorBase<Server>> reactor;
     std::atomic<bool> serverStarted{false};
+    const auto runtimeConfig = mynet::getMynetConfig();
+    const auto listenResult = reactor.listenUdp("127.0.0.1", 0);
+    ASSERT_TRUE(listenResult.has_value());
     std::thread serverThread(
         [&]
-        { serverStarted.store(reactor.runUdp("127.0.0.1", 0, serverHandler).has_value(), std::memory_order_release); });
+        { serverStarted.store(reactor.serve(runtimeConfig.server, runtimeConfig.reactor).has_value(),
+                               std::memory_order_release); });
 
     uint16_t serverPort = 0;
     for (size_t i = 0; i < 200 && serverPort == 0; ++i)

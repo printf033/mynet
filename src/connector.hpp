@@ -388,6 +388,19 @@ namespace mynet
                 [[maybe_unused]] auto _tos = ::setsockopt(sockFd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
             }
 
+            if (!options_.bindAddress.empty())
+            {
+                sockaddr_in local{};
+                local.sin_family = AF_INET;
+                local.sin_port = htons(0);
+                if (::inet_pton(AF_INET, options_.bindAddress.c_str(), &local.sin_addr) != 1 ||
+                    ::bind(sockFd, reinterpret_cast<const sockaddr *>(&local), sizeof(local)) < 0)
+                {
+                    LOG_WARN("Connector::prepareTcpSocket: bindAddress={} failed: {}", options_.bindAddress,
+                             errnoText(errno));
+                }
+            }
+
             return sockFd;
         }
 

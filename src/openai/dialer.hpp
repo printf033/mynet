@@ -81,11 +81,6 @@ namespace mynet
             {
                 basePath_.pop_back();
             }
-            if (serverPort_ == 443)
-            {
-                transportConfig_.enableTls = true;
-                transportConfig_.sni = serverHost_;
-            }
         }
 
         /**
@@ -113,6 +108,10 @@ namespace mynet
                                                      std::move(defaultModel), std::move(bp), std::move(options));
             transport::TransportConfig tCfg = dl->transportConfig();
             tCfg.enableTls = parsed->https;
+            if (parsed->https && !tCfg.tlsConfigured)
+            {
+                return std::unexpected(ERR::SSL_CONFIG_FAILED);
+            }
             if (parsed->https && tCfg.sni.empty())
             {
                 tCfg.sni = parsed->host;
@@ -140,8 +139,8 @@ namespace mynet
         {
             auto cfg = transportConfig_;
             httpVersion_ = version;
-            cfg.alpnProtocols =
-                version == http::HTTP_VERSION::HTTP2 ? "h2,http/1.1" : withoutHttp2Alpn(cfg.alpnProtocols);
+            cfg.tls.alpnProtocols =
+                version == http::HTTP_VERSION::HTTP2 ? "h2,http/1.1" : withoutHttp2Alpn(cfg.tls.alpnProtocols);
             setTransportConfig(std::move(cfg));
         }
         [[nodiscard]] inline http::HTTP_VERSION httpVersion() const noexcept { return httpVersion_; }
@@ -250,7 +249,7 @@ namespace mynet
                             notify();
                         }
                     },
-                    transportConfig_.caFile);
+                    transportConfig_.tls.caFile);
 
                 handler::HandlerOutboundHttp::runClientHandlerOnEngine(
                     udpFd, peerAddr, std::move(h), state, state->outcome.error,
@@ -358,7 +357,7 @@ namespace mynet
                 transport::TransportConfig attemptTransportConfig = transportConfig_;
                 if (version == http::HTTP_VERSION::HTTP1 && httpVersion_ == http::HTTP_VERSION::HTTP2)
                 {
-                    attemptTransportConfig.alpnProtocols = withoutHttp2Alpn(attemptTransportConfig.alpnProtocols);
+                    attemptTransportConfig.tls.alpnProtocols = withoutHttp2Alpn(attemptTransportConfig.tls.alpnProtocols);
                 }
                 handler::HandlerOutboundHttp::runClientHandlerOnEngine(
                     dialFd, peerAddr, std::move(client), state, state->outcome.error,

@@ -104,7 +104,7 @@ namespace mynet
         Core()
             : acceptorManager_(std::make_shared<AcceptorManager>()),
               dialerManager_(std::make_shared<DialerManager>()),
-              router_(std::make_shared<Router>("direct")),
+              router_(std::make_shared<Router>()),
               forwarder_(std::make_shared<Forwarder>())
         {
         }
@@ -112,7 +112,7 @@ namespace mynet
         explicit Core(ForwarderConfig fwdCfg)
             : acceptorManager_(std::make_shared<AcceptorManager>()),
               dialerManager_(std::make_shared<DialerManager>()),
-              router_(std::make_shared<Router>("direct")),
+              router_(std::make_shared<Router>()),
               forwarder_(std::make_shared<Forwarder>(fwdCfg))
         {
         }
@@ -159,6 +159,20 @@ namespace mynet
             // 装配入站接收器
             for (const auto &inCfg : cfg.inbounds)
             {
+                // Network listeners require an explicit port. Port 0 must never
+                // reach Acceptor::listen(), where it would request an ephemeral port.
+                if (inCfg.port == 0 && inCfg.protocol != "tun")
+                {
+                    LOG_WARN("Core::applyConfig: inbound '{}' has no explicit port; listener disabled", inCfg.tag);
+                    continue;
+                }
+                // 每个入站独立承载监听 socket 和连接选项。
+                // Controller 也由 mynetd 以同一套入站配置注册。
+                // The REST controller is registered by mynetd with its HTTP request handler.
+                if (inCfg.protocol == "controller")
+                {
+                    continue;
+                }
                 std::shared_ptr<Acceptor> acc;
                 if (inCfg.protocol == "socks5")
                 {
@@ -321,7 +335,7 @@ namespace mynet
                     const bool useHttp2 =
                         inCfg.httpVersion == http::HTTP_VERSION::HTTP2 ||
                         (!inCfg.httpVersion.has_value() &&
-                         inCfg.transport.alpnProtocols.find("h2") != std::string::npos);
+                         inCfg.transport.tls.alpnProtocols.find("h2") != std::string::npos);
                     if (useHttp2)
                     {
                         openaiAcc->useHttpInbound<handler::HandlerInboundHttp2<>>();
@@ -381,6 +395,8 @@ namespace mynet
                 }
                 if (acc != nullptr)
                 {
+                    acc->setSocketConfig(inCfg.backlog, inCfg.reuseAddr, inCfg.reusePort, inCfg.tcpNoDelay,
+                                         inCfg.tcpQuickAck, inCfg.idleTimeoutSecs);
                     if (inCfg.protocol == "http3" || inCfg.transport.enableTls ||
                         inCfg.transport.type != transport::TransportType::TCP)
                     {
@@ -409,12 +425,12 @@ namespace mynet
                 else if (outCfg.type == "http")
                 {
                     dl = std::make_shared<DialerHttp>(
-                        outCfg.tag, outCfg.host, outCfg.port, outCfg.username, outCfg.password);
+                        outCfg.tag, outCfg.host, outCfg.port, outCfg.username, outCfg.password, outCfg.dialer);
                 }
                 else if (outCfg.type == "http2")
                 {
                     dl = std::make_shared<DialerHttp2>(
-                        outCfg.tag, outCfg.host, outCfg.port, outCfg.username, outCfg.password);
+                        outCfg.tag, outCfg.host, outCfg.port, outCfg.username, outCfg.password, outCfg.dialer);
                 }
                 else if (outCfg.type == "http3")
                 {
@@ -437,7 +453,7 @@ namespace mynet
                 else if (outCfg.type == "vmess")
                 {
                     dl = std::make_shared<DialerVmess>(
-                        outCfg.tag, outCfg.host, outCfg.port, outCfg.uuid, outCfg.security);
+                        outCfg.tag, outCfg.host, outCfg.port, outCfg.uuid, outCfg.security, outCfg.dialer);
                 }
                 else if (outCfg.type == "hysteria2")
                 {
@@ -509,10 +525,45 @@ namespace mynet
                 }
                 else if (outCfg.type == "openai")
                 {
-                    const std::string basePath =
-                        (!outCfg.transport.path.empty() && outCfg.transport.path != "/") ? outCfg.transport.path : "/v1";
-                    dl = std::make_shared<DialerOpenAi>(outCfg.tag, outCfg.host, outCfg.port, outCfg.password,
-                                                        outCfg.username, basePath, outCfg.dialer);
+                    std::string basePath = outCfg.transport.path;
+                    std::string host = outCfg.host;
+                    uint16_t port = outCfg.port;
+                    transport::TransportConfig transportConfig = outCfg.transport;
+                    if (!outCfg.url.empty())
+                    {
+                        auto parsed = handler::HandlerOutboundHttp::parseUrl(outCfg.url);
+                        if (!parsed)
+                        {
+                            LOG_ERROR("Core::applyConfig: invalid OpenAI outbound URL for '{}'", outCfg.tag);
+                            continue;
+                        }
+                        host = parsed->host;
+                        port = parsed->port;
+                        if (basePath.empty() || basePath == "/")
+                        {
+                            basePath = parsed->path;
+                        }
+                        transportConfig.enableTls = parsed->https;
+                        if (parsed->https && !transportConfig.tlsConfigured)
+                        {
+                            LOG_ERROR("Core::applyConfig: HTTPS outbound '{}' requires an explicit transport.tls configuration",
+                                      outCfg.tag);
+                            continue;
+                        }
+                        if (parsed->https && transportConfig.sni.empty())
+                        {
+                            transportConfig.sni = parsed->host;
+                        }
+                    }
+                    if (basePath.empty() || basePath == "/")
+                    {
+                        basePath = "/v1";
+                    }
+                    auto openAi = std::make_shared<DialerOpenAi>(outCfg.tag, host, port, outCfg.password,
+                                                                  outCfg.defaultModel, basePath, outCfg.dialer);
+                    openAi->setHttpVersion(outCfg.httpVersion);
+                    openAi->setTransportConfig(std::move(transportConfig));
+                    dl = std::move(openAi);
                 }
                 else if (outCfg.type == "urltest")
                 {
@@ -554,11 +605,7 @@ namespace mynet
 
             syncAgentBindingsLocked();
 
-            // 装配策略路由规则
-            if (!cfg.router.defaultOutbound.empty())
-            {
-                router_->setDefaultOutbound(cfg.router.defaultOutbound);
-            }
+            // 装配策略路由规则。未命中规则时始终没有出站。
             for (const auto &r : cfg.router.rules)
             {
                 auto rule = RouteRule::to(r.outbound);
@@ -720,7 +767,7 @@ namespace mynet
             const MynetConfig cfg = mynetConfig();
             if (!isRunning())
             {
-                if (auto res = start(cfg.server.backlog); !res)
+                if (auto res = start(); !res)
                 {
                     return res;
                 }
@@ -873,24 +920,18 @@ namespace mynet
 
         [[nodiscard]] inline bool isRunning() const noexcept { return running_.load(std::memory_order_acquire); }
 
-        inline Result<> start(int backlog = 128)
+        inline Result<> start()
         {
             if (running_.load(std::memory_order_acquire))
             {
                 return {};
             }
 
-            // 1. 拓扑闭包校验 (Fail-Fast: 检查路由默认出站与各规则目标出站是否均已注册)
+            // 1. 拓扑闭包校验 (Fail-Fast: 检查各显式规则目标出站是否均已注册)
             auto isKnownOutbound = [this](std::string_view tag) -> bool
             { return dialerManager_ != nullptr && dialerManager_->has(tag); };
             if (router_ != nullptr && dialerManager_ != nullptr)
             {
-                if (!router_->defaultOutbound().empty() && !isKnownOutbound(router_->defaultOutbound()))
-                {
-                    LOG_ERROR("Core start failed: default outbound '{}' not registered in DialerManager",
-                              router_->defaultOutbound());
-                    return std::unexpected(ERR::CONNECT_FAILED);
-                }
                 for (const auto &rule : router_->rules())
                 {
                     if (!rule.outboundTag.empty() && !isKnownOutbound(rule.outboundTag))
@@ -919,7 +960,7 @@ namespace mynet
             // 3. 入站系统批量监听 (监听套接字绑定与非阻塞开始就绪)
             if (acceptorManager_ != nullptr)
             {
-                auto inRes = acceptorManager_->startAll(backlog);
+                auto inRes = acceptorManager_->startAll();
                 if (!inRes)
                 {
                     // 回滚已启动的出站
@@ -989,10 +1030,10 @@ namespace mynet
             }
         }
 
-        [[nodiscard]] inline Result<> restartAfterReconfigure(int backlog = 128)
+        [[nodiscard]] inline Result<> restartAfterReconfigure()
         {
             running_.store(false, std::memory_order_release);
-            if (auto res = start(backlog); !res)
+            if (auto res = start(); !res)
             {
                 if (acceptorManager_ != nullptr)
                 {
@@ -1265,6 +1306,7 @@ namespace mynet
             if (outboundTag == "block")
             {
                 result.status = CoreDispatchStatus::BLOCKED;
+                inbound.notifyConnectResult(false);
                 inbound.setCloseAfterResponse(true);
                 return result;
             }
@@ -1275,6 +1317,7 @@ namespace mynet
             if (!dialRes)
             {
                 result.status = CoreDispatchStatus::DIAL_FAILED;
+                inbound.notifyConnectResult(false);
                 inbound.setCloseAfterResponse(true);
                 return result;
             }
@@ -1287,6 +1330,7 @@ namespace mynet
                     ::close(dialRes->fd);
                 }
                 result.status = CoreDispatchStatus::BLOCKED;
+                inbound.notifyConnectResult(false);
                 inbound.setCloseAfterResponse(true);
                 return result;
             }
@@ -1491,6 +1535,7 @@ namespace mynet
                                 }
                                 const int clientFd = accRes->first;
                                 const sockaddr_in clientAddr = accRes->second;
+                                acc->configureAcceptedSocket(clientFd);
                                 Connection *conn = nullptr;
                                 if (acc->acceptConnection(clientFd, conn) != HandshakeStatus::SUCCESS ||
                                     conn == nullptr)
@@ -1499,6 +1544,7 @@ namespace mynet
                                     continue;
                                 }
 
+                                conn->setTcpSocketOptions(acc->tcpNoDelay(), acc->tcpQuickAck(), acc->idleTimeoutSecs());
                                 conn->setFd(clientFd);
                                 conn->setPeerAddr(clientAddr);
                                 conn->setTransport(TransportType::TCP);
@@ -1650,10 +1696,6 @@ namespace mynet
                         }
                         chosenTag = router_->match(ctx);
                     }
-                    else
-                    {
-                        chosenTag = "direct";
-                    }
                 }
 
                 if (chosenTag == "block")
@@ -1663,26 +1705,10 @@ namespace mynet
                     return false;
                 }
 
-                if (chosenTag.empty() || chosenTag == "direct")
+                if (chosenTag.empty())
                 {
-                    auto directDl = (dialerManager_ != nullptr) ? dialerManager_->get("direct") : nullptr;
-                    DialerDirect fallbackDirect("agent-direct");
-                    auto res = directDl != nullptr
-                                   ? ((target.type == AddressType::IPV4 && target.ipv4_.s_addr != 0)
-                                          ? directDl->dialTcp(*target.toSockAddrIn())
-                                          : directDl->dialTcp(target.host, target.port))
-                                   : ((target.type == AddressType::IPV4 && target.ipv4_.s_addr != 0)
-                                          ? fallbackDirect.dialTcp(*target.toSockAddrIn())
-                                          : fallbackDirect.dialTcp(target.host, target.port));
-                    if (!res)
-                    {
-                        errOut = "cannot connect to " + target.toString();
-                        return false;
-                    }
-                    outRes.fd = res->fd;
-                    outRes.peerAddr = res->peerAddr;
-                    outRes.outboundTag = "direct";
-                    return true;
+                    errOut = "no outbound route matched inbound '" + std::string(inboundTag) + "'";
+                    return false;
                 }
 
                 if (dialerManager_ == nullptr || !dialerManager_->has(chosenTag))
@@ -1772,22 +1798,20 @@ namespace mynet
                 }
             };
 
-            std::shared_ptr<DialerOpenAi> fallbackDialer;
-            if (dialerManager_ != nullptr)
+            std::shared_ptr<DialerOpenAi> upstreamDialer;
+            const auto agentCfg = mynetConfig_->agent;
+            if (dialerManager_ != nullptr && !agentCfg.upstreamOutbound.empty())
             {
-                for (const auto &dl : dialerManager_->dialers())
+                auto configured = dialerManager_->get(agentCfg.upstreamOutbound);
+                upstreamDialer = std::dynamic_pointer_cast<DialerOpenAi>(configured);
+                if (upstreamDialer != nullptr)
                 {
-                    if (auto *oai = dynamic_cast<DialerOpenAi *>(dl.get()))
-                    {
-                        oai->setLoopHooks(hooks);
-                        if (fallbackDialer == nullptr)
-                        {
-                            fallbackDialer = std::static_pointer_cast<DialerOpenAi>(dl);
-                        }
-                    }
+                    upstreamDialer->setDefaultModel(agentCfg.upstreamModel);
+                    upstreamDialer->setApiKey(agentCfg.upstreamApiKey);
+                    upstreamDialer->setHttpVersion(agentCfg.upstreamHttpVersion);
                 }
             }
-            agentGroup_->syncBindings(hooks, bridge, fallbackDialer);
+            agentGroup_->syncBindings(hooks, bridge, upstreamDialer, agentCfg.upstreamOutbound);
         }
     };
 

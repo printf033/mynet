@@ -171,7 +171,7 @@ namespace mynet::tls
          * @brief 根据证书路径与安全配置创建服务端 TLS 传输实例
          */
         [[nodiscard]] static Result<std::unique_ptr<TlsTransport>> createServer(const char *crt, const char *key,
-                                                                                SecurityConfig options)
+                                                                                transport::TlsConfig options)
         {
             auto alpnList = mynet::detail::splitAlpnList(options.alpnProtocols);
             auto ctxRes = mynet::detail::createServerContext(crt, key, options, alpnList.empty() ? nullptr : &alpnList,
@@ -191,7 +191,7 @@ namespace mynet::tls
         /**
          * @brief 创建客户端 TLS 传输实例（默认跳过或按 CA 验证证书，支持 SNI 与 ALPN）
          */
-        [[nodiscard]] static Result<std::unique_ptr<TlsTransport>> createClient(std::string sni, SecurityConfig options)
+        [[nodiscard]] static Result<std::unique_ptr<TlsTransport>> createClient(std::string sni, transport::TlsConfig options)
         {
             SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
             if (ctx == nullptr)

@@ -350,16 +350,16 @@ TEST(OpenAiDialer, Http2OptionControlsAlpnAndCanBeDisabled)
     auto dialer = DialerOpenAi::fromUrl("test", "https://api.example:8443/v1");
     ASSERT_TRUE(dialer.has_value());
     auto config = (*dialer)->transportConfig();
-    config.alpnProtocols = "h2, http/1.1, acme-tls/1";
+    config.tls.alpnProtocols = "h2, http/1.1, acme-tls/1";
     (*dialer)->setTransportConfig(std::move(config));
 
     (*dialer)->setHttpVersion(http::HTTP_VERSION::HTTP1);
     EXPECT_EQ((*dialer)->httpVersion(), http::HTTP_VERSION::HTTP1);
-    EXPECT_EQ((*dialer)->transportConfig().alpnProtocols, "http/1.1,acme-tls/1");
+    EXPECT_EQ((*dialer)->transportConfig().tls.alpnProtocols, "http/1.1,acme-tls/1");
 
     (*dialer)->setHttpVersion(http::HTTP_VERSION::HTTP2);
     EXPECT_EQ((*dialer)->httpVersion(), http::HTTP_VERSION::HTTP2);
-    EXPECT_EQ((*dialer)->transportConfig().alpnProtocols, "h2,http/1.1");
+    EXPECT_EQ((*dialer)->transportConfig().tls.alpnProtocols, "h2,http/1.1");
 }
 
 static_assert(std::same_as<HandlerInboundHttp2<>, HandlerInboundHttp2<Handler>>);

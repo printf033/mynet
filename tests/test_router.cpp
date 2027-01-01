@@ -91,7 +91,7 @@ TEST(RouterTest, PortRangeMatching)
 
 TEST(RouterTest, DomainRules)
 {
-    Router router("direct");
+    Router router;
 
     // 精确域名 -> direct
     router.addRule(RouteRule::to("direct").domain("example.com"));
@@ -109,7 +109,7 @@ TEST(RouterTest, DomainRules)
     // "sub.example.com" 不精确匹配 example.com，且无后缀规则，回落 default
     RouteContext ctxSub;
     ctxSub.target = Address::fromDomain("sub.example.com", 80);
-    EXPECT_EQ(router.match(ctxSub), "direct");
+    EXPECT_TRUE(router.match(ctxSub).empty());
 
     // "google.com" 与 "mail.google.com" 命中后缀规则 -> proxy
     RouteContext ctxGoogle;
@@ -123,7 +123,7 @@ TEST(RouterTest, DomainRules)
     // "mygoogle.com" 不是 ".google.com" 子域，不应命中后缀规则
     RouteContext ctxMyGoogle;
     ctxMyGoogle.target = Address::fromDomain("mygoogle.com", 443);
-    EXPECT_EQ(router.match(ctxMyGoogle), "direct");
+    EXPECT_TRUE(router.match(ctxMyGoogle).empty());
 
     // 关键字匹配
     RouteContext ctxAd;
@@ -142,7 +142,7 @@ TEST(RouterTest, DomainRules)
 
 TEST(RouterTest, SniffingAssistedRoute)
 {
-    Router router("direct");
+    Router router;
 
     // 针对 Netflix 走代理
     router.addRule(RouteRule::to("proxy_netflix").domainSuffix("netflix.com"));
@@ -176,7 +176,7 @@ TEST(RouterTest, SniffingAssistedRoute)
 
 TEST(RouterTest, CombinedAndInboundFilters)
 {
-    Router router("default_out");
+    Router router;
 
     // 仅针对 "tproxy-in" 入站且端口为 53 的 DNS 查询走 dns_out
     router.addRule(RouteRule::to("dns_out").fromInbound("tproxy-in").forNetwork(NetworkType::UDP).port(53));
@@ -196,7 +196,7 @@ TEST(RouterTest, CombinedAndInboundFilters)
     ctxSocksDns.inboundTag = "socks-in";
     ctxSocksDns.network = NetworkType::UDP;
     ctxSocksDns.target.port = 53;
-    EXPECT_EQ(router.match(ctxSocksDns), "default_out");
+    EXPECT_TRUE(router.match(ctxSocksDns).empty());
 
     // 规则 2 命中 (私有 IP 直连)
     RouteContext ctxLan;
@@ -212,7 +212,7 @@ TEST(RouterTest, CombinedAndInboundFilters)
 
 TEST(RouterTest, HitCounterAndPriority)
 {
-    Router router("fallback");
+    Router router;
 
     // 先添加的规则具有更高优先级
     router.addRule(RouteRule::to("first_rule").domainSuffix("example.com"));
@@ -240,7 +240,7 @@ TEST(RouterTest, HitCounterAndPriority)
 
 TEST(RouterTest, ShouldSniffInference)
 {
-    Router router("direct");
+    Router router;
 
     // 1. 无规则时，无需嗅探
     EXPECT_FALSE(router.shouldSniff());
@@ -260,7 +260,7 @@ TEST(RouterTest, ShouldSniffInference)
 
 TEST(RouterTest, MustRuleLocking)
 {
-    Router router("direct");
+    Router router;
 
     // 规则 1: 针对 DNS 服务器 223.5.5.5:53 强制锁定为 direct (must = true)
     router.addRule(RouteRule::to("direct").cidr("223.5.5.5/32").port(53).setMust(true));

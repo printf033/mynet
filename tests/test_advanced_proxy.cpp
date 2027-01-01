@@ -146,7 +146,6 @@ TEST(AdvancedProxyTest, CoreApplyConfigWithAdvancedProtocolsAndGeoRules)
     cfg.outbounds.push_back(outUrlTest);
 
     // 路由分流规则 (含 GeoIP 与 GeoSite)
-    cfg.router.defaultOutbound = "auto-fast";
 
     RouteRuleConfig ruleGeo{};
     ruleGeo.outbound = "direct";
@@ -165,7 +164,7 @@ TEST(AdvancedProxyTest, CoreApplyConfigWithAdvancedProtocolsAndGeoRules)
     EXPECT_TRUE(core.dialers().has("vless-out"));
     EXPECT_TRUE(core.dialers().has("auto-fast"));
     EXPECT_EQ(core.router().rules().size(), 2u);
-    EXPECT_EQ(core.router().defaultOutbound(), "auto-fast");
+    EXPECT_TRUE(core.router().match(mynet::RouteContext{}).empty());
 
     // 探测当前运行环境（容器/无 CAP_NET_ADMIN 权限）是否允许创建 TUN 设备
     int probeFd = ::open("/dev/net/tun", O_RDWR | O_NONBLOCK | O_CLOEXEC);

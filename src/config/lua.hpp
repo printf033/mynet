@@ -12,6 +12,7 @@
 #include "config/log.hpp"
 #include "configHolder.hpp"
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <filesystem>
 #include <format>
@@ -180,10 +181,10 @@ namespace mynet
             std::vector<std::string> missingSections;
             for (const ConfigFieldReload &entry : kConfigReloadMap)
             {
-                if (entry.path == "agent.upstreamUrl" || entry.path == "agent.upstreamApiKey" ||
+                if (entry.path == "agent.upstreamOutbound" || entry.path == "agent.upstreamUrl" ||
+                    entry.path == "agent.upstreamApiKey" ||
                     entry.path == "agent.upstreamModel" || entry.path == "agent.upstreamHttpVersion" ||
-                    entry.path == "agent.outbound" ||
-                    entry.path == "agent.toolOutbound")
+                    entry.path == "agent.outbound" || entry.path == "agent.toolOutbound")
                 {
                     continue;
                 }
@@ -215,7 +216,7 @@ namespace mynet
                 lua_pop(L, 1);
             }
 
-            for (const char *name : {"channels", "inbounds", "outbounds"})
+            for (const char *name : {"inbounds", "outbounds"})
             {
                 lua_getglobal(L, name);
                 if (!lua_istable(L, -1))
@@ -283,66 +284,12 @@ namespace mynet
         {
             bool valid = true;
             lua_Integer num = 0;
-            bool flag = false;
             std::string text;
-
-            if (readStringField(L, idx, "host", text, valid))
-            {
-                cfg.host = std::move(text);
-            }
-
-            if (readNumberField(L, idx, "port", num, valid))
-            {
-                const lua_Integer v = clampValue<lua_Integer>(num, 1, 65535);
-                if (v != num)
-                {
-                    printError("server.port clamped to range [1, 65535]");
-                }
-                cfg.port = static_cast<uint16_t>(v);
-            }
-
-            if (readNumberField(L, idx, "backlog", num, valid))
-            {
-                const lua_Integer v = clampValue<lua_Integer>(num, 1, 65535);
-                cfg.backlog = static_cast<int>(v);
-            }
 
             if (readNumberField(L, idx, "maxConnections", num, valid))
             {
                 const lua_Integer v = clampValue<lua_Integer>(num, 1, 1'000'000);
                 cfg.maxConnections = static_cast<size_t>(v);
-            }
-
-            if (readNumberField(L, idx, "idleTimeoutSecs", num, valid) ||
-                readNumberField(L, idx, "idleTimeout", num, valid))
-            {
-                const lua_Integer v = clampValue<lua_Integer>(num, 0, 86'400);
-                cfg.idleTimeoutSecs = static_cast<int>(v);
-            }
-
-            if (readBoolField(L, idx, "tcpNoDelay", flag, valid))
-            {
-                cfg.tcpNoDelay = flag;
-            }
-
-            if (readBoolField(L, idx, "tcpQuickAck", flag, valid))
-            {
-                cfg.tcpQuickAck = flag;
-            }
-
-            if (readBoolField(L, idx, "enableSplice", flag, valid))
-            {
-                cfg.enableSplice = flag;
-            }
-
-            if (readBoolField(L, idx, "reuseAddr", flag, valid))
-            {
-                cfg.reuseAddr = flag;
-            }
-
-            if (readBoolField(L, idx, "reusePort", flag, valid))
-            {
-                cfg.reusePort = flag;
             }
 
             if (readStringField(L, idx, "engine", text, valid))
@@ -540,76 +487,6 @@ namespace mynet
             return valid;
         }
 
-        inline bool loadSecuritySection(lua_State *L, int idx, SecurityConfig &cfg)
-        {
-            bool valid = true;
-            std::string text;
-            lua_Integer num = 0;
-            bool flag = false;
-
-            if (readStringField(L, idx, "certFile", text, valid))
-            {
-                cfg.certFile = std::move(text);
-            }
-
-            if (readStringField(L, idx, "keyFile", text, valid))
-            {
-                cfg.keyFile = std::move(text);
-            }
-
-            if (readStringField(L, idx, "caFile", text, valid))
-            {
-                cfg.caFile = std::move(text);
-            }
-
-            if (readStringField(L, idx, "ciphers", text, valid))
-            {
-                cfg.ciphers = std::move(text);
-            }
-
-            if (readStringField(L, idx, "tls13CipherSuites", text, valid))
-            {
-                cfg.tls13CipherSuites = std::move(text);
-            }
-
-            if (readStringField(L, idx, "alpnProtocols", text, valid))
-            {
-                cfg.alpnProtocols = std::move(text);
-            }
-
-            if (readNumberField(L, idx, "minVersion", num, valid))
-            {
-                cfg.minVersion = static_cast<int>(num);
-            }
-
-            if (readNumberField(L, idx, "maxVersion", num, valid))
-            {
-                cfg.maxVersion = static_cast<int>(num);
-            }
-
-            if (readNumberField(L, idx, "sessionTimeout", num, valid))
-            {
-                cfg.sessionTimeout = static_cast<long>(num);
-            }
-
-            if (readBoolField(L, idx, "enableSessionTickets", flag, valid))
-            {
-                cfg.enableSessionTickets = flag;
-            }
-
-            if (readNumberField(L, idx, "numTickets", num, valid))
-            {
-                cfg.numTickets = static_cast<size_t>(num);
-            }
-
-            if (readStringField(L, idx, "sessionIdContext", text, valid))
-            {
-                cfg.sessionIdContext = std::move(text);
-            }
-
-            return valid;
-        }
-
         inline bool loadHttp1Section(lua_State *L, int idx, Http1Config &cfg)
         {
             bool valid = true;
@@ -730,19 +607,6 @@ namespace mynet
             return valid;
         }
 
-        inline bool loadProxySection(lua_State *L, int idx, ProxyConfig &cfg)
-        {
-            bool valid = true;
-            bool flag = false;
-
-            if (readBoolField(L, idx, "autoReplyConnectSuccess", flag, valid))
-            {
-                cfg.autoReplyConnectSuccess = flag;
-            }
-
-            return valid;
-        }
-
         inline bool loadForwarderSection(lua_State *L, int idx, ForwarderConfig &cfg)
         {
             bool valid = true;
@@ -834,13 +698,6 @@ namespace mynet
         inline bool loadRouterSection(lua_State *L, int idx, RouterConfig &cfg)
         {
             bool valid = true;
-            std::string defOut;
-            if (readStringField(L, idx, "defaultOutbound", defOut, valid) ||
-                readStringField(L, idx, "default", defOut, valid))
-            {
-                cfg.defaultOutbound = std::move(defOut);
-            }
-
             lua_getfield(L, idx, "rules");
             if (lua_istable(L, -1))
             {
@@ -910,133 +767,93 @@ namespace mynet
             auto applyType = [&](std::string_view trType)
             {
                 if (trType == "ws" || trType == "websocket")
-                {
                     cfg.type = transport::TransportType::WEBSOCKET;
-                }
                 else if (trType == "grpc")
-                {
                     cfg.type = transport::TransportType::GRPC;
-                }
                 else if (trType == "tls")
                 {
                     cfg.type = transport::TransportType::TLS;
                     cfg.enableTls = true;
                 }
                 else if (trType == "tcp")
-                {
                     cfg.type = transport::TransportType::TCP;
-                }
             };
-
-            if (readBoolField(L, itemIdx, "enableTls", flag, valid))
-            {
-                cfg.enableTls = flag;
-            }
-            if (readStringField(L, itemIdx, "certFile", s, valid))
-            {
-                cfg.certFile = std::move(s);
-            }
-            if (readStringField(L, itemIdx, "keyFile", s, valid))
-            {
-                cfg.keyFile = std::move(s);
-            }
-            if (readStringField(L, itemIdx, "caFile", s, valid))
-            {
-                cfg.caFile = std::move(s);
-            }
-            if (readStringField(L, itemIdx, "sni", s, valid))
-            {
-                cfg.sni = std::move(s);
-            }
-            if (readStringField(L, itemIdx, "alpnProtocols", s, valid) || readStringField(L, itemIdx, "alpn", s, valid))
-            {
-                cfg.alpnProtocols = std::move(s);
-            }
-
-            lua_getfield(L, itemIdx, "tls");
-            if (lua_istable(L, -1))
-            {
-                const int tlsIdx = lua_gettop(L);
-                if (readBoolField(L, tlsIdx, "enabled", flag, valid))
-                {
-                    cfg.enableTls = flag;
-                }
-                if (readStringField(L, tlsIdx, "certFile", s, valid))
-                {
-                    cfg.certFile = std::move(s);
-                }
-                if (readStringField(L, tlsIdx, "keyFile", s, valid))
-                {
-                    cfg.keyFile = std::move(s);
-                }
-                if (readStringField(L, tlsIdx, "caFile", s, valid))
-                {
-                    cfg.caFile = std::move(s);
-                }
-                if (readStringField(L, tlsIdx, "sni", s, valid) || readStringField(L, tlsIdx, "serverName", s, valid))
-                {
-                    cfg.sni = std::move(s);
-                }
-                if (readStringField(L, tlsIdx, "alpn", s, valid) ||
-                    readStringField(L, tlsIdx, "alpnProtocols", s, valid))
-                {
-                    cfg.alpnProtocols = std::move(s);
-                }
-            }
-            else if (lua_isboolean(L, -1))
-            {
-                cfg.enableTls = lua_toboolean(L, -1) != 0;
-            }
-            lua_pop(L, 1);
 
             lua_getfield(L, itemIdx, "transport");
             if (lua_istable(L, -1))
             {
                 const int trIdx = lua_gettop(L);
                 if (readStringField(L, trIdx, "type", s, valid))
-                {
                     applyType(s);
-                }
                 if (readStringField(L, trIdx, "path", s, valid))
-                {
                     cfg.path = std::move(s);
-                }
                 if (readStringField(L, trIdx, "host", s, valid))
-                {
                     cfg.host = std::move(s);
-                }
                 if (readStringField(L, trIdx, "serviceName", s, valid))
-                {
                     cfg.serviceName = std::move(s);
-                }
                 if (readNumberField(L, trIdx, "maxEarlyData", num, valid) && num >= 0)
-                {
                     cfg.maxEarlyData = static_cast<uint32_t>(num);
-                }
                 if (readStringField(L, trIdx, "earlyDataHeaderName", s, valid))
-                {
                     cfg.earlyDataHeaderName = std::move(s);
-                }
                 if (readBoolField(L, trIdx, "enableTls", flag, valid))
-                {
                     cfg.enableTls = flag;
-                }
                 if (readStringField(L, trIdx, "sni", s, valid))
-                {
                     cfg.sni = std::move(s);
-                }
-                if (readStringField(L, trIdx, "certFile", s, valid))
+                if (readStringField(L, trIdx, "utlsFingerprint", s, valid))
+                    cfg.utlsFingerprint = std::move(s);
+                if (readBoolField(L, trIdx, "enableReality", flag, valid))
+                    cfg.enableReality = flag;
+                if (readStringField(L, trIdx, "realityPublicKey", s, valid))
+                    cfg.realityPublicKey = std::move(s);
+                if (readStringField(L, trIdx, "realityPrivateKey", s, valid))
+                    cfg.realityPrivateKey = std::move(s);
+                if (readStringField(L, trIdx, "realityShortId", s, valid))
+                    cfg.realityShortId = std::move(s);
+                if (readStringField(L, trIdx, "realityServerName", s, valid))
+                    cfg.realityServerName = std::move(s);
+                if (readBoolField(L, trIdx, "acmeEnabled", flag, valid))
+                    cfg.acmeEnabled = flag;
+                readStringList(L, trIdx, "acmeDomains", cfg.acmeDomains, valid);
+                if (readStringField(L, trIdx, "acmeEmail", s, valid))
+                    cfg.acmeEmail = std::move(s);
+
+                lua_getfield(L, trIdx, "tls");
+                if (lua_istable(L, -1))
                 {
-                    cfg.certFile = std::move(s);
+                    cfg.enableTls = true;
+                    cfg.tlsConfigured = true;
+                    const int tlsIdx = lua_gettop(L);
+                    constexpr std::array requiredTlsFields{
+                        "certFile", "keyFile", "caFile", "ciphers", "tls13CipherSuites", "alpnProtocols",
+                        "minVersion", "maxVersion", "sessionTimeout", "enableSessionTickets", "numTickets",
+                        "sessionIdContext"};
+                    for (const char *field : requiredTlsFields)
+                    {
+                        if (!requireField(L, tlsIdx, field))
+                        {
+                            printError("transport.tls.{} must be explicitly configured", field);
+                            valid = false;
+                        }
+                    }
+                    if (readStringField(L, tlsIdx, "certFile", s, valid)) cfg.tls.certFile = std::move(s);
+                    if (readStringField(L, tlsIdx, "keyFile", s, valid)) cfg.tls.keyFile = std::move(s);
+                    if (readStringField(L, tlsIdx, "caFile", s, valid)) cfg.tls.caFile = std::move(s);
+                    if (readStringField(L, tlsIdx, "ciphers", s, valid)) cfg.tls.ciphers = std::move(s);
+                    if (readStringField(L, tlsIdx, "tls13CipherSuites", s, valid)) cfg.tls.tls13CipherSuites = std::move(s);
+                    if (readStringField(L, tlsIdx, "alpnProtocols", s, valid)) cfg.tls.alpnProtocols = std::move(s);
+                    if (readNumberField(L, tlsIdx, "minVersion", num, valid)) cfg.tls.minVersion = static_cast<int>(num);
+                    if (readNumberField(L, tlsIdx, "maxVersion", num, valid)) cfg.tls.maxVersion = static_cast<int>(num);
+                    if (readNumberField(L, tlsIdx, "sessionTimeout", num, valid)) cfg.tls.sessionTimeout = static_cast<long>(num);
+                    if (readBoolField(L, tlsIdx, "enableSessionTickets", flag, valid)) cfg.tls.enableSessionTickets = flag;
+                    if (readNumberField(L, tlsIdx, "numTickets", num, valid)) cfg.tls.numTickets = static_cast<size_t>(num);
+                    if (readStringField(L, tlsIdx, "sessionIdContext", s, valid)) cfg.tls.sessionIdContext = std::move(s);
                 }
-                if (readStringField(L, trIdx, "keyFile", s, valid))
+                else if (cfg.type == transport::TransportType::TLS || cfg.enableTls)
                 {
-                    cfg.keyFile = std::move(s);
+                    printError("transport.tls must be explicitly configured when TLS is enabled");
+                    valid = false;
                 }
-                if (readStringField(L, trIdx, "alpn", s, valid) || readStringField(L, trIdx, "alpnProtocols", s, valid))
-                {
-                    cfg.alpnProtocols = std::move(s);
-                }
+                lua_pop(L, 1);
             }
             else if (lua_isstring(L, -1))
             {
@@ -1045,9 +862,7 @@ namespace mynet
             lua_pop(L, 1);
 
             if (cfg.enableTls && cfg.type == transport::TransportType::TCP)
-            {
                 cfg.type = transport::TransportType::TLS;
-            }
         }
 
         inline bool loadInboundsSection(lua_State *L, int idx, std::vector<InboundConfig> &inbounds)
@@ -1090,8 +905,40 @@ namespace mynet
                     }
                     if (readNumberField(L, itemIdx, "port", num, valid))
                     {
-                        const lua_Integer v = clampValue<lua_Integer>(num, 0, 65535);
-                        inCfg.port = static_cast<uint16_t>(v);
+                        if (num < 1 || num > 65535)
+                        {
+                            printError("inbounds[{}].port must be in range [1, 65535]", i);
+                            valid = false;
+                        }
+                        else
+                        {
+                            inCfg.port = static_cast<uint16_t>(num);
+                        }
+                    }
+                    if (readNumberField(L, itemIdx, "backlog", num, valid))
+                    {
+                        inCfg.backlog = static_cast<int>(clampValue<lua_Integer>(num, 1, 65535));
+                    }
+                    if (readNumberField(L, itemIdx, "idleTimeoutSecs", num, valid) ||
+                        readNumberField(L, itemIdx, "idleTimeout", num, valid))
+                    {
+                        inCfg.idleTimeoutSecs = static_cast<int>(clampValue<lua_Integer>(num, 0, 86'400));
+                    }
+                    if (readBoolField(L, itemIdx, "tcpNoDelay", flag, valid))
+                    {
+                        inCfg.tcpNoDelay = flag;
+                    }
+                    if (readBoolField(L, itemIdx, "tcpQuickAck", flag, valid))
+                    {
+                        inCfg.tcpQuickAck = flag;
+                    }
+                    if (readBoolField(L, itemIdx, "reuseAddr", flag, valid))
+                    {
+                        inCfg.reuseAddr = flag;
+                    }
+                    if (readBoolField(L, itemIdx, "reusePort", flag, valid))
+                    {
+                        inCfg.reusePort = flag;
                     }
                     if (readStringField(L, itemIdx, "username", s, valid) ||
                         readStringField(L, itemIdx, "model", s, valid))
@@ -1151,7 +998,7 @@ namespace mynet
 
                     loadTransportSection(L, itemIdx, inCfg.transport, valid);
                     if (!httpVersionSpecified && inCfg.protocol == "openai" &&
-                        inCfg.transport.alpnProtocols.find("h2") != std::string::npos)
+                        inCfg.transport.tls.alpnProtocols.find("h2") != std::string::npos)
                     {
                         inCfg.httpVersion = http::HTTP_VERSION::HTTP2;
                     }
@@ -1209,10 +1056,16 @@ namespace mynet
                         const lua_Integer v = clampValue<lua_Integer>(num, 0, 65535);
                         outCfg.port = static_cast<uint16_t>(v);
                     }
-                    if (readStringField(L, itemIdx, "username", s, valid) ||
-                        readStringField(L, itemIdx, "model", s, valid))
+                    if (readStringField(L, itemIdx, "username", s, valid))
                     {
                         outCfg.username = std::move(s);
+                    }
+                    readStringField(L, itemIdx, "model", outCfg.defaultModel, valid);
+                    lua_Integer contextTokens = 0;
+                    if (readNumberField(L, itemIdx, "maxContextTokens", contextTokens, valid))
+                    {
+                        outCfg.maxContextTokens =
+                            static_cast<size_t>(clampValue<lua_Integer>(contextTokens, 0, 2000000));
                     }
                     if (readStringField(L, itemIdx, "password", s, valid) ||
                         readStringField(L, itemIdx, "apiKey", s, valid) ||
@@ -1235,10 +1088,86 @@ namespace mynet
                     {
                         outCfg.uuid = std::move(s);
                     }
+                    if (readStringField(L, itemIdx, "flow", s, valid))
+                    {
+                        outCfg.flow = std::move(s);
+                    }
+                    if (readStringField(L, itemIdx, "security", s, valid))
+                    {
+                        outCfg.security = std::move(s);
+                    }
+                    if (readStringField(L, itemIdx, "privateKey", s, valid) ||
+                        readStringField(L, itemIdx, "private_key", s, valid))
+                    {
+                        outCfg.privateKey = std::move(s);
+                    }
+                    if (readStringField(L, itemIdx, "peerPublicKey", s, valid) ||
+                        readStringField(L, itemIdx, "peer_public_key", s, valid))
+                    {
+                        outCfg.peerPublicKey = std::move(s);
+                    }
+                    if (readStringField(L, itemIdx, "preSharedKey", s, valid) ||
+                        readStringField(L, itemIdx, "pre_shared_key", s, valid))
+                    {
+                        outCfg.preSharedKey = std::move(s);
+                    }
+                    if (readStringField(L, itemIdx, "serverName", s, valid) ||
+                        readStringField(L, itemIdx, "server_name", s, valid))
+                    {
+                        outCfg.serverName = std::move(s);
+                    }
+                    if (readBoolField(L, itemIdx, "multiplexEnabled", outCfg.multiplexEnabled, valid))
+                    {
+                    }
+                    readStringField(L, itemIdx, "multiplexProtocol", outCfg.multiplexProtocol, valid);
+                    readBoolField(L, itemIdx, "multiplexPadding", outCfg.multiplexPadding, valid);
+                    readStringList(L, itemIdx, "localAddresses", outCfg.localAddresses, valid);
+                    if (readStringField(L, itemIdx, "tcpPrefix", s, valid))
+                    {
+                        outCfg.dialer.tcpPrefix.clear();
+                        std::string_view hex = s;
+                        if (hex.size() % 2 != 0)
+                        {
+                            printError("outbounds[{}].tcpPrefix must contain an even number of hexadecimal digits", i);
+                            valid = false;
+                        }
+                        else
+                        {
+                            for (size_t p = 0; p < hex.size(); p += 2)
+                            {
+                                unsigned value = 0;
+                                if (std::sscanf(std::string(hex.substr(p, 2)).c_str(), "%02x", &value) != 1)
+                                {
+                                    printError("outbounds[{}].tcpPrefix must be hexadecimal", i);
+                                    valid = false;
+                                    break;
+                                }
+                                outCfg.dialer.tcpPrefix.push_back(static_cast<uint8_t>(value));
+                            }
+                        }
+                    }
                     if (readStringField(L, itemIdx, "url", s, valid))
                     {
                         outCfg.url = std::move(s);
                     }
+                    readStringField(L, itemIdx, "defaultModel", outCfg.defaultModel, valid);
+                    lua_getfield(L, itemIdx, "httpVersion");
+                    if (lua_isstring(L, -1))
+                    {
+                        const std::string_view v = lua_tostring(L, -1);
+                        if (v == "http1" || v == "http/1" || v == "http/1.1" || v == "1")
+                            outCfg.httpVersion = http::HTTP_VERSION::HTTP1;
+                        else if (v == "http2" || v == "http/2" || v == "h2" || v == "2")
+                            outCfg.httpVersion = http::HTTP_VERSION::HTTP2;
+                        else if (v == "http3" || v == "http/3" || v == "h3" || v == "3")
+                            outCfg.httpVersion = http::HTTP_VERSION::HTTP3;
+                        else
+                        {
+                            printError("outbounds[{}].httpVersion expected 'http1', 'http2', or 'http3'", i);
+                            valid = false;
+                        }
+                    }
+                    lua_pop(L, 1);
                     if (readNumberField(L, itemIdx, "interval", num, valid) ||
                         readNumberField(L, itemIdx, "intervalSecs", num, valid))
                     {
@@ -1251,6 +1180,11 @@ namespace mynet
                     }
 
                     loadTransportSection(L, itemIdx, outCfg.transport, valid);
+                    if (outCfg.url.starts_with("https://") && !outCfg.transport.tlsConfigured)
+                    {
+                        printError("outbounds[{}].url uses HTTPS but transport.tls is not explicitly configured", i);
+                        valid = false;
+                    }
 
                     auto readDialerFields = [&](int tblIdx)
                     {
@@ -1376,6 +1310,7 @@ namespace mynet
             readStringField(L, idx, "workspace", cfg.workspace, valid);
             readStringField(L, idx, "apiKey", cfg.apiKey, valid);
             readStringField(L, idx, "model", cfg.model, valid);
+            readStringField(L, idx, "upstreamOutbound", cfg.upstreamOutbound, valid);
             readStringField(L, idx, "upstreamUrl", cfg.upstreamUrl, valid);
             readStringField(L, idx, "upstreamApiKey", cfg.upstreamApiKey, valid);
             readStringField(L, idx, "upstreamModel", cfg.upstreamModel, valid);
@@ -1501,136 +1436,6 @@ namespace mynet
                 valid = false;
             }
             lua_pop(L, 1);
-            return valid;
-        }
-
-        inline bool loadChannelsSection(lua_State *L, int idx, AgentConfig &cfg)
-        {
-            if (!lua_istable(L, idx))
-            {
-                printError("global 'channels' must be a table");
-                return false;
-            }
-
-            struct Channel
-            {
-                std::string baseUrl;
-                std::string apiKey;
-                std::string model;
-                size_t maxContextTokens{0};
-                bool enabled;
-                http::HTTP_VERSION httpVersion{http::HTTP_VERSION::HTTP1};
-                int priority{0};
-            };
-
-            bool valid = true;
-            std::vector<Channel> channels;
-            const size_t len = tableLength(L, idx);
-            channels.reserve(len);
-            for (size_t i = 1; i <= len; ++i)
-            {
-                lua_rawgeti(L, idx, static_cast<int>(i));
-                if (!lua_istable(L, -1))
-                {
-                    printError("channels[{}] must be a table", i);
-                    valid = false;
-                    lua_pop(L, 1);
-                    continue;
-                }
-
-                const int itemIdx = lua_gettop(L);
-                Channel channel{};
-                lua_Integer priority = 0;
-                for (const char *key : {"name", "provider", "baseUrl", "apiKey", "model", "enabled", "priority"})
-                {
-                    if (!requireField(L, itemIdx, key))
-                    {
-                        valid = false;
-                    }
-                }
-                readStringField(L, itemIdx, "baseUrl", channel.baseUrl, valid);
-                readStringField(L, itemIdx, "apiKey", channel.apiKey, valid);
-                readStringField(L, itemIdx, "model", channel.model, valid);
-                lua_Integer maxContextTokens = 0;
-                if (readNumberField(L, itemIdx, "maxContextTokens", maxContextTokens, valid))
-                {
-                    channel.maxContextTokens =
-                        static_cast<size_t>(clampValue<lua_Integer>(maxContextTokens, 0, 2000000));
-                }
-                readBoolField(L, itemIdx, "enabled", channel.enabled, valid);
-                // Keep legacy channels on HTTP/1.1 unless httpVersion is explicitly configured.
-                if (requireField(L, itemIdx, "httpVersion"))
-                {
-                    lua_getfield(L, itemIdx, "httpVersion");
-                    if (lua_isstring(L, -1))
-                    {
-                        const std::string_view v = lua_tostring(L, -1);
-                        if (v == "http1" || v == "http/1" || v == "http/1.1" || v == "1")
-                            channel.httpVersion = http::HTTP_VERSION::HTTP1;
-                        else if (v == "http2" || v == "http/2" || v == "h2" || v == "2")
-                            channel.httpVersion = http::HTTP_VERSION::HTTP2;
-                        else if (v == "http3" || v == "http/3" || v == "h3" || v == "3")
-                            channel.httpVersion = http::HTTP_VERSION::HTTP3;
-                        else
-                        {
-                            printError("field 'httpVersion' expected 'http1', 'http2', or 'http3', got '{}'", v);
-                            valid = false;
-                        }
-                    }
-                    else if (!lua_isnil(L, -1))
-                    {
-                        printError("field 'httpVersion' expected string ('http1'|'http2'|'http3'), got {}",
-                                   lua_typename(L, lua_type(L, -1)));
-                        valid = false;
-                    }
-                    lua_pop(L, 1);
-                }
-                if (readNumberField(L, itemIdx, "priority", priority, valid))
-                {
-                    channel.priority = static_cast<int>(clampValue<lua_Integer>(priority, -1000000, 1000000));
-                }
-                channels.push_back(std::move(channel));
-                lua_pop(L, 1);
-            }
-
-            if (valid)
-            {
-                cfg.maxContextTokens = 0;
-                cfg.maxTokens = 0;
-                const Channel *active = nullptr;
-                for (const Channel &channel : channels)
-                {
-                    if (channel.enabled && !channel.baseUrl.empty() && !channel.model.empty() &&
-                        (active == nullptr || channel.priority >= active->priority))
-                    {
-                        active = &channel;
-                    }
-                }
-
-                if (active != nullptr)
-                {
-                    cfg.upstreamUrl = active->baseUrl;
-                    cfg.upstreamApiKey = active->apiKey;
-                    cfg.upstreamModel = active->model;
-                    cfg.maxContextTokens = active->maxContextTokens;
-                    cfg.maxTokens = static_cast<uint32_t>(active->maxContextTokens);
-                    cfg.upstreamHttpVersion = active->httpVersion;
-                }
-            }
-            return valid;
-        }
-
-        inline bool loadControllerSection(lua_State *L, int idx, ControllerConfig &cfg)
-        {
-            bool valid = true;
-            readBoolField(L, idx, "enabled", cfg.enabled, valid);
-            readStringField(L, idx, "host", cfg.host, valid);
-            lua_Integer port = 0;
-            if (readNumberField(L, idx, "port", port, valid))
-            {
-                cfg.port = static_cast<uint16_t>(clampValue<lua_Integer>(port, 1, 65535));
-            }
-            readStringField(L, idx, "secret", cfg.secret, valid);
             return valid;
         }
 
@@ -1761,22 +1566,6 @@ namespace mynet
         }
         lua_pop(L, 1);
 
-        lua_getglobal(L, "security");
-        if (lua_istable(L, -1))
-        {
-            const int idx = lua_gettop(L);
-            if (!detail::loadSecuritySection(L, idx, newCfg.security))
-            {
-                valid = false;
-            }
-        }
-        else if (lua_type(L, -1) != LUA_TNIL)
-        {
-            detail::printError("global 'security' must be a table");
-            valid = false;
-        }
-        lua_pop(L, 1);
-
         lua_getglobal(L, "http1");
         if (lua_istable(L, -1))
         {
@@ -1821,22 +1610,6 @@ namespace mynet
         else if (lua_type(L, -1) != LUA_TNIL)
         {
             detail::printError("global 'http3' must be a table");
-            valid = false;
-        }
-        lua_pop(L, 1);
-
-        lua_getglobal(L, "proxy");
-        if (lua_istable(L, -1))
-        {
-            const int idx = lua_gettop(L);
-            if (!detail::loadProxySection(L, idx, newCfg.proxy))
-            {
-                valid = false;
-            }
-        }
-        else if (lua_type(L, -1) != LUA_TNIL)
-        {
-            detail::printError("global 'proxy' must be a table");
             valid = false;
         }
         lua_pop(L, 1);
@@ -1969,22 +1742,6 @@ namespace mynet
         }
         lua_pop(L, 1);
 
-        lua_getglobal(L, "controller");
-        if (lua_istable(L, -1))
-        {
-            const int idx = lua_gettop(L);
-            if (!detail::loadControllerSection(L, idx, newCfg.controller))
-            {
-                valid = false;
-            }
-        }
-        else if (lua_type(L, -1) != LUA_TNIL)
-        {
-            detail::printError("global 'controller' must be a table");
-            valid = false;
-        }
-        lua_pop(L, 1);
-
         lua_getglobal(L, "agent");
         if (lua_istable(L, -1))
         {
@@ -2001,21 +1758,42 @@ namespace mynet
         }
         lua_pop(L, 1);
 
-        lua_getglobal(L, "channels");
-        if (lua_istable(L, -1))
+        // 显式指定 agent.upstreamOutbound 时使用指定的 OpenAI outbound；未指定时才按配置顺序选择第一个。
+        const std::string requestedAgentOutbound = newCfg.agent.upstreamOutbound;
+        newCfg.agent.upstreamUrl.clear();
+        newCfg.agent.upstreamApiKey.clear();
+        newCfg.agent.upstreamModel.clear();
+        newCfg.agent.maxContextTokens = 0;
+        newCfg.agent.maxTokens = 0;
+        const OutboundConfig *activeOpenAi = nullptr;
+        for (const OutboundConfig &outbound : newCfg.outbounds)
         {
-            const int idx = lua_gettop(L);
-            if (!detail::loadChannelsSection(L, idx, newCfg.agent))
+            if (outbound.type != "openai" || outbound.defaultModel.empty())
             {
-                valid = false;
+                continue;
+            }
+            if (requestedAgentOutbound.empty() || outbound.tag == requestedAgentOutbound)
+            {
+                activeOpenAi = &outbound;
+                break;
             }
         }
-        else if (lua_type(L, -1) != LUA_TNIL)
+        if (!requestedAgentOutbound.empty() && activeOpenAi == nullptr)
         {
-            detail::printError("global 'channels' must be a table");
+            detail::printError("agent.upstreamOutbound '{}' must name an OpenAI outbound with a model",
+                               requestedAgentOutbound);
             valid = false;
         }
-        lua_pop(L, 1);
+        if (activeOpenAi != nullptr)
+        {
+            newCfg.agent.upstreamOutbound = activeOpenAi->tag;
+            newCfg.agent.upstreamUrl = activeOpenAi->url;
+            newCfg.agent.upstreamApiKey = activeOpenAi->password;
+            newCfg.agent.upstreamModel = activeOpenAi->defaultModel;
+            newCfg.agent.maxContextTokens = activeOpenAi->maxContextTokens;
+            newCfg.agent.maxTokens = static_cast<uint32_t>(activeOpenAi->maxContextTokens);
+            newCfg.agent.upstreamHttpVersion = activeOpenAi->httpVersion;
+        }
 
         // 探测是否包含 mylog 日志配置节
         lua_getglobal(L, "logger");

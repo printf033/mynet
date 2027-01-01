@@ -186,12 +186,12 @@ namespace mynet
         /**
          * @brief 启动全部已注册的接收器节点监听
          */
-        Result<> startAll(int backlog = 128)
+        Result<> startAll()
         {
             std::lock_guard<std::mutex> lock(mutex_);
             for (auto &pair : acceptors_)
             {
-                if (auto res = pair.second->listen(backlog); !res)
+                if (auto res = pair.second->listen(); !res)
                 {
                     LOG_ERROR("AcceptorManager: failed to start acceptor '{}': {}", pair.first, toString(res.error()));
                     return res;

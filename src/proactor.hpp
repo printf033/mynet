@@ -498,6 +498,18 @@ namespace mynet
                 loopThreadId_ = std::this_thread::get_id();
             }
 
+            inline void configureIoBuffers(size_t bufSize, size_t bufEntries, size_t alignment) noexcept
+            {
+                ioBufferSize_ = std::max<size_t>(512, bufSize);
+                const size_t effectiveAlignment = std::max<size_t>(8, alignment);
+                const size_t remainder = ioBufferSize_ % effectiveAlignment;
+                if (remainder != 0)
+                {
+                    ioBufferSize_ += effectiveAlignment - remainder;
+                }
+                ops_.reserve(std::max<size_t>(bufEntries, 64));
+            }
+
             inline void reset() noexcept
             {
                 detachRing();
@@ -724,9 +736,9 @@ namespace mynet
                 }
                 else
                 {
-                    op->fallbackBuf = std::make_unique<char[]>(4096);
+                    op->fallbackBuf = std::make_unique<char[]>(ioBufferSize_);
                     dstPtr = op->fallbackBuf.get();
-                    dstLen = 4096;
+                    dstLen = ioBufferSize_;
                 }
 
                 if (dstLen == 0)
@@ -1564,6 +1576,7 @@ namespace mynet
             uint64_t nextOpId_{1};
 
             std::atomic<int> wakeFd_{-1};
+            size_t ioBufferSize_{4096};
             std::thread::id loopThreadId_{};
             TimerQueue timerQueue_{};
             std::atomic<bool> hasPending_{false};
@@ -1914,133 +1927,9 @@ namespace mynet
             return true;
         }
 
-        [[nodiscard]] Result<> runTcp(const char *ip, int port, const ServerConfig &server,
-                                      const ProactorConfig &proactor)
-        {
-            if constexpr (!kHasTcp)
-            {
-                LOG_ERROR("Proactor::runTcp: this Proactor has no TCP protocols configured");
-                return std::unexpected(ERR::SOCKET_FAILED);
-            }
-            else
-            {
-                if (auto err = listenTcp(ip, port, server.backlog, server.reuseAddr, server.reusePort); !err)
-                {
-                    reset();
-                    return err;
-                }
-                Result<> rc = serve(server, proactor);
-                reset();
-                return rc;
-            }
-        }
-
-        [[nodiscard]] Result<> runTcp(const char *ip, int port)
-        {
-            const MynetConfig cfg = getMynetConfig();
-            return runTcp(ip, port, cfg.server, cfg.proactor);
-        }
-
-        [[nodiscard]] Result<> runTcp()
-        {
-            const MynetConfig cfg = getMynetConfig();
-            return runTcp(cfg.server.host.c_str(), static_cast<int>(cfg.server.port), cfg.server, cfg.proactor);
-        }
-
-        [[nodiscard]] Result<> runUdp(const char *ip, int port, const ServerConfig &server,
-                                      const ProactorConfig &proactor)
-        {
-            if constexpr (!kHasUdp)
-            {
-                LOG_ERROR("Proactor::runUdp: this Proactor has no UDP protocols configured");
-                return std::unexpected(ERR::SOCKET_FAILED);
-            }
-            else
-            {
-                if (auto err = listenUdp(ip, port, server.reuseAddr, server.reusePort); !err)
-                {
-                    reset();
-                    return err;
-                }
-                if (externalUdpHandler_ != nullptr)
-                {
-                    externalUdpHandler_->onConnect(udpFd());
-                }
-                Result<> rc = serve(server, proactor);
-                reset();
-                return rc;
-            }
-        }
-
-        [[nodiscard]] Result<> runUdp(const char *ip, int port)
-        {
-            const MynetConfig cfg = getMynetConfig();
-            return runUdp(ip, port, cfg.server, cfg.proactor);
-        }
-
-        [[nodiscard]] Result<> runUdp()
-        {
-            const MynetConfig cfg = getMynetConfig();
-            return runUdp(cfg.server.host.c_str(), static_cast<int>(cfg.server.port), cfg.server, cfg.proactor);
-        }
-
-        template <typename H>
-        [[nodiscard]] Result<> runUdp(const char *ip, int port, H &handler, const ProactorConfig &proactor)
-        {
-            struct UdpHandlerGuard
-            {
-                Handler *&slot;
-                explicit UdpHandlerGuard(Handler *&s, Handler *h) noexcept : slot(s) { slot = h; }
-                ~UdpHandlerGuard() noexcept
-                {
-                    if (slot != nullptr)
-                    {
-                        slot->notifyExternalClosed();
-                    }
-                    slot = nullptr;
-                }
-            } guard(externalUdpHandler_, &handler);
-            if (!handler.hasLoopScheduler())
-            {
-                handler.setLoopScheduler([this](std::function<void()> task) { core_.queueInLoop(std::move(task)); },
-                                         [this, &handler]() { flushUdpHandler(handler); },
-                                         [this]() { return core_.isInLoopThread(); });
-            }
-            if (udpTimerId_ == 0)
-            {
-                udpTimerId_ = loopAdapter_.runEvery(std::chrono::milliseconds(10), [this]
-                {
-                    if (externalUdpHandler_ != nullptr)
-                    {
-                        externalUdpHandler_->onTimer();
-                    }
-                    for (auto &udpHandler : udpHandlers_)
-                    {
-                        if (udpHandler != nullptr)
-                        {
-                            udpHandler->onTimer();
-                        }
-                    }
-                });
-            }
-            return runUdp(ip, port, getServerConfig(), proactor);
-        }
-
-        template <typename H>
-        [[nodiscard]] Result<> runUdp(const char *ip, int port, H &handler)
-        {
-            return runUdp(ip, port, handler, getProactorConfig());
-        }
-
-        template <typename H>
-        [[nodiscard]] Result<> runUdp(H &handler)
-        {
-            const MynetConfig cfg = getMynetConfig();
-            return runUdp(cfg.server.host.c_str(), static_cast<int>(cfg.server.port), handler, cfg.proactor);
-        }
-
         [[nodiscard]] Result<> serve(const ServerConfig &server, const ProactorConfig &proactor)
         {
+            (void)server;
             const int wfd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
             if (wfd < 0) [[unlikely]]
             {
@@ -2061,7 +1950,10 @@ namespace mynet
 
             io_uring ring{};
             const unsigned sqEntries = (proactor.sqEntries >= 16) ? static_cast<unsigned>(proactor.sqEntries) : 256u;
-            if (::io_uring_queue_init(sqEntries, &ring, 0) < 0) [[unlikely]]
+            io_uring_params params{};
+            params.cq_entries = static_cast<unsigned>(std::max(proactor.cqEntries, proactor.sqEntries));
+            params.flags |= IORING_SETUP_CQSIZE;
+            if (::io_uring_queue_init_params(sqEntries, &ring, &params) < 0) [[unlikely]]
             {
                 return std::unexpected(ERR::URING_QUEUE_FAILED);
             }
@@ -2076,6 +1968,8 @@ namespace mynet
                 }
             } ringGuard{core_, &ring};
             core_.attachRing(&ring, &connections_, &stopSource_);
+            core_.configureIoBuffers(proactor.bufSize, proactor.bufEntries, proactor.bufRingAlignment);
+            udpBufferSize_ = std::max<size_t>(512, proactor.udpBufSize);
 
             submitWake(wfd);
             for (size_t i = 0; i < kListenerCount; ++i)
@@ -2084,7 +1978,11 @@ namespace mynet
                     continue;
                 if (listeners_[i].isTcp())
                 {
-                    submitAccept(i);
+                    const size_t accepts = std::max<size_t>(1, proactor.maxAcceptEvents);
+                    for (size_t n = 0; n < accepts; ++n)
+                    {
+                        submitAccept(i);
+                    }
                 }
                 else
                 {
@@ -2114,7 +2012,7 @@ namespace mynet
                 {
                     core_.expireTimers();
                     core_.doPendingTasks();
-                    sweepIdleConnections(server);
+                    sweepIdleConnections();
                     continue;
                 }
                 if (wrc < 0)
@@ -2134,7 +2032,7 @@ namespace mynet
                 }
                 core_.expireTimers();
                 core_.doPendingTasks();
-                sweepIdleConnections(server);
+                sweepIdleConnections();
             }
 
             return {};
@@ -2226,16 +2124,16 @@ namespace mynet
             }
         }
 
-        inline void sweepIdleConnections(const ServerConfig &server)
+        inline void sweepIdleConnections()
         {
-            if (server.idleTimeoutSecs <= 0 || connections_.empty())
+            if (connections_.empty())
                 return;
-            const auto maxIdle = std::chrono::seconds(server.idleTimeoutSecs);
             const auto now = std::chrono::steady_clock::now();
             std::vector<int> expired;
             for (const auto &[fd, conn] : connections_)
             {
-                if (conn != nullptr && (now - conn->lastActive()) > maxIdle)
+                if (conn != nullptr && conn->idleTimeoutSecs() > 0 &&
+                    (now - conn->lastActive()) > std::chrono::seconds(conn->idleTimeoutSecs()))
                 {
                     expired.push_back(fd);
                 }
@@ -2338,7 +2236,7 @@ namespace mynet
                                     [this, &handler] { flushUdpHandler(handler); },
                                     [this]() { return core_.isInLoopThread(); });
                             }
-                        });
+                        }, udpBufferSize_);
                 }
                 if (!stopSource_.stop_requested())
                 {
@@ -2483,6 +2381,7 @@ namespace mynet
         detail::ProactorCore core_{};
         ProactorLoop loopAdapter_{core_};
         uint64_t udpTimerId_{0};
+        size_t udpBufferSize_{65536};
     };
 
 } // namespace mynet

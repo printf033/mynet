@@ -360,7 +360,9 @@ TEST(AcceptorDialerTest, ReactorExternalUdpHandlerEchoAndTimerStop)
 
     reactor.loop().runAfter(std::chrono::milliseconds(1500), [&]() { reactor.stop(); });
 
-    auto res = reactor.runUdp("127.0.0.1", 0, echoHandler);
+    const auto runtimeConfig = mynet::getMynetConfig();
+    ASSERT_TRUE(reactor.listenUdp("127.0.0.1", 0).has_value());
+    auto res = reactor.serve(runtimeConfig.server, runtimeConfig.reactor);
     ::close(cliFd);
     EXPECT_TRUE(res.has_value());
     EXPECT_TRUE(echoed);
