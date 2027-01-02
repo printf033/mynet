@@ -17,8 +17,8 @@
 
 #include "agentModel.hpp"
 #include "agentSession.hpp"
-#include "agentTools.hpp"
-#include "agentTypes.hpp"
+#include "agent/tools.hpp"
+#include "agent/common.hpp"
 #include <algorithm>
 #include <functional>
 #include <memory>

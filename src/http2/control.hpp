@@ -2,11 +2,11 @@
 
 /**
  * @file http2/control.hpp
- * @brief HTTP/2 入站/出站共用的控制帧构造、SETTINGS 解析、PADDED 解包、Flood 防护与代理控制面。
+ * @brief HTTP/2 入站/出站共用的控制帧构造、SETTINGS 解析、Flood 防护与代理控制面。
  */
 
 #include "frame.hpp"
-#include "protocol.hpp"
+#include "common.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -163,27 +163,6 @@ namespace mynet::http2
             payload.append(debugData);
         }
         appendFrame(out, FrameView{.streamId = 0, .type = FRAME_TYPE::GOAWAY, .flags = 0, .payload = payload});
-    }
-
-    [[nodiscard]] inline std::expected<std::string_view, ControlError> unframePaddedPayload(const FrameView &frame) noexcept
-    {
-        std::string_view body(frame.payload);
-        if (frame.hasFlag(FrameFlags::kPadded))
-        {
-            if (body.empty()) [[unlikely]]
-            {
-                return std::unexpected(ControlError{STREAM_ERROR::PROTOCOL_ERROR, "PADDED with an empty payload"});
-            }
-            const size_t pad = static_cast<unsigned char>(body.front());
-            body.remove_prefix(1);
-            if (pad > body.size()) [[unlikely]]
-            {
-                return std::unexpected(
-                    ControlError{STREAM_ERROR::PROTOCOL_ERROR, "padding longer than the payload it is padding"});
-            }
-            body.remove_suffix(pad);
-        }
-        return body;
     }
 
     /**

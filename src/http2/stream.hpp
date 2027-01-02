@@ -1,7 +1,7 @@
 #pragma once
 
 #include "../stream.hpp"
-#include "http/message.hpp"
+#include "http/common.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -79,6 +79,7 @@ namespace mynet::http2
 
     public:
         StreamHandler *handler{nullptr};
+        std::shared_ptr<http::StreamHandler> appHandler{};
         http::Request request{};
         std::shared_ptr<ResponseContext<Owner>> responseContext{};
         http::MessageEvents<http::RequestHead> requestEvents{};
@@ -167,6 +168,7 @@ namespace mynet::http2
             closed_ = false;
             readReadyCallback_ = {};
             handler = streamHandler;
+            appHandler.reset();
             request = {};
             responseContext.reset();
             requestEvents = {};
@@ -193,6 +195,7 @@ namespace mynet::http2
             owner_ = nullptr;
             readReadyCallback_ = {};
             requestEvents = {};
+            appHandler.reset();
             requestEventsRegistered = false;
             requestPaused = false;
             requestPendingEndStream = false;

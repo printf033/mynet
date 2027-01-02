@@ -1,7 +1,7 @@
 #pragma once
 
 /**
- * @file clash/controller.hpp
+ * @file clash/common.hpp
  * @brief Clash / sing-box 兼容 RESTful 控制平面 API 服务 (Controller Server)。
  *
  * 为外部图形化仪表盘 (Yacd, Metacubexd, Clash Verge 等) 提供标准 RESTful HTTP 接口：
@@ -19,9 +19,7 @@
 
 #include "../config/log.hpp"
 #include "../core.hpp"
-#include "../http/message.hpp"
-#include "../acceptor.hpp"
-#include "../http/inbound.hpp"
+#include "../http/common.hpp"
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -553,87 +551,6 @@ namespace mynet::clash
             return core_->agentGroup()->snapshotEventsJson(parseSinceQuery(query));
         }
 
-    };
-
-    /**
-     * @brief 控制平面接收器（底层 HTTP 协议可替换：默认 HTTP/1，可传入 HandlerInboundHttp2 或未来 HandlerInboundHttp3）
-     */
-    template <typename CoreT = Core<>, http::HttpInboundHandler HttpInboundT = handler::HandlerInboundHttp>
-    class AcceptorController final : public Acceptor
-    {
-    private:
-        std::shared_ptr<Controller<CoreT>> controller_{};
-
-    public:
-        AcceptorController(std::shared_ptr<Controller<CoreT>> controller, std::string tag = "controller",
-                           std::string host = "127.0.0.1", uint16_t port = 9090)
-            : Acceptor(std::move(tag), "controller", std::move(host), port, false),
-              controller_(std::move(controller))
-        {
-        }
-
-        AcceptorController(std::shared_ptr<Controller<CoreT>> controller, std::string host, uint16_t port)
-            : AcceptorController(std::move(controller), "controller", std::move(host), port)
-        {
-        }
-
-        inline void setSocketConfig(int backlog, bool reuseAddr, bool reusePort, bool tcpNoDelay, bool tcpQuickAck,
-                                    int idleTimeoutSecs) noexcept
-        {
-            Acceptor::setSocketConfig(backlog, reuseAddr, reusePort, tcpNoDelay, tcpQuickAck, idleTimeoutSecs);
-        }
-
-        [[nodiscard]] bool match(std::span<const uint8_t> initialBytes) const noexcept override
-        {
-            if (initialBytes.empty())
-            {
-                return false;
-            }
-            const std::string_view bytes(reinterpret_cast<const char *>(initialBytes.data()), initialBytes.size());
-            if constexpr (requires { HttpInboundT::kClientPreface; })
-            {
-                const auto preface = HttpInboundT::kClientPreface;
-                return bytes.size() >= preface.size() && bytes.starts_with(preface);
-            }
-            else
-            {
-                return bytes.starts_with("GET /") || bytes.starts_with("POST /") || bytes.starts_with("PUT /") ||
-                       bytes.starts_with("DELETE /") || bytes.starts_with("OPTIONS /");
-            }
-        }
-
-        [[nodiscard]] std::unique_ptr<Handler> createHandler() override
-        {
-            auto controller = controller_;
-            // 两段式构造：先创建 handler 本体，再自捕获其裸指针传给 Controller。
-            // lambda 存储于 handler 内部，生命周期与 raw 严格一致，不会悬垂；
-            // raw 仅用于填充 OpenAiResponseSink::ControlBlock::handler，让 agent
-            // 回合离开 reactor 线程执行（否则 SSE chunk 会排队到回合结束才发出）。
-            auto h = std::make_unique<HttpInboundT>();
-            h->setRequestHandler(
-                [controller, raw = h.get()](http::IncomingRequest incoming) {
-                    if (controller)
-                    {
-                        http::collectRequestBody(incoming.body,
-                                                 [controller, raw, head = std::move(incoming.head),
-                                                  response = std::move(incoming.response)](std::string body) mutable
-                                                 {
-                                                     http::Request req = http::requestFromHead(std::move(head));
-                                                     req.body = std::move(body);
-                                                     controller->handleRequest(std::move(req), std::move(response), raw);
-                                                 });
-                    }
-                    else
-                    {
-                        http::ResponseHead head;
-                        head.statusCode = 503;
-                        head.keepAlive = false;
-                        (void)incoming.response.begin(std::move(head));
-                        (void)incoming.response.finish();
-                    }
-                });
-            return h;
-        }
     };
 
 } // namespace mynet::clash

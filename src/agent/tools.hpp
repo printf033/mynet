@@ -1,24 +1,24 @@
 #pragma once
 
 /**
- * @file agentTools.hpp
+ * @file agent/tools.hpp
  * @brief Agent 工具系统与并发批调度器。
  *
  * 设计融合：
  *  - 复用 agentSafety.hpp (路径解析、Command Safety、环境变量清洗、可取消子进程)
- *  - WebFetch 专用 HTTP/HTTPS 请求与 SSRF 校验收敛在 agentTools/webFetch.hpp
+ *  - WebFetch 专用 HTTP/HTTPS 请求与 SSRF 校验收敛在 agent/tools/webFetch.hpp
  *  - 复用 http/outbound.hpp 的连接运行时与 Reactor/Proactor 注入钩子
  *  - Codewhale spillover head+tail 截断与无异常 glob 匹配
  *  - deepseek-harness 并行只读批执行 / 写操作独占屏障 / 按模型原始顺序提交 / 取消补全配对结果
  *  - termagent Risk 分级与会话级 ApproveFn 门禁
  */
 
-#include "agentSafety.hpp"
-#include "agentSession.hpp"
-#include "agentTools/webFetch.hpp"
-#include "agentTypes.hpp"
-#include "config/json.hpp"
-#include "http/outbound.hpp"
+#include "../agentSafety.hpp"
+#include "../agentSession.hpp"
+#include "tools/webFetch.hpp"
+#include "common.hpp"
+#include "../config/json.hpp"
+#include "../http/outbound.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cctype>

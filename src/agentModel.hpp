@@ -5,8 +5,8 @@
  * @brief Agent 模型抽象接口与基于 DialerOpenAi 的 OpenAI 兼容模型适配器。
  */
 
-#include "agentTypes.hpp"
-#include "openai/protocol.hpp"
+#include "agent/common.hpp"
+#include "openai/common.hpp"
 #include "openai/inbound.hpp"
 #include "openai/dialer.hpp"
 #include "openai/outbound.hpp"
@@ -246,7 +246,7 @@ namespace mynet::agent
                     }
                 };
 
-                lastOut = dialer_->dialChat(req, onDelta ? deltaWrap : handler::HandlerOutboundOpenAi::DeltaCallback{},
+                lastOut = dialer_->dialChat(req, onDelta ? deltaWrap : handler::HandlerOutboundOpenAi<handler::HandlerOutboundHttp>::DeltaCallback{},
                                             stopToken, timeout_, hooksOverride_ ? &(*hooksOverride_) : nullptr,
                                             outboundOverride_, inboundTag_);
 

@@ -32,6 +32,7 @@
 namespace mynet
 {
     class Connection;
+    class Stream;
 
     namespace handler
     {
@@ -112,6 +113,7 @@ namespace mynet
         std::optional<Address> targetAddress_{std::nullopt};
         uint8_t command_{0};
         RequestCallback requestCallback_{nullptr};
+        std::function<void(Handler &, uint8_t, const Address &, std::shared_ptr<Stream>)> requestChannelCallback_{nullptr};
         ConnectResultCallback connectResultCallback_{nullptr};
 
         // 业务层高频核心缓冲与队列
@@ -289,6 +291,16 @@ namespace mynet
         inline void setConnection(Connection *c) noexcept { connection_ = c; }
         [[nodiscard]] inline Connection *connection() const noexcept { return connection_; }
         [[nodiscard]] inline int fd() const noexcept;
+
+        /**
+         * @brief 返回实际承载业务数据面的 Handler。
+         *
+         * 连接级协议复用器默认返回自身；HTTP/2 CONNECT 等流级协议可以返回当前
+         * 逻辑流 Handler，让 Forwarder 继续使用统一的 Handler 接口读写管道数据。
+         */
+        [[nodiscard]] virtual Handler *dataHandler() noexcept { return this; }
+
+        /** @brief 触发已装配的入站业务请求回调。 */
 
         // ---- 传输管道与流式编解码器扩展接口 ----
         inline void setCodecMode(bool enabled) noexcept
@@ -509,6 +521,7 @@ namespace mynet
             targetAddress_.reset();
             command_ = 0;
             requestCallback_ = nullptr;
+            requestChannelCallback_ = nullptr;
             connectResultCallback_ = nullptr;
 
             const auto &connCfg = getConnectionConfig();
@@ -557,6 +570,30 @@ namespace mynet
 
         // ---- 代理业务状态机 ----
         void setOnRequest(RequestCallback cb) noexcept { requestCallback_ = std::move(cb); }
+        void setOnRequestChannel(
+            std::function<void(Handler &, uint8_t, const Address &, std::shared_ptr<Stream>)> cb) noexcept
+        {
+            requestChannelCallback_ = std::move(cb);
+        }
+        inline void notifyRequest(uint8_t command, const Address &target) noexcept
+        {
+            if (requestCallback_)
+            {
+                requestCallback_(command, target);
+            }
+        }
+        inline void notifyRequestChannel(Handler &requestHandler, uint8_t command, const Address &target,
+                                         std::shared_ptr<Stream> channel) noexcept
+        {
+            if (requestChannelCallback_)
+            {
+                requestChannelCallback_(requestHandler, command, target, std::move(channel));
+            }
+            else
+            {
+                notifyRequest(command, target);
+            }
+        }
         virtual void setOnConnectResult(ConnectResultCallback cb) noexcept { connectResultCallback_ = std::move(cb); }
         virtual void notifyConnectResult(bool success) noexcept
         {

@@ -1,7 +1,7 @@
 #pragma once
 
 /**
- * @file http/httpupgrade.hpp
+ * @file http/transport.hpp
  * @brief V2Ray / sing-box HTTPUpgrade 传输层实现 (ITransport)
  *
  * 与 WebSocket 不同，HTTPUpgrade 仅复用 HTTP/1.1 `101 Switching Protocols` 握手，

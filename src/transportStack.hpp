@@ -10,7 +10,7 @@
 
 #include "connection.hpp"
 #include "grpc/grpc.hpp"
-#include "http/httpupgrade.hpp"
+#include "http/transport.hpp"
 #include "http2/transport.hpp"
 #include "quic/transport.hpp"
 #include "tls/reality_transport.hpp"

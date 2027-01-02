@@ -10,7 +10,7 @@
 
 #include "../forwarder.hpp"
 #include "../handler.hpp"
-#include "../http/message.hpp"
+#include "../http/common.hpp"
 #include "../stream.hpp"
 #include <algorithm>
 #include <arpa/inet.h>

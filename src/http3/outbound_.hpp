@@ -9,7 +9,7 @@
  */
 
 #include "../handler.hpp"
-#include "../http/message.hpp"
+#include "../http/common.hpp"
 #include "../listener.hpp"
 #include "../stream.hpp"
 #include "../quic/quic.hpp"

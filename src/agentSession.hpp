@@ -15,7 +15,7 @@
  *    steer (next-step) / followup (next-turn) 队列与会话级权限缓存。
  */
 
-#include "agentTypes.hpp"
+#include "agent/common.hpp"
 #include "digest.hpp"
 #include "encoding.hpp"
 

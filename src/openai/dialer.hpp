@@ -166,10 +166,10 @@ namespace mynet
         {
             if (httpVersion_ == http::HTTP_VERSION::HTTP2)
             {
-                return dialForwarderHelper<handler::HandlerOutboundOpenAiHttp2>(serverHost_, serverPort_, target,
+                return dialForwarderHelper<handler::HandlerOutboundOpenAi<handler::HandlerOutboundHttp2>>(serverHost_, serverPort_, target,
                                                                                  ctx);
             }
-            return dialForwarderHelper<handler::HandlerOutboundOpenAi>(serverHost_, serverPort_, target, ctx);
+            return dialForwarderHelper<handler::HandlerOutboundOpenAi<handler::HandlerOutboundHttp>>(serverHost_, serverPort_, target, ctx);
         }
 
         Result<int> dialDatagram(const Address &target) override
@@ -183,7 +183,7 @@ namespace mynet
          */
         [[nodiscard]] openai::ChatCompletionOutcome
         dialChat(openai::ChatCompletionRequest req,
-                 handler::HandlerOutboundOpenAi::DeltaCallback onDelta = nullptr,
+                 handler::HandlerOutboundOpenAi<handler::HandlerOutboundHttp>::DeltaCallback onDelta = nullptr,
                  std::stop_token stopToken = {},
                  std::chrono::milliseconds timeout = std::chrono::seconds(120),
                  const handler::HandlerOutboundHttp::ClientLoopHooks *hooksOverride = nullptr,
@@ -223,7 +223,7 @@ namespace mynet
                 socklen_t peerLen = sizeof(peerAddr);
                 (void)::getpeername(udpFd, reinterpret_cast<sockaddr *>(&peerAddr), &peerLen);
 
-                auto state = std::make_shared<handler::HandlerOutboundOpenAi::SharedState>();
+                auto state = std::make_shared<handler::HandlerOutboundOpenAi<handler::HandlerOutboundHttp>::SharedState>();
                 auto wait = std::make_shared<handler::HandlerOutboundHttp::ClientWaitBlock>();
                 wait->touchActivity();
 
@@ -258,7 +258,7 @@ namespace mynet
                 return std::move(state->outcome);
             }
 
-            auto state = std::make_shared<handler::HandlerOutboundOpenAi::SharedState>();
+            auto state = std::make_shared<handler::HandlerOutboundOpenAi<handler::HandlerOutboundHttp>::SharedState>();
             auto makeDeltaCallback = [onDelta](const std::shared_ptr<handler::HandlerOutboundHttp::ClientWaitBlock> &wait)
             {
                 return [onDelta, wait](const openai::StreamDelta &d)
@@ -334,11 +334,11 @@ namespace mynet
                 auto completeCallback = makeCompleteCallback(wait);
                 if (version == http::HTTP_VERSION::HTTP2)
                 {
-                    return std::make_unique<handler::HandlerOutboundOpenAiHttp2>(
+                    return std::make_unique<handler::HandlerOutboundOpenAi<handler::HandlerOutboundHttp2>>(
                         serverHost_, serverPort_, basePath_, apiKey_, req, target, state, deltaCallback,
                         completeCallback, transportConfig_.enableTls);
                 }
-                return std::make_unique<handler::HandlerOutboundOpenAi>(
+                return std::make_unique<handler::HandlerOutboundOpenAi<handler::HandlerOutboundHttp>>(
                     serverHost_, serverPort_, basePath_, apiKey_, req, target, state, deltaCallback,
                     completeCallback, transportConfig_.enableTls);
             };

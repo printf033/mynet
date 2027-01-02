@@ -181,10 +181,10 @@ namespace mynet
             std::vector<std::string> missingSections;
             for (const ConfigFieldReload &entry : kConfigReloadMap)
             {
-                if (entry.path == "agent.upstreamOutbound" || entry.path == "agent.upstreamUrl" ||
-                    entry.path == "agent.upstreamApiKey" ||
-                    entry.path == "agent.upstreamModel" || entry.path == "agent.upstreamHttpVersion" ||
-                    entry.path == "agent.outbound" || entry.path == "agent.toolOutbound")
+                // These values are runtime values derived from the explicitly configured
+                // agent.channel outbound. They are intentionally not Lua fields.
+                if (entry.path == "agent.upstreamUrl" || entry.path == "agent.upstreamApiKey" ||
+                    entry.path == "agent.upstreamModel" || entry.path == "agent.upstreamHttpVersion")
                 {
                     continue;
                 }
@@ -955,7 +955,11 @@ namespace mynet
                     {
                         inCfg.uuid = std::move(s);
                     }
-                    if (readStringField(L, itemIdx, "ifName", s, valid))
+                    if (readBoolField(L, itemIdx, "enabled", flag, valid))
+                     {
+                         inCfg.enabled = flag;
+                     }
+                     if (readStringField(L, itemIdx, "ifName", s, valid))
                     {
                         inCfg.ifName = std::move(s);
                     }
@@ -975,6 +979,24 @@ namespace mynet
                         readBoolField(L, itemIdx, "enableSniffing", flag, valid))
                     {
                         inCfg.enableSniffing = flag;
+                    }
+
+                    if (inCfg.protocol == "tun")
+                    {
+                        constexpr std::array requiredTunFields{"ifName", "inetIp", "inetMask", "mtu"};
+                        for (const char *field : requiredTunFields)
+                        {
+                            if (!requireField(L, itemIdx, field))
+                            {
+                                printError("inbounds[{}].{} must be explicitly configured for tun", i, field);
+                                valid = false;
+                            }
+                        }
+                        if (inCfg.ifName.empty() || inCfg.inetIp.empty() || inCfg.inetMask.empty() || inCfg.mtu == 0)
+                        {
+                            printError("inbounds[{}] tun requires non-empty ifName/inetIp/inetMask and mtu", i);
+                            valid = false;
+                        }
                     }
 
                     bool httpVersionSpecified = false;
@@ -1306,11 +1328,9 @@ namespace mynet
         inline bool loadAgentSection(lua_State *L, int idx, AgentConfig &cfg)
         {
             bool valid = true;
-            readBoolField(L, idx, "enabled", cfg.enabled, valid);
             readStringField(L, idx, "workspace", cfg.workspace, valid);
-            readStringField(L, idx, "apiKey", cfg.apiKey, valid);
-            readStringField(L, idx, "model", cfg.model, valid);
-            readStringField(L, idx, "upstreamOutbound", cfg.upstreamOutbound, valid);
+            readStringField(L, idx, "inbound", cfg.inbound, valid);
+            readStringField(L, idx, "channel", cfg.channel, valid);
             readStringField(L, idx, "upstreamUrl", cfg.upstreamUrl, valid);
             readStringField(L, idx, "upstreamApiKey", cfg.upstreamApiKey, valid);
             readStringField(L, idx, "upstreamModel", cfg.upstreamModel, valid);
@@ -1382,8 +1402,6 @@ namespace mynet
                         readStringField(L, mIdx, "role", m.role, valid);
                         readBoolField(L, mIdx, "enabled", m.enabled, valid);
                         readStringField(L, mIdx, "workspace", m.workspace, valid);
-                        readStringField(L, mIdx, "apiKey", m.apiKey, valid);
-                        readStringField(L, mIdx, "model", m.model, valid);
                         readStringField(L, mIdx, "upstreamUrl", m.upstreamUrl, valid);
                         readStringField(L, mIdx, "upstreamApiKey", m.upstreamApiKey, valid);
                         readStringField(L, mIdx, "upstreamModel", m.upstreamModel, valid);
@@ -1480,7 +1498,9 @@ namespace mynet
             return false;
         }
 
-        MynetConfig newCfg = getMynetConfig();
+        // Every reload is a complete configuration transaction. Start from an empty
+        // value so an omitted field can never inherit a previous generation.
+        MynetConfig newCfg{};
         newCfg.agent.maxContextTokens = 0;
         newCfg.agent.maxTokens = 0;
         bool valid = true;
@@ -1758,8 +1778,31 @@ namespace mynet
         }
         lua_pop(L, 1);
 
-        // 显式指定 agent.upstreamOutbound 时使用指定的 OpenAI outbound；未指定时才按配置顺序选择第一个。
-        const std::string requestedAgentOutbound = newCfg.agent.upstreamOutbound;
+        // agent.inbound 只有显式指定时才绑定对外 OpenAI API；空值表示不提供 Agent API。
+        if (!newCfg.agent.inbound.empty())
+        {
+            const auto it = std::ranges::find_if(
+                newCfg.inbounds,
+                [&newCfg](const InboundConfig &inbound)
+                {
+                    return inbound.tag == newCfg.agent.inbound;
+                });
+            if (it == newCfg.inbounds.end())
+            {
+                detail::printError("agent.inbound '{}' must name an existing inbound",
+                                   newCfg.agent.inbound);
+                valid = false;
+            }
+            else if (it->protocol != "openai")
+            {
+                detail::printError("agent.inbound '{}' must reference an openai inbound",
+                                   newCfg.agent.inbound);
+                valid = false;
+            }
+        }
+
+        // 显式指定 agent.channel 时使用指定的 OpenAI outbound；未指定时才按配置顺序选择第一个。
+        const std::string requestedChannel = newCfg.agent.channel;
         newCfg.agent.upstreamUrl.clear();
         newCfg.agent.upstreamApiKey.clear();
         newCfg.agent.upstreamModel.clear();
@@ -1772,21 +1815,21 @@ namespace mynet
             {
                 continue;
             }
-            if (requestedAgentOutbound.empty() || outbound.tag == requestedAgentOutbound)
+            if (requestedChannel.empty() || outbound.tag == requestedChannel)
             {
                 activeOpenAi = &outbound;
                 break;
             }
         }
-        if (!requestedAgentOutbound.empty() && activeOpenAi == nullptr)
+        if (!requestedChannel.empty() && activeOpenAi == nullptr)
         {
-            detail::printError("agent.upstreamOutbound '{}' must name an OpenAI outbound with a model",
-                               requestedAgentOutbound);
+            detail::printError("agent.channel '{}' must name an OpenAI outbound with a model",
+                               requestedChannel);
             valid = false;
         }
         if (activeOpenAi != nullptr)
         {
-            newCfg.agent.upstreamOutbound = activeOpenAi->tag;
+            newCfg.agent.channel = activeOpenAi->tag;
             newCfg.agent.upstreamUrl = activeOpenAi->url;
             newCfg.agent.upstreamApiKey = activeOpenAi->password;
             newCfg.agent.upstreamModel = activeOpenAi->defaultModel;

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "../handler.hpp"
-#include "../http/message.hpp"
+#include "../http/common.hpp"
 #include "../listener.hpp"
 #include "../forwarder.hpp"
 #include "frame.hpp"
@@ -66,6 +66,7 @@ namespace mynet::http3
 
             // 服务端模式：用户接管请求体读取与响应写回时使用的状态。
             bool userMode{false};
+            std::shared_ptr<http::StreamHandler> streamHandler{};
             std::shared_ptr<void> channel{}; // 实际类型 Session::StreamChannel，由 StreamChannel 侧持有强引用
             http::RequestEvents requestEvents{};
             std::function<bool(http::ResponseHead)> responseHeadHandler{};
@@ -1040,6 +1041,7 @@ namespace mynet::http3
         std::function<bool(const http::Request &, std::shared_ptr<Stream>)> connectHandler_{};
         // 服务端模式回调：与 http2 的 RequestHandler 对齐，签名 void(http::IncomingRequest)。
         std::function<void(http::IncomingRequest)> requestHandler_{};
+        http::StreamHandlerFactory streamHandlerFactory_{};
 
     public:
         HandlerInboundHttp3() noexcept = default;
@@ -1053,6 +1055,18 @@ namespace mynet::http3
         void setRequestHandler(std::function<void(http::IncomingRequest)> handler)
         {
             requestHandler_ = std::move(handler);
+        }
+
+        void setStreamHandlerFactory(http::StreamHandlerFactory factory)
+        {
+            streamHandlerFactory_ = std::move(factory);
+            requestHandler_ = [this](http::IncomingRequest incoming)
+            {
+                if (incoming.streamHandler)
+                {
+                    incoming.streamHandler->onRequest(std::move(incoming));
+                }
+            };
         }
 
     private:
@@ -1070,11 +1084,21 @@ namespace mynet::http3
             auto channel = std::static_pointer_cast<Session::StreamChannel>(state->channel);
             auto sink = channel->userResponseSink();
             auto reader = channel->userRequestReader();
-            requestHandler_(http::IncomingRequest{
+            if (streamHandlerFactory_)
+            {
+                state->streamHandler = streamHandlerFactory_();
+            }
+            http::IncomingRequest incoming{
                 .head = http::requestHeadFromRequest(state->request),
                 .body = std::move(reader),
                 .response = std::move(sink),
-            });
+                .transport = channel->session_->owner,
+                .streamHandler = state->streamHandler,
+            };
+            if (requestHandler_)
+            {
+                requestHandler_(std::move(incoming));
+            }
         }
 
         void onDatagram(const sockaddr_in &peer, const char *data, size_t len) noexcept override

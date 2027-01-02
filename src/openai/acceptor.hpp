@@ -1,8 +1,8 @@
 #pragma once
 
 #include "../acceptor.hpp"
-#include "../http/inbound.hpp"
 #include "inbound.hpp"
+#include "../http/inbound.hpp"
 
 #include <memory>
 #include <optional>
@@ -43,18 +43,32 @@ namespace mynet
         MatchCallback matchCallback_{nullptr};
         InboundFactory inboundFactory_{nullptr};
 
-        template <http::HttpInboundHandler HttpInboundT>
+        template <typename HttpInboundT>
         std::unique_ptr<Handler> makeHttpInbound()
         {
             auto h = std::make_unique<HttpInboundT>();
-            HttpInboundT *raw = h.get();
-            h->setRequestHandler([this, raw](http::IncomingRequest incoming)
+            h->setStreamHandlerFactory([this]() -> std::shared_ptr<http::StreamHandler>
             {
-                const std::vector<std::string> apiKeys =
-                    apiKey_.empty() ? std::vector<std::string>{} : std::vector<std::string>{apiKey_};
-                handler::processOpenAiIncoming(raw, std::move(incoming), basePath_, apiKeys, authCallback_, modelIds_,
-                                               chatCallback_, chatFallbackCallback_, modelsCallback_,
-                                               contextWindowCallback_, forwardTarget_);
+                auto app = std::make_shared<handler::HandlerInboundOpenAi>();
+                app->setApiKey(apiKey_);
+                app->setBasePath(basePath_);
+                app->setModels(modelIds_);
+                app->setAuthenticator(authCallback_);
+                if (chatFallbackCallback_)
+                {
+                    app->setOnChatRequestWithRouterFallback(chatFallbackCallback_);
+                }
+                else
+                {
+                    app->setOnChatRequest(chatCallback_);
+                }
+                app->setModelsProvider(modelsCallback_);
+                app->setContextWindowProvider(contextWindowCallback_);
+                if (forwardTarget_)
+                {
+                    app->setTarget(*forwardTarget_);
+                }
+                return app;
             });
             return h;
         }
@@ -69,7 +83,7 @@ namespace mynet
         {
         }
 
-        template <http::HttpInboundHandler HttpInboundT>
+        template <typename HttpInboundT>
         void useHttpInbound()
         {
             matchCallback_ = [](std::span<const uint8_t> initialBytes) -> bool

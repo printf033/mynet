@@ -108,6 +108,13 @@ namespace
                 value.erase(0, first);
                 const size_t last = value.find_last_not_of(" \t,");
                 value.erase(last + 1);
+                // Table-valued fields (for example router.rules) cannot be safely
+                // synthesized as a one-line nil fallback. The shipped example already
+                // contains those tables; scalar overrides are sufficient for these tests.
+                if (!value.empty() && value.front() == '{')
+                {
+                    continue;
+                }
                 ofs << "if " << section << "." << key << " == nil then " << section << "." << key << " = " << value
                     << " end\n";
             }
@@ -285,7 +292,8 @@ TEST(ConfigLua, GoodConfigReloadsBothNetAndMylog)
                                     "}\n"
                                     "logger = {\n"
                                     "  suppressLevel = \"warn\"\n"
-                                    "}\n");
+                                    "}\n"
+                                    "agent = { inbound = \"\", channel = \"\", members = {} }\n");
 
     EXPECT_TRUE(mynet::reloadConfig(configPath));
 
@@ -823,7 +831,7 @@ TEST(ConfigLua, ShippedConfigLoadsExplicitSettings)
     EXPECT_EQ(loaded.forwarder.spliceChunkSize, 64u * 1024);
     EXPECT_EQ(loaded.forwarder.splicePipeSize, 1024u * 1024);
     EXPECT_EQ(loaded.ebpf.cgroupPath, "/sys/fs/cgroup");
-    ASSERT_EQ(loaded.agent.upstreamModel, "qwen3.8:27b-q4_K_M");
+    ASSERT_EQ(loaded.agent.upstreamModel, "gpt-4.1-mini");
 }
 
 TEST(ConfigLua, RejectsMissingRequiredFields)
@@ -911,6 +919,13 @@ TEST(ConfigLua, EveryConfigFieldIsRegisteredWithAReloadMode)
     collectFieldPaths<mynet::FakeIPConfig>("fakeip", actual);
     collectFieldPaths<mynet::GeoConfig>("geo", actual);
     collectFieldPaths<mynet::AgentConfig>("agent", actual);
+    // Agent upstream connection fields are derived from agent.channel and the
+    // selected OpenAI outbound; they are runtime state, not Lua fields.
+    for (const std::string_view derived : {"agent.upstreamUrl", "agent.upstreamApiKey", "agent.upstreamModel",
+                                           "agent.upstreamHttpVersion", "agent.maxContextTokens", "agent.maxTokens"})
+    {
+        std::erase(actual, std::string(derived));
+    }
 
     std::vector<std::string> registered;
     registered.reserve(std::size(mynet::kConfigReloadMap));
@@ -931,12 +946,9 @@ TEST(ConfigLua, LoadsAgentSection)
 {
     const auto path = std::filesystem::temp_directory_path() / "mynet_test_agent_cfg.lua";
     writeTestConfigFile(path, "agent = {\n"
-                              "  enabled = true,\n"
                               "  workspace = \"/tmp/ws\",\n"
-                              "  model = \"deepseek-v4.1-flash-1017\",\n"
-                              "  upstreamUrl = \"https://api.howtofix.id/v1\",\n"
-                              "  upstreamApiKey = \"sk-test\",\n"
-                              "  upstreamModel = \"deepseek-v4.1-flash-1017\",\n"
+                              "  inbound = \"\",\n"
+                              "  channel = \"ai-proxy\",\n"
                               "  outbound = \"ai-proxy\",\n"
                               "  toolOutbound = \"tool-proxy\",\n"
                               "  maxParallelToolCalls = 4,\n"
@@ -946,18 +958,20 @@ TEST(ConfigLua, LoadsAgentSection)
                               "  maxContinuations = 3,\n"
                               "  maxEmptyRetries = 1,\n"
                               "  members = {\n"
-                              "    { id = \"router-ops\", role = \"routing\", model = \"router-agent\", upstreamModel "
+                              "    { id = \"router-ops\", role = \"routing\", upstreamModel "
                               "= \"deepseek-v4.1-flash-1017\", outbound = \"member-proxy\", toolOutbound = \"direct\", "
                               "inboundTags = { \"ai-ops\" } }\n"
                               "  }\n"
                               "}\n"
-                              "inbounds = {}\n");
+                              "inbounds = {}\n"
+                              "outbounds = {\n"
+                              "  { tag = \"ai-proxy\", type = \"openai\", url = \"http://api.howtofix.id/v1\", "
+                              "password = \"sk-test\", model = \"deepseek-v4.1-flash-1017\", httpVersion = \"http1\" }\n"
+                              "}\n");
     ASSERT_TRUE(mynet::reloadConfig(path, false));
     const auto &ac = mynet::getAgentConfig();
-    EXPECT_TRUE(ac.enabled);
     EXPECT_EQ(ac.workspace, "/tmp/ws");
-    EXPECT_EQ(ac.model, "deepseek-v4.1-flash-1017");
-    EXPECT_EQ(ac.upstreamUrl, "https://api.howtofix.id/v1");
+    EXPECT_EQ(ac.upstreamUrl, "http://api.howtofix.id/v1");
     EXPECT_EQ(ac.upstreamApiKey, "sk-test");
     EXPECT_EQ(ac.upstreamModel, "deepseek-v4.1-flash-1017");
     EXPECT_EQ(ac.outbound, "ai-proxy");
@@ -971,7 +985,6 @@ TEST(ConfigLua, LoadsAgentSection)
     ASSERT_EQ(ac.members.size(), 1u);
     EXPECT_EQ(ac.members[0].id, "router-ops");
     EXPECT_EQ(ac.members[0].role, "routing");
-    EXPECT_EQ(ac.members[0].model, "router-agent");
     EXPECT_EQ(ac.members[0].outbound, "member-proxy");
     EXPECT_EQ(ac.members[0].toolOutbound, "direct");
     ASSERT_EQ(ac.members[0].inboundTags.size(), 1u);
@@ -987,14 +1000,16 @@ TEST(ConfigLua, LoadsExplicitHttpVersionSettingsForAgentMembers)
     writeTestConfigFile(
         path,
         "agent = {\n"
-        "  enabled = true,\n"
-        "  upstreamUrl = \"https://agent.example/v1\",\n"
-        "  upstreamHttpVersion = \"http3\",\n"
+        "  inbound = \"\",\n"
+        "  channel = \"agent-channel\",\n"
         "  members = {\n"
         "    { id = \"member\", upstreamUrl = \"http://member.example/v1\", upstreamHttpVersion = \"http2\" }\n"
         "  }\n"
         "}\n"
-        "inbounds = {}\n");
+        "inbounds = {}\n"
+        "outbounds = {\n"
+        "  { tag = \"agent-channel\", type = \"openai\", url = \"http://agent.example/v1\", password = \"agent-key\", model = \"agent-model\", httpVersion = \"http3\" }\n"
+        "}\n");
 
     ASSERT_TRUE(mynet::reloadConfig(path, false));
     const auto &agent = mynet::getAgentConfig();
@@ -1171,7 +1186,8 @@ TEST(ConfigLua, CoreLoadLuaConfigEndToEnd)
                                     "    server = \"127.0.0.1\",\n"
                                     "    port = 1080\n"
                                     "  }\n"
-                                    "}\n");
+                                    "}\n"
+                                    "agent = { inbound = \"\", channel = \"\", members = {} }\n");
 
     EXPECT_TRUE(mynet::reloadConfig(configPath));
     const auto netCfg = mynet::getMynetConfig();
@@ -1201,7 +1217,7 @@ TEST(ConfigLua, LoadTransportAndTlsOnInboundAndOutbound)
                                     "    tag = \"vless-ws-lua\",\n"
                                     "    protocol = \"vless\",\n"
                                     "    host = \"127.0.0.1\",\n"
-                                    "    port = 0,\n"
+                                    "    port = 7891,\n"
                                     "    uuid = \"de04add9-5c1a-4b08-8e65-244e45cf5483\",\n"
                                     "    transport = {\n"
                                     "      type = \"ws\",\n"
@@ -1213,7 +1229,7 @@ TEST(ConfigLua, LoadTransportAndTlsOnInboundAndOutbound)
                                     "    tag = \"openai-h2-lua\",\n"
                                     "    protocol = \"openai\",\n"
                                     "    host = \"127.0.0.1\",\n"
-                                    "    port = 0,\n"
+                                    "    port = 7892,\n"
                                     "    httpVersion = \"http2\"\n"
                                     "  }\n"
                                     "}\n"
@@ -1242,7 +1258,8 @@ TEST(ConfigLua, LoadTransportAndTlsOnInboundAndOutbound)
                                     "      }\n"
                                     "    }\n"
                                     "  }\n"
-                                    "}\n");
+                                    "}\n"
+                                    "agent = { inbound = \"\", channel = \"\", members = {} }\n");
 
     ASSERT_TRUE(mynet::reloadConfig(configPath));
     const auto netCfg = mynet::getMynetConfig();

@@ -720,17 +720,16 @@ namespace mynet::agent
 
         std::string id;
         std::string role;
-        bool enabled;
+        bool enabled{true};
         bool fromConfig{false};
 
         std::string workspace;
-        std::string apiKey;
         std::string modelName;
         std::string upstreamUrl;
         std::string upstreamApiKey;
         std::string upstreamModel;
         http::HTTP_VERSION upstreamHttpVersion{http::HTTP_VERSION::HTTP1};
-        std::string upstreamOutbound;
+        std::string channel;
         std::string outbound;
         std::string toolOutbound;
         AgentConfig agentConfig{};
@@ -753,29 +752,27 @@ namespace mynet::agent
 
         inline void applySettings(const mynet::AgentConfig &c)
         {
-            enabled = c.enabled;
             workspace = c.workspace;
-            apiKey = c.apiKey;
-            modelName = c.model;
+            modelName = id;
 
-            const bool upstreamChanged = (upstreamOutbound != c.upstreamOutbound || upstreamUrl != c.upstreamUrl ||
+            const bool upstreamChanged = (channel != c.channel || upstreamUrl != c.upstreamUrl ||
                                           upstreamApiKey != c.upstreamApiKey || upstreamModel != c.upstreamModel ||
                                           upstreamHttpVersion != c.upstreamHttpVersion);
             upstreamUrl = c.upstreamUrl;
             upstreamApiKey = c.upstreamApiKey;
             upstreamModel = c.upstreamModel;
             upstreamHttpVersion = c.upstreamHttpVersion;
-            upstreamOutbound = c.upstreamOutbound;
+            channel = c.channel;
             outbound = c.outbound;
             toolOutbound = c.toolOutbound;
             agentConfig = c;
 
-            if (upstreamChanged && (configManagedDialer_ || !c.upstreamOutbound.empty() || !upstreamOutbound.empty()))
+            if (upstreamChanged && (configManagedDialer_ || !c.channel.empty() || !channel.empty()))
             {
                 dialer.reset();
                 configManagedDialer_ = false;
             }
-            if (upstreamOutbound.empty() && !upstreamUrl.empty() && dialer == nullptr)
+            if (channel.empty() && !upstreamUrl.empty() && dialer == nullptr)
             {
                 if (auto dl = DialerOpenAi::fromUrl("agent-" + id, upstreamUrl, upstreamApiKey, upstreamModel); dl)
                 {
@@ -793,17 +790,12 @@ namespace mynet::agent
             rt->role = "general";
             rt->applySettings(getAgentConfig());
             const char *ws = std::getenv("MYNET_AGENT_WORKSPACE");
-            const char *srvKey = std::getenv("OPENAI_SERVER_API_KEY");
             const char *upUrl = std::getenv("OPENAI_BASE_URL");
             const char *upKey = std::getenv("OPENAI_API_KEY");
             const char *upModel = std::getenv("OPENAI_MODEL");
             if (ws && *ws)
             {
                 rt->workspace = ws;
-            }
-            if (srvKey && *srvKey)
-            {
-                rt->apiKey = srvKey;
             }
             if (upUrl && *upUrl)
             {
@@ -1198,10 +1190,6 @@ namespace mynet::agent
 
         [[nodiscard]] inline bool enabled() const noexcept
         {
-            if (!enabled_.load(std::memory_order_acquire))
-            {
-                return false;
-            }
             std::lock_guard<std::mutex> lk(mu_);
             for (const auto &id : memberOrder_)
             {
@@ -1213,8 +1201,6 @@ namespace mynet::agent
             }
             return false;
         }
-
-        inline void setEnabled(bool v) noexcept { enabled_.store(v, std::memory_order_release); }
 
         [[nodiscard]] inline std::string defaultAgentId() const
         {
@@ -1370,7 +1356,6 @@ namespace mynet::agent
          */
         inline void applyConfig(const mynet::AgentConfig &cfg)
         {
-            enabled_.store(cfg.enabled, std::memory_order_release);
             std::lock_guard<std::mutex> lk(mu_);
 
             auto defIt = members_.find(defaultId_);
@@ -1416,12 +1401,8 @@ namespace mynet::agent
                 mem->modelAliases = mc.modelAliases;
 
                 mynet::AgentConfig effective = cfg;
-                effective.enabled = cfg.enabled && mc.enabled;
                 if (!mc.workspace.empty())
                     effective.workspace = mc.workspace;
-                if (!mc.apiKey.empty())
-                    effective.apiKey = mc.apiKey;
-                effective.model = mc.model.empty() ? mc.id : mc.model;
                 if (!mc.upstreamUrl.empty())
                     effective.upstreamUrl = mc.upstreamUrl;
                 if (!mc.upstreamApiKey.empty())
@@ -1460,7 +1441,7 @@ namespace mynet::agent
         inline void syncBindings(const handler::HandlerOutboundHttp::ClientLoopHooks &hooks,
                                  const CoreKernelBridge &bridge,
                                  const std::shared_ptr<DialerOpenAi> &upstreamDialer = nullptr,
-                                 std::string_view upstreamOutbound = {})
+                                 std::string_view channel = {})
         {
             std::lock_guard<std::mutex> lk(mu_);
             lastHooks_ = hooks;
@@ -1475,7 +1456,7 @@ namespace mynet::agent
                 auto &rt = *it->second;
                 rt.loopHooks = hooks;
                 rt.kernelBridge = bridge;
-                if (!rt.upstreamOutbound.empty() && rt.upstreamOutbound == upstreamOutbound && upstreamDialer != nullptr)
+                if (!rt.channel.empty() && rt.channel == channel && upstreamDialer != nullptr)
                 {
                     rt.dialer = upstreamDialer;
                     rt.dialer->setDefaultModel(rt.upstreamModel);
@@ -1495,10 +1476,6 @@ namespace mynet::agent
         [[nodiscard]] inline std::shared_ptr<AgentRuntime> selectAgent(std::string_view inboundTag,
                                                                        std::string_view requestedModel) const
         {
-            if (!enabled_.load(std::memory_order_acquire))
-            {
-                return nullptr;
-            }
             std::lock_guard<std::mutex> lk(mu_);
 
             // 1. 优先匹配显式点名的 model / agent id / alias
@@ -1548,17 +1525,6 @@ namespace mynet::agent
             return selectAgent(inboundTag, requestedModel) != nullptr;
         }
 
-        [[nodiscard]] inline bool validateApiKey(std::string_view inboundTag, std::string_view requestedModel,
-                                                 std::string_view bearerToken) const
-        {
-            auto rt = selectAgent(inboundTag, requestedModel);
-            if (rt == nullptr || rt->apiKey.empty())
-            {
-                return true;
-            }
-            return encoding::constantTimeEqual(bearerToken, rt->apiKey);
-        }
-
         /**
          * @brief 在 Connection 层直接承接 OpenAI 对话请求并交由命中的核内 Agent 执行
          */
@@ -1573,11 +1539,6 @@ namespace mynet::agent
                               true);
                 return;
             }
-            if (!rt->apiKey.empty())
-            {
-                // Auth already verified at inbound or allow per-member key
-            }
-
             if (sink.hasLoopScheduler())
             {
                 pool_.restart();
@@ -1677,9 +1638,7 @@ namespace mynet::agent
         [[nodiscard]] inline std::string snapshotAgentsJson() const
         {
             std::lock_guard<std::mutex> lk(mu_);
-            std::string out = "{\"enabled\":";
-            out += (enabled_.load(std::memory_order_acquire) ? "true" : "false");
-            out += ",\"defaultAgent\":";
+            std::string out = "{\"enabled\":true,\"defaultAgent\":";
             out += json::quote(defaultId_);
             out += ",\"agents\":[";
             bool first = true;
@@ -1750,7 +1709,6 @@ namespace mynet::agent
 
     private:
         mutable std::mutex mu_{};
-        std::atomic<bool> enabled_{true};
         std::string defaultId_{"default"};
         std::vector<std::string> memberOrder_{};
         std::unordered_map<std::string, std::shared_ptr<AgentRuntime>> members_{};
@@ -1838,95 +1796,6 @@ namespace mynet::agent
         }
         return std::unexpected("unsupported agent_team action: " + std::string(action));
     }
-
-    /**
-     * @brief 构建绑定至单个 AgentRuntime 的 OpenAI 入站请求处理回调（直连 OpenAiResponseSink）
-     */
-    [[nodiscard]] inline handler::OpenAiChatRequestCallback
-    makeAgentChatHandler(std::shared_ptr<AgentRuntime> rt)
-    {
-        return [rt = std::move(rt)](const openai::ChatCompletionRequest &req, handler::OpenAiResponseSink sink)
-        {
-            if (rt == nullptr)
-            {
-                sink.sendJson(500, "Internal Server Error",
-                              openai::renderErrorJson("AgentRuntime is null", "server_error"), true);
-                return;
-            }
-            if (sink.hasLoopScheduler())
-            {
-                rt->spawnWorker(
-                    [rt, req, sink = std::move(sink)](std::stop_token serverStop) mutable
-                    { detail::executeOpenAiChatRequest(rt, req, std::move(sink), nullptr, nullptr, serverStop); });
-            }
-            else
-            {
-                detail::executeOpenAiChatRequest(rt, req, std::move(sink), nullptr, nullptr, {});
-            }
-        };
-    }
-
-    /**
-     * @brief 构建直接绑定 Core AgentGroup 的 OpenAI 入站请求处理回调
-     */
-    [[nodiscard]] inline handler::OpenAiChatRequestCallback
-    makeAgentChatHandler(std::shared_ptr<AgentGroup> group, std::string inboundTag = "")
-    {
-        return [group = std::move(group), inboundTag = std::move(inboundTag)](const openai::ChatCompletionRequest &req,
-                                                                              handler::OpenAiResponseSink sink)
-        {
-            if (group == nullptr)
-            {
-                sink.sendJson(500, "Internal Server Error",
-                              openai::renderErrorJson("AgentGroup is null", "server_error"), true);
-                return;
-            }
-            group->handleOpenAiRequest(inboundTag, req, std::move(sink));
-        };
-    }
-
-    /**
-     * @brief 构建直接用于 Reactor / Proactor / Core 的 OpenAI Agent 入站接收器 (AcceptorOpenAi)
-     */
-    [[nodiscard]] inline std::shared_ptr<AcceptorOpenAi>
-    makeAgentAcceptor(std::string tag, std::string host, uint16_t port, std::shared_ptr<AgentRuntime> rt,
-                      std::string basePath = std::string(openai::kDefaultBasePath))
-    {
-        auto acc = std::make_shared<AcceptorOpenAi>(std::move(tag), std::move(host), port,
-                                                    rt != nullptr ? rt->apiKey : "", std::move(basePath), false);
-        if (rt != nullptr)
-        {
-            acc->setModels({rt->modelName});
-            acc->setOnChatRequest(makeAgentChatHandler(rt));
-            acc->setContextWindowProvider([rt](std::string_view) -> size_t
-                                          { return rt->agentConfig.maxContextTokens; });
-        }
-        return acc;
-    }
-
-    /**
-     * @brief 向后兼容 Handler 类型（等价于默认绑定全局环境变量 AgentRuntime 的 HandlerInboundOpenAi）
-     */
-    class OpenAiChatHandler final : public handler::HandlerInboundOpenAi
-    {
-    public:
-        static std::shared_ptr<AgentRuntime> defaultRuntime()
-        {
-            static std::shared_ptr<AgentRuntime> rt = AgentRuntime::fromEnv();
-            return rt;
-        }
-
-        OpenAiChatHandler()
-        {
-            auto rt = defaultRuntime();
-            if (rt != nullptr)
-            {
-                setApiKey(rt->apiKey);
-                setModels({rt->modelName});
-                setOnChatRequest(makeAgentChatHandler(rt));
-            }
-        }
-    };
 
 } // namespace mynet::agent
 

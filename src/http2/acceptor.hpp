@@ -20,6 +20,7 @@ namespace mynet
     {
     public:
         using RequestHandler = handler::HandlerInboundHttp2<>::RequestHandler;
+        using ProxyHandler = handler::HandlerInboundProxy;
 
     private:
         std::string username_{};
@@ -57,22 +58,20 @@ namespace mynet
 
         [[nodiscard]] std::unique_ptr<Handler> createHandler() override
         {
+            if (!requestHandler_)
+            {
+                auto h = std::make_unique<handler::HandlerInboundHttp2<ProxyHandler>>();
+                if (!username_.empty() || !password_.empty())
+                {
+                    std::string u = username_;
+                    std::string p = password_;
+                    h->setAuthenticator([u, p](std::string_view user, std::string_view pass)
+                                        { return user == u && (p.empty() || pass == p); });
+                }
+                return h;
+            }
             auto h = std::make_unique<handler::HandlerInboundHttp2<>>();
-            if (requestHandler_)
-            {
-                h->setRequestHandler(requestHandler_);
-            }
-            else
-            {
-                h->setProxyMode();
-            }
-            if (!username_.empty() || !password_.empty())
-            {
-                std::string u = username_;
-                std::string p = password_;
-                h->setAuthenticator([u, p](std::string_view user, std::string_view pass)
-                                    { return user == u && (p.empty() || pass == p); });
-            }
+            h->setRequestHandler(requestHandler_);
             return h;
         }
     };

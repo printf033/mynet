@@ -7,7 +7,7 @@
  * 综合 Codewhale execpolicy/command_safety.rs 与 termagent safety.rs 设计。
  */
 
-#include "agentTypes.hpp"
+#include "agent/common.hpp"
 
 #include <algorithm>
 #include <array>

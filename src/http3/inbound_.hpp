@@ -17,7 +17,7 @@
 #include "../connection.hpp"
 #include "../streamTable.hpp"
 #include "stream.hpp"
-#include "http/message.hpp"
+#include "http/common.hpp"
 #include "control.hpp"
 #include "frame.hpp"
 #include "objectPool.hpp"

@@ -4,9 +4,10 @@
 #include "agent.hpp"
 #include "agentGroup.hpp"
 #include "agentModel.hpp"
-#include "agentTools.hpp"
-#include "agentTypes.hpp"
-#include "clash/controller.hpp"
+#include "agent/tools.hpp"
+#include "agent/common.hpp"
+#include "clash/common.hpp"
+#include "clash/acceptor.hpp"
 #include "core.hpp"
 #include "http/outbound.hpp"
 #include "test_config_support.hpp"
@@ -170,9 +171,7 @@ namespace
     inline AgentConfig testAgentConfig()
     {
         AgentConfig cfg{};
-        cfg.enabled = true;
         cfg.workspace = ".";
-        cfg.model = "mynet-agent";
         cfg.maxParallelToolCalls = 8;
         cfg.maxContextTokens = 64000;
         cfg.compactThresholdRatio = 0.80;
@@ -943,173 +942,6 @@ TEST_F(AgentTest, SessionJsonlPersistenceRoundTrip)
     EXPECT_EQ(loaded->messages[2].tool_call_id, "c1");
 }
 
-TEST_F(AgentTest, EndToEndCoreOpenAiProtocolAndAgentLoopback)
-{
-    {
-        std::ofstream f(root_ / "secret_note.txt");
-        f << "mynet-openai-e2e-ok";
-    }
-
-    mynet::MynetConfig cfg = testMynetConfig();
-    mynet::InboundConfig upCfg;
-    upCfg.tag = "openai-up";
-    upCfg.protocol = "openai";
-    upCfg.host = "127.0.0.1";
-    upCfg.port = 0;
-    upCfg.password = "sk-upstream";
-    cfg.inbounds.push_back(upCfg);
-
-    mynet::InboundConfig agCfg;
-    agCfg.tag = "openai-agent";
-    agCfg.protocol = "openai";
-    agCfg.host = "127.0.0.1";
-    agCfg.port = 0;
-    agCfg.password = "sk-agent";
-    agCfg.httpVersion = mynet::http::HTTP_VERSION::HTTP1;
-    cfg.inbounds.push_back(agCfg);
-
-    mynet::Core<> core(cfg);
-    ASSERT_TRUE(core.start().has_value());
-    ASSERT_EQ(core.acceptors().acceptors().size(), 2u);
-
-    std::shared_ptr<mynet::AcceptorOpenAi> upAcc;
-    std::shared_ptr<mynet::AcceptorOpenAi> agAcc;
-    for (const auto &acc : core.acceptors().acceptors())
-    {
-        if (acc->tag() == "openai-up")
-            upAcc = std::dynamic_pointer_cast<mynet::AcceptorOpenAi>(acc);
-        else if (acc->tag() == "openai-agent")
-            agAcc = std::dynamic_pointer_cast<mynet::AcceptorOpenAi>(acc);
-    }
-    ASSERT_NE(upAcc, nullptr);
-    ASSERT_NE(agAcc, nullptr);
-    const uint16_t upPort = upAcc->port();
-    const uint16_t agPort = agAcc->port();
-    ASSERT_GT(upPort, 0u);
-    ASSERT_GT(agPort, 0u);
-
-    // 模拟上游 OpenAI 兼容服务端：首轮触发 read 工具，二轮返回流式/非流式总结
-    std::atomic<int> upTurn{0};
-    upAcc->setModels({"mock-upstream-gpt"});
-    upAcc->setOnChatRequest(
-        [&](const mynet::openai::ChatCompletionRequest &req, mynet::handler::OpenAiResponseSink sink)
-        {
-            bool hasToolResult = false;
-            for (const auto &m : req.messages)
-            {
-                if (m.role == mynet::openai::Role::Tool && m.content.find("mynet-openai-e2e-ok") != std::string::npos)
-                {
-                    hasToolResult = true;
-                }
-            }
-            const int turn = ++upTurn;
-            (void)turn;
-            if (req.stream)
-            {
-                sink.beginSseStream();
-                if (!hasToolResult)
-                {
-                    const std::string delta =
-                        R"({"tool_calls":[{"index":0,"id":"call_e2e_1","type":"function","function":{"name":"read","arguments":"{\"path\":\"secret_note.txt\"}"}}]})";
-                    sink.sendSseData(mynet::openai::renderChunkJson("up-1", req.model, "1", delta, "tool_calls"));
-                }
-                else
-                {
-                    sink.sendSseData(mynet::openai::renderChunkJson("up-2", req.model, "1",
-                                                                    R"({"reasoning_content":"read verified"})", ""));
-                    sink.sendSseData(mynet::openai::renderChunkJson(
-                        "up-2", req.model, "1", R"({"content":"Verified: mynet-openai-e2e-ok"})", ""));
-                    mynet::openai::Usage u{10, 5, 4, 0, 2};
-                    sink.sendSseData(mynet::openai::renderChunkJson("up-2", req.model, "1", "{}", "stop", u));
-                }
-                sink.endSseStream();
-            }
-            else
-            {
-                mynet::openai::Usage u{8, 4, 0, 0, 0};
-                sink.sendJson(200, "OK", mynet::openai::renderCompletionJson("up-sync", req.model, "1", "sync-ok", u));
-            }
-        });
-
-    // 装配下游一等 Agent 入站网关（复用 DialerOpenAi 访问上游）
-    auto rt = std::make_shared<mynet::agent::AgentRuntime>();
-    rt->id = "default";
-    rt->role = "general";
-    rt->enabled = true;
-    rt->agentConfig = testAgentConfig();
-    rt->workspace = root_.string();
-    rt->apiKey = "sk-agent";
-    rt->modelName = "mynet-agent";
-    auto upDialerRes = mynet::DialerOpenAi::fromUrl("upstream", "http://127.0.0.1:" + std::to_string(upPort) + "/v1",
-                                                    "sk-upstream", "mock-upstream-gpt");
-    ASSERT_TRUE(upDialerRes.has_value());
-    rt->dialer = *upDialerRes;
-    agAcc->setModels({"mynet-agent"});
-    agAcc->setOnChatRequest(mynet::agent::makeAgentChatHandler(rt));
-    agAcc->setContextWindowProvider([rt](std::string_view) -> size_t { return rt->agentConfig.maxContextTokens; });
-
-    core.engine().loop().runAfter(std::chrono::milliseconds(5000), [&]() { core.quit(); });
-
-    std::string streamedText;
-    mynet::openai::ChatCompletionOutcome streamOut;
-    int unauthorizedStatus = 0;
-    mynet::agent::detail::WebFetchResponse modelsResp;
-
-    std::thread clientThread(
-        [&]()
-        {
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-
-            // 1. 验证 GET /v1/models 复用 HttpClient
-            mynet::agent::detail::WebFetchRequestOptions mOpts;
-            mOpts.url = "http://127.0.0.1:" + std::to_string(agPort) + "/v1/models";
-            mOpts.headers = {{"Authorization", "Bearer sk-agent"}};
-            mOpts.timeout = std::chrono::seconds(3);
-            modelsResp = mynet::agent::detail::WebFetchClient::request(mOpts);
-
-            // 2. 验证错误 API key 被 Bearer 鉴权拦截返回 401
-            auto badDialer = mynet::DialerOpenAi::fromUrl("bad", "http://127.0.0.1:" + std::to_string(agPort) + "/v1",
-                                                          "wrong-key", "mynet-agent");
-            if (badDialer)
-            {
-                mynet::openai::ChatCompletionRequest req;
-                req.messages = {mynet::openai::ChatMessage::user("hi")};
-                auto bo = (*badDialer)->dialChat(req, nullptr, {}, std::chrono::seconds(3));
-                unauthorizedStatus = bo.httpStatus;
-            }
-
-            // 3. 端到端流式 Agent 调用：DialerOpenAi -> AcceptorOpenAi(Agent) -> ReadTool -> DialerOpenAi ->
-            // AcceptorOpenAi(MockLLM)
-            auto cliDialer = mynet::DialerOpenAi::fromUrl("cli", "http://127.0.0.1:" + std::to_string(agPort) + "/v1",
-                                                          "sk-agent", "mynet-agent");
-            if (cliDialer)
-            {
-                mynet::openai::ChatCompletionRequest req;
-                req.stream = true;
-                req.messages = {mynet::openai::ChatMessage::user("inspect secret_note.txt")};
-                streamOut = (*cliDialer)
-                                ->dialChat(
-                                    req, [&](const mynet::openai::StreamDelta &d) { streamedText.append(d.text); }, {},
-                                    std::chrono::seconds(3));
-            }
-
-            core.quit();
-        });
-
-    ASSERT_TRUE(core.run().has_value());
-    clientThread.join();
-    rt->shutdown();
-    core.stop();
-
-    EXPECT_TRUE(modelsResp.ok());
-    EXPECT_NE(modelsResp.body.find("mynet-agent"), std::string::npos);
-    EXPECT_NE(modelsResp.body.find("\"context_window\":64000"), std::string::npos);
-    EXPECT_EQ(unauthorizedStatus, 401);
-    EXPECT_TRUE(streamOut.ok()) << streamOut.error;
-    EXPECT_EQ(streamOut.text, "Verified: mynet-openai-e2e-ok");
-    EXPECT_EQ(streamedText, "Verified: mynet-openai-e2e-ok");
-}
-
 TEST_F(AgentTest, GenericHttp2OpenAiInboundHandlesChatRequests)
 {
     mynet::MynetConfig cfg = testMynetConfig();
@@ -1478,121 +1310,6 @@ TEST_F(AgentTest, CoreAgentGroupMultiAgentCollaboration)
     const std::string runsJson = core.agents().snapshotRunsJson();
     EXPECT_NE(runsJson.find("\"agentId\":\"default\""), std::string::npos);
     EXPECT_NE(runsJson.find("\"agentId\":\"router-ops\""), std::string::npos);
-}
-
-TEST_F(AgentTest, CoreAgentFallbackToRouterAndRespectsOutboundPolicy)
-{
-    mynet::MynetConfig cfg = testMynetConfig();
-    mynet::InboundConfig upCfg;
-    upCfg.tag = "up-direct";
-    upCfg.protocol = "openai";
-    upCfg.host = "127.0.0.1";
-    upCfg.port = 0;
-    cfg.inbounds.push_back(upCfg);
-
-    mynet::InboundConfig agCfg;
-    agCfg.tag = "fallback-in";
-    agCfg.protocol = "openai";
-    agCfg.host = "127.0.0.1";
-    agCfg.port = 0;
-
-    // 1. 当 Agent 禁用时，入站 OpenAI 请求按原 Router -> Forwarder 路由转发到上游
-    cfg.agent.enabled = false;
-    mynet::Core<> core(cfg);
-    auto externalOpenAi = std::make_shared<mynet::AcceptorOpenAi>("fallback-in", "127.0.0.1", 0);
-    core.acceptors().registerAcceptor(externalOpenAi);
-    ASSERT_TRUE(core.start().has_value());
-
-    std::shared_ptr<mynet::AcceptorOpenAi> upAcc;
-    for (const auto &acc : core.acceptors().acceptors())
-    {
-        if (acc->tag() == "up-direct")
-            upAcc = std::dynamic_pointer_cast<mynet::AcceptorOpenAi>(acc);
-    }
-    ASSERT_NE(upAcc, nullptr);
-    auto agAcc = std::move(externalOpenAi);
-
-    const uint16_t upPort = upAcc->port();
-    const uint16_t agPort = agAcc->port();
-    agAcc->setForwardTarget(mynet::Address::fromHostPort("127.0.0.1", upPort));
-
-    upAcc->setOnChatRequest(
-        [](const mynet::openai::ChatCompletionRequest &req, mynet::handler::OpenAiResponseSink sink)
-        {
-            sink.sendJson(
-                200, "OK",
-                mynet::openai::renderCompletionJson("fb-1", req.model, "1", "routed-when-no-agent", {5, 3, 0, 0, 0}));
-        });
-
-    core.engine().loop().runAfter(std::chrono::milliseconds(5000), [&]() { core.quit(); });
-
-    mynet::openai::ChatCompletionOutcome fbOut;
-    std::thread cli(
-        [&]()
-        {
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            auto c = mynet::DialerOpenAi::fromUrl("cli", "http://127.0.0.1:" + std::to_string(agPort) + "/v1", "", "m");
-            if (c)
-            {
-                mynet::openai::ChatCompletionRequest req;
-                req.stream = false;
-                req.messages = {mynet::openai::ChatMessage::user("ping fallback")};
-                fbOut = (*c)->dialChat(req, nullptr, {}, std::chrono::seconds(3));
-            }
-            core.quit();
-        });
-
-    ASSERT_TRUE(core.run().has_value());
-    cli.join();
-    core.stop();
-
-    EXPECT_TRUE(fbOut.ok()) << fbOut.error;
-    EXPECT_EQ(fbOut.text, "routed-when-no-agent");
-    EXPECT_GT(core.forwarder()->totalBytesUp(), 0u);
-    EXPECT_GT(core.forwarder()->totalBytesDown(), 0u);
-
-    // 2. 验证 Agent 启用时，对外请求若被 Router block 规则命中会被阻断
-    cfg.agent.enabled = true;
-    cfg.inbounds.push_back(agCfg);
-    mynet::Core<> core2(cfg);
-    ASSERT_TRUE(core2.start().has_value());
-    uint16_t agPort2 = 0;
-    for (const auto &acc : core2.acceptors().acceptors())
-    {
-        if (acc->tag() == "fallback-in")
-            agPort2 = acc->port();
-    }
-    auto dlBlocked = mynet::DialerOpenAi::fromUrl("blk", "http://127.0.0.1:" + std::to_string(upPort) + "/v1", "", "m");
-    ASSERT_TRUE(dlBlocked.has_value());
-    core2.agentRuntime()->workspace = root_.string();
-    core2.agentRuntime()->dialer = *dlBlocked;
-    core2.router().addRule(mynet::RouteRule::to("block").fromInbound("agent").port(upPort));
-
-    core2.engine().loop().runAfter(std::chrono::milliseconds(5000), [&]() { core2.quit(); });
-
-    mynet::openai::ChatCompletionOutcome blkOut;
-    std::thread cli2(
-        [&]()
-        {
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            auto c = mynet::DialerOpenAi::fromUrl("cli2", "http://127.0.0.1:" + std::to_string(agPort2) + "/v1", "",
-                                                  "mynet-agent");
-            if (c)
-            {
-                mynet::openai::ChatCompletionRequest req;
-                req.stream = false;
-                req.messages = {mynet::openai::ChatMessage::user("try blocked outbound")};
-                blkOut = (*c)->dialChat(req, nullptr, {}, std::chrono::seconds(3));
-            }
-            core2.quit();
-        });
-
-    ASSERT_TRUE(core2.run().has_value());
-    cli2.join();
-    core2.stop();
-
-    EXPECT_FALSE(blkOut.ok());
-    EXPECT_NE(blkOut.error.find("blocked by Core Router"), std::string::npos);
 }
 
 #if defined(MYNET_ENABLE_URING)

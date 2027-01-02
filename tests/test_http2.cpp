@@ -3,7 +3,8 @@
 // 并从响应队列中读回其回复，这是上层唯一实际依赖的接口。
 #include "configHolder.hpp"
 #include "connection.hpp"
-#include "http/message.hpp"
+#include "http/common.hpp"
+#include "http/inbound.hpp"
 #include "http2/acceptor.hpp"
 #include "http2/frame.hpp"
 #include "http2/inbound.hpp"
@@ -66,7 +67,7 @@ TEST(OpenAiHttp2, FiltersHopByHopHeadersAndUsesUrlScheme)
         {"TE", "trailers"},
     };
 
-    handler::HandlerOutboundOpenAiHttp2 client("api.example", 8443, "/v1", "", std::move(request),
+    handler::HandlerOutboundOpenAi<handler::HandlerOutboundHttp2> client("api.example", 8443, "/v1", "", std::move(request),
                                                Address::fromHostPort("api.example", 8443), nullptr, nullptr, nullptr,
                                                true);
     client.handle();
@@ -111,9 +112,9 @@ TEST(OpenAiHttp2, ReusesHttp2ClientForStreamingSseResponse)
     request.model = "test-model";
     request.stream = true;
     request.messages = {openai::ChatMessage::user("hello")};
-    auto state = std::make_shared<handler::HandlerOutboundOpenAi::SharedState>();
+    auto state = std::make_shared<handler::HandlerOutboundOpenAi<>::SharedState>();
     std::vector<openai::StreamDelta> deltas;
-    handler::HandlerOutboundOpenAiHttp2 client("api.example", 443, "/v1", "", std::move(request),
+    handler::HandlerOutboundOpenAi<handler::HandlerOutboundHttp2> client("api.example", 443, "/v1", "", std::move(request),
                                                Address::fromHostPort("api.example", 443), state,
                                                [&deltas](const openai::StreamDelta &delta) { deltas.push_back(delta); });
     client.handle();
@@ -151,7 +152,7 @@ TEST(OpenAiHttp1, ReusesHttp1ClientForStreamingSseResponse)
     request.model = "test-model";
     request.stream = true;
     request.messages = {openai::ChatMessage::user("hello")};
-    auto state = std::make_shared<handler::HandlerOutboundOpenAi::SharedState>();
+    auto state = std::make_shared<handler::HandlerOutboundOpenAi<>::SharedState>();
     std::vector<openai::StreamDelta> deltas;
     handler::HandlerOutboundOpenAi client("api.example", 80, "/v1", "", std::move(request),
                                           Address::fromHostPort("api.example", 80), state,
@@ -192,12 +193,18 @@ TEST(OpenAiHttp1, SendsChunkedStreamingRequestThroughGenericHttpInbound)
     }
 
     bool received = false;
-    handler::HandlerInboundOpenAi inbound;
-    inbound.setOnChatRequest([&received](const openai::ChatCompletionRequest &parsed, handler::OpenAiResponseSink sink)
-                             {
-                                 received = parsed.stream;
-                                 sink.sendJson(200, "OK", R"({"choices":[]})");
-                             });
+    handler::HandlerInboundHttp inbound;
+    inbound.setStreamHandlerFactory([&received]() -> std::shared_ptr<http::StreamHandler>
+    {
+        auto app = std::make_shared<handler::HandlerInboundOpenAi>();
+        app->setOnChatRequest([&received](const openai::ChatCompletionRequest &parsed,
+                                          handler::OpenAiResponseSink sink)
+                              {
+                                  received = parsed.stream;
+                                  sink.sendJson(200, "OK", R"({"choices":[]})");
+                              });
+        return app;
+    });
     for (size_t offset = 0; offset < wire.size(); offset += 7)
     {
         ASSERT_TRUE(inbound.appendRequest(std::string_view(wire).substr(offset, 7)));
@@ -246,8 +253,8 @@ TEST(OpenAiHttp2, FallsBackToHttp1WhenTlsDoesNotNegotiateH2)
         request.model = "test-model";
         request.messages = {openai::ChatMessage::user("hello")};
 
-        auto state = std::make_shared<handler::HandlerOutboundOpenAiHttp2::SharedState>();
-        handler::HandlerOutboundOpenAiHttp2 client("api.example", 443, "/v1", "", std::move(request),
+        auto state = std::make_shared<handler::HandlerOutboundOpenAi<handler::HandlerOutboundHttp2>::SharedState>();
+        handler::HandlerOutboundOpenAi<handler::HandlerOutboundHttp2> client("api.example", 443, "/v1", "", std::move(request),
                                                    Address::fromHostPort("api.example", 443), state, nullptr, nullptr,
                                                    true);
         client.addTransportLayer(std::make_unique<TestAlpnTransport>(protocol));
@@ -294,9 +301,14 @@ TEST(OpenAiLogging, LogsLocalRequestAndResponseBodiesAtTrace)
     logger.setConfig(std::move(testConfig));
     logger.setSuppressLevel(mylog::LEVEL::TRACE);
 
-    handler::HandlerInboundOpenAi inbound;
-    inbound.setOnChatRequest([](const openai::ChatCompletionRequest &, handler::OpenAiResponseSink sink)
-                             { sink.sendJson(200, "OK", R"({"choices":[{"message":{"content":"pong"}}]})"); });
+    handler::HandlerInboundHttp inbound;
+    inbound.setStreamHandlerFactory([]() -> std::shared_ptr<http::StreamHandler>
+    {
+        auto app = std::make_shared<handler::HandlerInboundOpenAi>();
+        app->setOnChatRequest([](const openai::ChatCompletionRequest &, handler::OpenAiResponseSink sink)
+                              { sink.sendJson(200, "OK", R"({"choices":[{"message":{"content":"pong"}}]})"); });
+        return app;
+    });
 
     const std::string body = R"({"model":"test-model","messages":[{"role":"user","content":"ping你好"}]})";
     const std::string request = std::format(
@@ -312,7 +324,7 @@ TEST(OpenAiLogging, LogsLocalRequestAndResponseBodiesAtTrace)
     openai::ChatCompletionRequest upstreamRequest;
     upstreamRequest.model = "upstream-model";
     upstreamRequest.messages = {openai::ChatMessage::user("upstream ping")};
-    auto upstreamState = std::make_shared<handler::HandlerOutboundOpenAi::SharedState>();
+    auto upstreamState = std::make_shared<handler::HandlerOutboundOpenAi<>::SharedState>();
     handler::HandlerOutboundOpenAi upstream("api.example", 443, "/v1", "test-key", std::move(upstreamRequest),
                                             Address::fromHostPort("api.example", 443), upstreamState);
     upstream.handle();
@@ -329,12 +341,16 @@ TEST(OpenAiLogging, LogsLocalRequestAndResponseBodiesAtTrace)
 
 TEST(OpenAiInbound, MalformedHttpRequestReturnsBadRequestAndClosesConnection)
 {
-    handler::HandlerInboundOpenAi inbound;
+    handler::HandlerInboundHttp inbound;
+    inbound.setStreamHandlerFactory([]() -> std::shared_ptr<http::StreamHandler>
+    {
+        return std::make_shared<handler::HandlerInboundOpenAi>();
+    });
     ASSERT_TRUE(inbound.appendRequest("GET / HTTP/1.1\r\nBad Header\r\n\r\n"));
 
     inbound.handle();
 
-    EXPECT_TRUE(inbound.parseFailed());
+    EXPECT_EQ(inbound.inboundStage(), handler::InboundStage::ERROR);
     EXPECT_TRUE(inbound.closeAfterResponse());
     std::string response;
     while (inbound.hasResponse())
@@ -3134,8 +3150,7 @@ TEST(HandlerInboundHttp2, TrailersEndTheStreamWithoutLookingLikeASecondRequest)
 
 TEST(HandlerInboundHttp2, ProxyModeHandlesControlFramesAndContinuation)
 {
-    HandlerInboundHttp2<> server;
-    server.setProxyMode();
+    HandlerInboundHttp2<handler::HandlerInboundProxy> server;
 
     std::string wire;
     wire.append(HandlerInboundHttp2<>::kClientPreface);
@@ -3164,7 +3179,8 @@ TEST(HandlerInboundHttp2, ProxyModeHandlesControlFramesAndContinuation)
     server.handle();
 
     EXPECT_EQ(server.inboundStage(), handler::InboundStage::STREAMING);
-    EXPECT_EQ(server.target().toString(), "example.com:443");
+    ASSERT_NE(server.dataHandler(), nullptr);
+    EXPECT_EQ(server.dataHandler()->target().toString(), "example.com:443");
 
     // Verify SETTINGS ACK, PING ACK, and 200 HEADERS were sent
     std::string out;
@@ -3213,8 +3229,7 @@ TEST(HandlerInboundHttp2, ProxyModeHandlesControlFramesAndContinuation)
 
 TEST(HandlerInboundHttp2, ProxyModeRejectsInvalidSettingsWithGoaway)
 {
-    HandlerInboundHttp2<> server;
-    server.setProxyMode();
+    HandlerInboundHttp2<handler::HandlerInboundProxy> server;
 
     std::string wire;
     wire.append(HandlerInboundHttp2<>::kClientPreface);
@@ -3782,8 +3797,7 @@ TEST(HandlerInboundHttp2, ProxyModeHandlesMaxHeaderListSizeAndSettingsFlood)
 {
     // 1) Settings flood in proxy mode
     {
-        HandlerInboundHttp2<> server;
-        server.setProxyMode();
+        HandlerInboundHttp2<handler::HandlerInboundProxy> server;
         std::string wire;
         wire.append(HandlerInboundHttp2<>::kClientPreface);
         for (int i = 0; i < 20; ++i)
@@ -3816,8 +3830,7 @@ TEST(HandlerInboundHttp2, ProxyModeHandlesMaxHeaderListSizeAndSettingsFlood)
 
     // 2) MAX_HEADER_LIST_SIZE in proxy mode
     {
-        HandlerInboundHttp2<> server;
-        server.setProxyMode();
+        HandlerInboundHttp2<handler::HandlerInboundProxy> server;
         std::string wire;
         wire.append(HandlerInboundHttp2<>::kClientPreface);
         appendFrame(wire, FrameView{.streamId = 0,

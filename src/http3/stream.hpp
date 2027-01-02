@@ -13,7 +13,7 @@
  */
 
 #include "../stream.hpp"
-#include "../http/message.hpp"
+#include "../http/common.hpp"
 
 #include <atomic>
 #include <cstdint>

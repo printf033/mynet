@@ -1,9 +1,9 @@
 #pragma once
 
 /**
- * @file openai/openai.hpp
+ * @file openai/common.hpp
  * @brief OpenAI 兼容协议核心编解码与出站状态机处理器
- *        (OpenAiRequestProcessor / HandlerOutboundOpenAi)。
+ *        (HandlerInboundOpenAi / HandlerOutboundOpenAi)。
  *
  * 与 vless/trojan/http 等协议对齐并深度复用 mynet 基础设施：
  *  - HTTP 入站解析：复用通用 HTTP/1、HTTP/2 inbound；出站复用共享 HTTP client；
@@ -22,7 +22,7 @@
 #include "../config/log.hpp"
 #include "../encoding.hpp"
 #include "../handler.hpp"
-#include "../http/message.hpp"
+#include "../http/common.hpp"
 #include "../http/serializer.hpp"
 #include <atomic>
 #include <cctype>

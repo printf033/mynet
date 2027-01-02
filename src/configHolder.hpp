@@ -393,6 +393,7 @@ namespace mynet
         bool enableSniffing;  ///< 是否启用首包域名与协议嗅探
         std::string uuid;     ///< VLESS 用户 UUID (可选)
         std::string flow;     ///< VLESS 流控 (如 "xtls-rprx-vision")
+        bool enabled{true};   ///< 入站是否启用；TUN 必须在 Lua 中显式配置
         std::string ifName;   ///< TUN 设备名称 (TUN 专用)
         std::string inetIp;   ///< TUN 本地 IPv4 (TUN 专用)
         std::string inetMask; ///< TUN 掩码 (TUN 专用)
@@ -511,13 +512,11 @@ namespace mynet
         std::string role;
         bool enabled;
         std::string workspace;
-        std::string apiKey;
-        std::string model;
         std::string upstreamUrl;
         std::string upstreamApiKey;
         std::string upstreamModel;
         std::optional<http::HTTP_VERSION> upstreamHttpVersion;
-        std::string upstreamOutbound; ///< OpenAI API 上游 outbound tag
+        std::string channel; ///< OpenAI API channel
         std::string outbound;     ///< 大模型 API 出站策略（""/"router"=跟随路由, "direct"=直连, "block"=阻断, 其余=指定出站 tag）
         std::string toolOutbound; ///< 工具网络请求（如 web_fetch）出站策略（""=继承 outbound）
         std::string systemPrompt;
@@ -531,15 +530,13 @@ namespace mynet
      */
     struct AgentConfig
     {
-        bool enabled;
         std::string workspace;
-        std::string apiKey;
-        std::string model;
+        std::string inbound; ///< Agent 对外 HTTP 入站 tag，留空表示不绑定对外 API
         std::string upstreamUrl;
         std::string upstreamApiKey;
         std::string upstreamModel;
         http::HTTP_VERSION upstreamHttpVersion{http::HTTP_VERSION::HTTP1};
-        std::string upstreamOutbound; ///< OpenAI API 上游 outbound tag
+        std::string channel; ///< OpenAI API channel
         std::string outbound;     ///< 大模型 API 出站策略（""/"router"=跟随路由, "direct"=直连, "block"=阻断, 其余=指定出站 tag）
         std::string toolOutbound; ///< 工具网络请求（如 web_fetch）出站策略（""=继承 outbound）
         std::string systemPrompt;
@@ -688,15 +685,9 @@ namespace mynet
         {"geo.geoSitePath", ReloadMode::Startup},
         {"geo.autoReload", ReloadMode::Startup},
         // ---- agent ----
-        {"agent.enabled", ReloadMode::Hot},
         {"agent.workspace", ReloadMode::Hot},
-        {"agent.apiKey", ReloadMode::Hot},
-        {"agent.model", ReloadMode::Hot},
-        {"agent.upstreamOutbound", ReloadMode::Hot},
-        {"agent.upstreamUrl", ReloadMode::Hot},
-        {"agent.upstreamApiKey", ReloadMode::Hot},
-        {"agent.upstreamModel", ReloadMode::Hot},
-        {"agent.upstreamHttpVersion", ReloadMode::Hot},
+        {"agent.inbound", ReloadMode::Hot},
+        {"agent.channel", ReloadMode::Hot},
         {"agent.outbound", ReloadMode::Hot},
         {"agent.toolOutbound", ReloadMode::Hot},
         {"agent.systemPrompt", ReloadMode::Hot},

@@ -2,7 +2,7 @@
 
 #include "../handler.hpp"
 #include "parser.hpp"
-#include "message.hpp"
+#include "common.hpp"
 #include "serializer.hpp"
 #include <atomic>
 #include <memory>
@@ -14,6 +14,7 @@ namespace mynet::handler
     {
     public:
         using RequestHandler = std::function<void(http::IncomingRequest)>;
+        using StreamHandlerFactory = http::StreamHandlerFactory;
         using AuthCallback = std::function<bool(std::string_view user, std::string_view pass)>;
 
     private:
@@ -42,6 +43,7 @@ namespace mynet::handler
             bool suppressBody{false};
             bool chunked{false};
             bool started{false};
+            std::shared_ptr<http::StreamHandler> streamHandler{};
         };
 
         struct RequestReaderTraits
@@ -79,6 +81,7 @@ namespace mynet::handler
         };
 
         RequestHandler requestHandler_{};
+        StreamHandlerFactory streamHandlerFactory_{};
         AuthCallback authCallback_{nullptr};
         StreamState streamState_{StreamState::PARSING};
         size_t parserBytes_{0};
@@ -134,6 +137,19 @@ namespace mynet::handler
         {
             requestHandler_ = std::move(requestHandler);
             parser_.enableStreamingBody(static_cast<bool>(requestHandler_));
+        }
+
+        void setStreamHandlerFactory(StreamHandlerFactory factory) noexcept
+        {
+            streamHandlerFactory_ = std::move(factory);
+            requestHandler_ = [this](http::IncomingRequest incoming)
+            {
+                if (incoming.streamHandler)
+                {
+                    incoming.streamHandler->onRequest(std::move(incoming));
+                }
+            };
+            parser_.enableStreamingBody(static_cast<bool>(requestHandler_) || static_cast<bool>(streamHandlerFactory_));
         }
 
         void setAuthenticator(AuthCallback cb) noexcept { authCallback_ = std::move(cb); }
@@ -549,6 +565,14 @@ namespace mynet::handler
             context->headRequest = http::iequals(head.method, http::method::kHead);
             context->postTask = loopSchedulerPost();
             context->isInLoopThread = loopSchedulerInThread();
+            if (streamHandlerFactory_)
+            {
+                context->streamHandler = streamHandlerFactory_();
+                if (context->streamHandler == nullptr)
+                {
+                    return;
+                }
+            }
             activeResponse_ = context;
             const std::weak_ptr<ResponseContext> weakContext = context;
             context->detachToken = addExternalDetachHook([weakContext] {
@@ -565,6 +589,10 @@ namespace mynet::handler
             http::ResponseSink sink =
                 http::MessageSinkAdapter<HandlerInboundHttp, ResponseContext, http::ResponseHead,
                                          ResponseSinkTraits>::create(context);
+            const auto forward = [this](const http::RequestHead &request, std::string_view body)
+            {
+                return forwardRequest(request, body);
+            };
 
             streamState_ = StreamState::STREAMING;
             setStage(InboundStage::STREAMING);
@@ -574,6 +602,24 @@ namespace mynet::handler
                     .head = std::move(head),
                     .body = std::move(bodyReader),
                     .response = std::move(sink),
+                    .transport = this,
+                    .forward = forward,
+                    .streamHandler = context->streamHandler,
+                });
+                if (isConnectMethod_ && isActive(*context) && !context->requestCompleted)
+                {
+                    completeRequestBody(*context);
+                }
+            }
+            else if (context->streamHandler)
+            {
+                context->streamHandler->onRequest(http::IncomingRequest{
+                    .head = std::move(head),
+                    .body = std::move(bodyReader),
+                    .response = std::move(sink),
+                    .transport = this,
+                    .forward = forward,
+                    .streamHandler = context->streamHandler,
                 });
                 if (isConnectMethod_ && isActive(*context) && !context->requestCompleted)
                 {

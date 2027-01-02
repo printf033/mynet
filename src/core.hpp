@@ -159,6 +159,10 @@ namespace mynet
             // 装配入站接收器
             for (const auto &inCfg : cfg.inbounds)
             {
+                if (!inCfg.enabled)
+                {
+                    continue;
+                }
                 // Network listeners require an explicit port. Port 0 must never
                 // reach Acceptor::listen(), where it would request an ephemeral port.
                 if (inCfg.port == 0 && inCfg.protocol != "tun")
@@ -344,21 +348,19 @@ namespace mynet
                     {
                         openaiAcc->useHttpInbound<handler::HandlerInboundHttp>();
                     }
-                    if (openaiAcc->apiKey().empty() && agentGroup_ != nullptr)
+                    const bool bindAgent = !mynetConfig_->agent.inbound.empty() &&
+                                           mynetConfig_->agent.inbound == inCfg.tag;
+                    if (bindAgent)
                     {
-                        if (auto def = agentGroup_->defaultRuntime(); def != nullptr && !def->apiKey.empty())
-                        {
-                            openaiAcc->setApiKey(def->apiKey);
-                        }
-                    }
-                    const std::string tagForCb = inCfg.tag;
-                    AcceptorOpenAi *openaiAccPtr = openaiAcc.get();
-                    openaiAcc->setModelsProvider(
-                        [this]() -> std::vector<std::string>
-                        {
-                            return (agentGroup_ != nullptr && agentGroup_->enabled()) ? agentGroup_->listModelIds()
-                                                                                      : std::vector<std::string>{};
-                        });
+                        const std::string tagForCb = inCfg.tag;
+                        AcceptorOpenAi *openaiAccPtr = openaiAcc.get();
+                        openaiAcc->setModelsProvider(
+                            [this]() -> std::vector<std::string>
+                            {
+                                return (agentGroup_ != nullptr && agentGroup_->enabled())
+                                           ? agentGroup_->listModelIds()
+                                           : std::vector<std::string>{};
+                            });
                     openaiAcc->setContextWindowProvider(
                         [this](std::string_view model) -> size_t
                         { return (agentGroup_ != nullptr) ? agentGroup_->modelContextWindow(model) : 0; });
@@ -387,6 +389,7 @@ namespace mynet
                                                                   "service_unavailable"),
                                           true);
                         });
+                    }
                     acc = std::move(openaiAcc);
                 }
                 else if (inCfg.protocol == "datagram" || inCfg.protocol == "udp")
@@ -1560,12 +1563,13 @@ namespace mynet
                                     }
                                     const std::string inboundTag = acc->tag();
                                     const uint16_t inboundPort = acc->port();
-                                    auto dispatched = std::make_shared<bool>(false);
-                                    h->setOnRequest(
-                                        [this, h, inboundTag, inboundPort, dispatched](uint8_t cmd, const Address &target)
+                                    h->setOnRequestChannel(
+                                        [this, h, inboundTag, inboundPort](Handler &dataHandler, uint8_t cmd,
+                                                                                       const Address &target,
+                                                                                       std::shared_ptr<Stream> channel)
                                         {
                                             (void)cmd;
-                                            if (*dispatched || h->fd() < 0)
+                                            if (h->fd() < 0)
                                             {
                                                 return;
                                             }
@@ -1575,12 +1579,10 @@ namespace mynet
                                             {
                                                 LOG_WARN("Acceptor [{}]: Rejected self-loop target '{}'",
                                                          inboundTag, target.toString());
-                                                *dispatched = true;
-                                                h->setCloseAfterResponse(true);
+                                                 dataHandler.setCloseAfterResponse(true);
                                                 return;
                                             }
-                                            *dispatched = true;
-                                            auto res = dispatch(*h, h->fd(), inboundTag, true, true);
+                                            auto res = dispatch(dataHandler, h->fd(), inboundTag, true, true, std::move(channel));
                                             if (res.ok() && res.session != nullptr)
                                             {
                                                 LOG_INFO(
@@ -1594,21 +1596,13 @@ namespace mynet
                                             {
                                                 LOG_ERROR("Acceptor [{}]: Failed to dispatch target: status {}",
                                                           inboundTag, static_cast<int>(res.status));
-                                                h->setCloseAfterResponse(true);
+                                                dataHandler.setCloseAfterResponse(true);
                                             }
                                         });
 
                                     if (auto *openaiAcc = dynamic_cast<AcceptorOpenAi *>(acc.get());
                                         openaiAcc != nullptr && !openaiAcc->hasChatCallback())
                                     {
-                                        if (openaiAcc->apiKey().empty() && agentGroup_ != nullptr)
-                                        {
-                                            if (auto def = agentGroup_->defaultRuntime();
-                                                def != nullptr && !def->apiKey.empty())
-                                            {
-                                                openaiAcc->setApiKey(def->apiKey);
-                                            }
-                                        }
                                         AcceptorOpenAi *openaiAccPtr = openaiAcc;
                                         openaiAcc->setModelsProvider(
                                             [this]() -> std::vector<std::string>
@@ -1800,9 +1794,9 @@ namespace mynet
 
             std::shared_ptr<DialerOpenAi> upstreamDialer;
             const auto agentCfg = mynetConfig_->agent;
-            if (dialerManager_ != nullptr && !agentCfg.upstreamOutbound.empty())
+            if (dialerManager_ != nullptr && !agentCfg.channel.empty())
             {
-                auto configured = dialerManager_->get(agentCfg.upstreamOutbound);
+                auto configured = dialerManager_->get(agentCfg.channel);
                 upstreamDialer = std::dynamic_pointer_cast<DialerOpenAi>(configured);
                 if (upstreamDialer != nullptr)
                 {
@@ -1811,7 +1805,7 @@ namespace mynet
                     upstreamDialer->setHttpVersion(agentCfg.upstreamHttpVersion);
                 }
             }
-            agentGroup_->syncBindings(hooks, bridge, upstreamDialer, agentCfg.upstreamOutbound);
+            agentGroup_->syncBindings(hooks, bridge, upstreamDialer, agentCfg.channel);
         }
     };
 

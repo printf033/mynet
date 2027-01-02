@@ -1,5 +1,5 @@
 #include "../src/http2/transport.hpp"
-#include "../src/http/httpupgrade.hpp"
+#include "../src/http/transport.hpp"
 #include "../src/mux/singmux.hpp"
 #include "../src/quic/transport.hpp"
 #include "../src/shadowsocks/ss2022.hpp"

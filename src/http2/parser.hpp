@@ -2,7 +2,7 @@
 
 #include "frame.hpp"
 #include "hpack.hpp"
-#include "protocol.hpp"
+#include "common.hpp"
 #include <algorithm>
 #include <expected>
 #include <optional>
@@ -24,6 +24,30 @@ namespace mynet::http2
         STREAM_ERROR code{STREAM_ERROR::PROTOCOL_ERROR};
         std::string_view reason{};
     };
+
+    [[nodiscard]] inline std::expected<std::string_view, HeaderBlockParseError>
+    unframePaddedPayload(const FrameView &frame) noexcept
+    {
+        std::string_view body(frame.payload);
+        if (!frame.hasFlag(::mynet::FrameFlags::kPadded))
+        {
+            return body;
+        }
+        if (body.empty()) [[unlikely]]
+        {
+            return std::unexpected(
+                HeaderBlockParseError{STREAM_ERROR::PROTOCOL_ERROR, "PADDED with an empty payload"});
+        }
+        const size_t padding = static_cast<unsigned char>(body.front());
+        body.remove_prefix(1);
+        if (padding > body.size()) [[unlikely]]
+        {
+            return std::unexpected(HeaderBlockParseError{
+                STREAM_ERROR::PROTOCOL_ERROR, "padding longer than the payload it is padding"});
+        }
+        body.remove_suffix(padding);
+        return body;
+    }
 
     class HeaderBlockParser
     {
@@ -52,23 +76,12 @@ namespace mynet::http2
                     HeaderBlockParseError{STREAM_ERROR::PROTOCOL_ERROR, "HEADERS on a stream the peer may not open"});
             }
 
-            std::string_view block = frame.payload;
-            if (frame.hasFlag(::mynet::FrameFlags::kPadded))
+            auto unframed = unframePaddedPayload(frame);
+            if (!unframed)
             {
-                if (block.empty())
-                {
-                    return std::unexpected(
-                        HeaderBlockParseError{STREAM_ERROR::PROTOCOL_ERROR, "PADDED with an empty payload"});
-                }
-                const size_t padding = static_cast<unsigned char>(block.front());
-                block.remove_prefix(1);
-                if (padding > block.size())
-                {
-                    return std::unexpected(HeaderBlockParseError{STREAM_ERROR::PROTOCOL_ERROR,
-                                                                 "padding longer than the payload it is padding"});
-                }
-                block.remove_suffix(padding);
+                return std::unexpected(unframed.error());
             }
+            std::string_view block = *unframed;
             if (frame.hasFlag(::mynet::FrameFlags::kPriority))
             {
                 if (block.size() < 5)

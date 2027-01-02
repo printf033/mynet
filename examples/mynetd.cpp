@@ -10,7 +10,8 @@
  * 5. 支持 -t 拓扑语法校验、-d 后台守护运行、SIGHUP 沙箱化 Lua 配置热重载与 SIGINT/SIGTERM 平滑停机。
  */
 
-#include "clash/controller.hpp"
+#include "clash/common.hpp"
+#include "clash/acceptor.hpp"
 #include "core.hpp"
 #include "throne/service.hpp"
 #include "config/log.hpp"

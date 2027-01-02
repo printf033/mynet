@@ -4,7 +4,7 @@
 #include "../http/outbound.hpp"
 #include "../http2/outbound.hpp"
 #include "../http3/outbound.hpp"
-#include "protocol.hpp"
+#include "common.hpp"
 
 #include <type_traits>
 
@@ -26,8 +26,8 @@ namespace mynet::handler
         bool retryHttp1{false};
     };
 
-    template <typename HttpOutboundT>
-    class HandlerOutboundOpenAiClient : public HttpOutboundT
+    template <typename HttpOutboundT = HandlerOutboundHttp>
+    class HandlerOutboundOpenAi : public HttpOutboundT
     {
     public:
         using DeltaCallback = std::function<void(const openai::StreamDelta &)>;
@@ -55,13 +55,13 @@ namespace mynet::handler
         CompleteCallback onComplete_{nullptr};
 
     public:
-        explicit HandlerOutboundOpenAiClient(const Address &target)
+        explicit HandlerOutboundOpenAi(const Address &target)
             : HttpOutboundT(target)
         {
             this->setTarget(target);
         }
 
-        HandlerOutboundOpenAiClient(std::string host, uint16_t port, std::string basePath, std::string apiKey,
+        HandlerOutboundOpenAi(std::string host, uint16_t port, std::string basePath, std::string apiKey,
                                     openai::ChatCompletionRequest req, const Address &target,
                                     std::shared_ptr<SharedState> state = nullptr, DeltaCallback onDelta = nullptr,
                                     CompleteCallback onComplete = nullptr, bool secureTransport = false)
@@ -327,9 +327,6 @@ namespace mynet::handler
         }
     };
 
-    using HandlerOutboundOpenAi = HandlerOutboundOpenAiClient<HandlerOutboundHttp>;
-    using HandlerOutboundOpenAiHttp2 = HandlerOutboundOpenAiClient<HandlerOutboundHttp2>;
-
     /**
      * @brief OpenAI 兼容协议 HTTP/3 (QUIC/UDP) 出站客户端处理器
      *
@@ -340,9 +337,9 @@ namespace mynet::handler
     class HandlerOutboundOpenAiHttp3 final : public Handler
     {
     public:
-        using SharedState = HandlerOutboundOpenAi::SharedState;
-        using DeltaCallback = HandlerOutboundOpenAi::DeltaCallback;
-        using CompleteCallback = HandlerOutboundOpenAi::CompleteCallback;
+        using SharedState = HandlerOutboundOpenAi<HandlerOutboundHttp>::SharedState;
+        using DeltaCallback = HandlerOutboundOpenAi<HandlerOutboundHttp>::DeltaCallback;
+        using CompleteCallback = HandlerOutboundOpenAi<HandlerOutboundHttp>::CompleteCallback;
 
         [[nodiscard]] bool canSplice() const noexcept override { return false; }
 

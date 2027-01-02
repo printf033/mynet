@@ -24,8 +24,7 @@ namespace
     MynetConfig testCoreConfig()
     {
         MynetConfig cfg = mynet::test::makeRuntimeTestConfig();
-        cfg.agent.enabled = false;
-        publishMynetConfig(cfg);
+            publishMynetConfig(cfg);
         return cfg;
     }
 } // namespace

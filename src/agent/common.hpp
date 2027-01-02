@@ -1,15 +1,13 @@
 #pragma once
 
 /**
- * @file agentTypes.hpp
- * @brief Mynet 核内 Agent 基础数据结构与 JSON 辅助（复用 configHolder.hpp 与 openai/openai.hpp）。
+ * @file agent/common.hpp
+ * @brief Mynet 核内 Agent 公共数据结构与 JSON 辅助。
  */
 
 #include "config/json.hpp"
 #include "configHolder.hpp"
-#include "openai/protocol.hpp"
-#include "openai/inbound.hpp"
-#include "openai/outbound.hpp"
+#include "openai/common.hpp"
 
 #include <cctype>
 #include <cstdint>

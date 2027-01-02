@@ -328,20 +328,14 @@ logger = {
 -- 21. 核内 AI Agent 核心配置（支持 SIGHUP / API /reload 热更新）
 -- -----------------------------------------------------------------------------
 agent = {
-    -- 是否启用核内 AI Agent [热]
-    enabled = true,
-
     -- Agent 工作区根目录 [热]
     workspace = ".",
 
-    -- Agent 自身鉴权密钥（留空不鉴权）[热]
-    apiKey = "",
+    -- Agent 对外 OpenAI 入站 tag，留空表示不提供 Agent API [热]
+    inbound = "openai-in",
 
-    -- 对外暴露的模型名 [热]
-    model = "mynet",
-
-    -- Agent 默认使用的 OpenAI API 出站 tag [热]
-    upstreamOutbound = "openai-upstream",
+    -- Agent 使用的 OpenAI API channel [热]
+    channel = "openai-upstream",
 
     -- 大模型 API 请求独立出站策略（"" / "router"=跟随路由, "direct"=直连, "block"=阻断, 或指定 outbounds tag）[热]
     outbound = "",
@@ -422,6 +416,17 @@ inbounds = {
         idleTimeoutSecs = 0,
         basePath = "/v1",
         sniffing = false,
+    },
+    -- TUN 入站。需要 CAP_NET_ADMIN；enabled=false 时不会创建网卡。
+    {
+        tag = "tun-in",
+        protocol = "tun",
+        enabled = false,
+        ifName = "tun0",
+        inetIp = "198.18.0.1",
+        inetMask = "255.255.0.0",
+        mtu = 1500,
+        sniffing = true,
     },
 }
 

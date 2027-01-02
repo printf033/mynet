@@ -13,10 +13,10 @@
 #include "control.hpp"
 #include "frame.hpp"
 #include "hpack.hpp"
-#include "http/message.hpp"
+#include "http/common.hpp"
 #include "objectPool.hpp"
 #include "parser.hpp"
-#include "protocol.hpp"
+#include "common.hpp"
 #include "requestBuffer.hpp"
 #include "serializer.hpp"
 #include "stream.hpp"
@@ -42,6 +42,159 @@ namespace mynet::handler
 {
 
     /**
+     * @class HandlerInboundProxy
+     * @brief HTTP/2 CONNECT 逻辑流的业务 Handler。
+     *
+     * HTTP/2 连接复用器负责前言、帧、HPACK、控制帧和流控；本 Handler 只负责
+     * CONNECT 首部、代理认证、目标地址和建立后的双向字节管道。
+     */
+    class HandlerInboundProxy : public Handler
+    {
+    public:
+        using AuthCallback = std::function<bool(std::string_view user, std::string_view pass)>;
+        using ResponseHeadCallback =
+            std::function<bool(int statusCode, std::vector<http::Header> headers, bool endStream)>;
+        using ResponseReadyCallback = std::function<void()>;
+        using RequestCallback =
+            std::function<void(Handler &, uint8_t, const Address &, std::shared_ptr<::mynet::Stream>)>;
+        using DataHandlerCallback = std::function<void(Handler *)>;
+
+        void setAuthenticator(AuthCallback callback) noexcept { authCallback_ = std::move(callback); }
+
+        void bindHttp2Stream(RequestCallback onRequest,
+                             ResponseHeadCallback sendHead,
+                             ResponseReadyCallback responseReady,
+                             std::shared_ptr<::mynet::Stream> channel) noexcept
+        {
+            onRequest_ = std::move(onRequest);
+            sendHead_ = std::move(sendHead);
+            responseReady_ = std::move(responseReady);
+            channel_ = std::move(channel);
+        }
+
+        void reset() noexcept override
+        {
+            Handler::reset();
+            authCallback_ = {};
+            onRequest_ = {};
+            sendHead_ = {};
+            responseReady_ = {};
+            channel_.reset();
+            established_ = false;
+        }
+
+        void onHeaders(const http::Request &request)
+        {
+            if (request.method != "CONNECT" || request.authority.empty())
+            {
+                reject(405);
+                return;
+            }
+
+            if (authCallback_)
+            {
+                bool authorized = false;
+                if (const auto auth = http::findHeader(request.headers, "proxy-authorization"); auth &&
+                    auth->starts_with("Basic "))
+                {
+                    std::string credentials;
+                    if (encoding::base64Decode(auth->substr(6), credentials))
+                    {
+                        const size_t separator = credentials.find(':');
+                        if (separator != std::string::npos)
+                        {
+                            authorized = authCallback_(std::string_view(credentials).substr(0, separator),
+                                                       std::string_view(credentials).substr(separator + 1));
+                        }
+                    }
+                }
+                if (!authorized)
+                {
+                    reject(407, {{"proxy-authenticate", "Basic realm=\"mynet-h2\""}});
+                    return;
+                }
+            }
+
+            auto target = Address::parseHostPort(request.authority, 443);
+            if (!target)
+            {
+                reject(400);
+                return;
+            }
+            setTarget(*target);
+            setCommand(http::proxy::kCmdConnect);
+            setStage(InboundStage::STREAMING);
+            established_ = true;
+            if (sendHead_ && !sendHead_(200, {}, false))
+            {
+                onParseError("HTTP/2 proxy: failed to send CONNECT response");
+                setCloseAfterResponse(true);
+                return;
+            }
+            if (onRequest_)
+            {
+                onRequest_(*this, command_, *targetAddress_, channel_);
+            }
+        }
+
+        void onData(std::string_view bytes, bool endStream)
+        {
+            if (!established_)
+            {
+                return;
+            }
+            if (!bytes.empty())
+            {
+                if (auto result = appendRequest(bytes); !result)
+                {
+                    onParseError("HTTP/2 proxy: request buffer rejected tunnel data");
+                    setCloseAfterResponse(true);
+                    return;
+                }
+                notifyExternalData();
+            }
+            if (endStream)
+            {
+                onEof();
+            }
+        }
+
+        [[nodiscard]] Result<> sendPayload(std::string_view plain) noexcept override
+        {
+            auto result = Handler::sendPayload(plain);
+            if (result)
+            {
+                if (responseReady_)
+                {
+                    responseReady_();
+                }
+                flushAsyncWrite();
+            }
+            return result;
+        }
+
+        [[nodiscard]] bool isEstablished() const noexcept override { return established_; }
+
+    private:
+        AuthCallback authCallback_{};
+        RequestCallback onRequest_{};
+        ResponseHeadCallback sendHead_{};
+        std::shared_ptr<::mynet::Stream> channel_{};
+        ResponseReadyCallback responseReady_{};
+        bool established_{false};
+
+        void reject(int statusCode, std::vector<http::Header> headers = {})
+        {
+            if (sendHead_)
+            {
+                (void)sendHead_(statusCode, std::move(headers), true);
+            }
+            setStage(InboundStage::ERROR);
+            setCloseAfterResponse(true);
+        }
+    };
+
+    /**
      * @class HandlerInboundHttp2
      * @brief HTTP/2 连接级多路复用器：将单一字节流解复用为多个独立逻辑交互流。
      *
@@ -60,15 +213,15 @@ namespace mynet::handler
         using Stream = StreamHandler;
         using RequestCallback = std::function<void(http::IncomingRequest)>;
         using RequestHandler = RequestCallback;
-        using ResponseContext = ::mynet::http2::ResponseContext<HandlerInboundHttp2<StreamHandler>>;
+        using StreamHandlerFactory = http::StreamHandlerFactory;
         using AuthCallback = std::function<bool(std::string_view user, std::string_view pass)>;
+        using ResponseContext = ::mynet::http2::ResponseContext<HandlerInboundHttp2<StreamHandler>>;
 
         /// @brief RFC 9113 Section 3.4 客户端连接前言（连接的第一段 24 字节）
         static constexpr std::string_view kClientPreface = http2::Http2Parser::kClientPreface;
 
         HandlerInboundHttp2() noexcept = default;
         explicit HandlerInboundHttp2(RequestCallback requestHandler)
-            : serverMode_(true)
         {
             setRequestHandler(std::move(requestHandler));
         }
@@ -125,22 +278,35 @@ namespace mynet::handler
 
         inline void setRequestHandler(RequestCallback callback)
         {
-            serverMode_ = static_cast<bool>(callback);
             requestCallback_ = std::move(callback);
+        }
+
+        inline void setStreamHandlerFactory(StreamHandlerFactory factory)
+        {
+            streamHandlerFactory_ = std::move(factory);
         }
 
         void setAuthenticator(AuthCallback callback) noexcept
         {
             authCallback_ = std::move(callback);
-            if (!requestCallback_)
-            {
-                serverMode_ = false;
-            }
         }
 
-        void setProxyMode() noexcept { serverMode_ = false; }
-
         [[nodiscard]] bool canSplice() const noexcept override { return false; }
+
+        [[nodiscard]] Handler *dataHandler() noexcept override
+        {
+            if constexpr (std::is_same_v<StreamHandler, HandlerInboundProxy>)
+            {
+                if (proxyStreamId_ != 0)
+                {
+                    if (auto *slot = stream(proxyStreamId_); slot != nullptr && slot->handler != nullptr)
+                    {
+                        return slot->handler;
+                    }
+                }
+            }
+            return this;
+        }
 
         /**
          * @brief 设置连接级与活跃流的请求解析缓冲上限
@@ -224,11 +390,7 @@ namespace mynet::handler
         void reset() noexcept override
         {
             Handler::reset();
-            proxyStep_ = ProxyStep::PREFACE;
-            proxyParser_.reset();
-            proxyHeaderParser_.reset();
-            proxyHpackDecoder_.reset();
-            proxyControl_.reset(true, 1, http2::settings::kDefaultMaxStreams);
+            proxyStreamId_ = 0;
             streams_.clear(
                 [this]([[maybe_unused]] const uint32_t id,
                        http2::StreamHttp2<StreamHandler, HandlerInboundHttp2<StreamHandler>> &slot)
@@ -313,8 +475,6 @@ namespace mynet::handler
                 std::min<size_t>(cfg.headerTableSize, std::numeric_limits<uint32_t>::max()));
             hpackDecoder_.setMaxHeaderListSize(cfg.maxHeaderListSize);
             hpackDecoder_.setMaxTableSize(tableLimit);
-            proxyHpackDecoder_.setMaxHeaderListSize(cfg.maxHeaderListSize);
-            proxyHpackDecoder_.setMaxTableSize(tableLimit);
         }
 
         /**
@@ -501,11 +661,6 @@ namespace mynet::handler
          */
         void handle() override
         {
-            if (!serverMode_)
-            {
-                handleProxy();
-                return;
-            }
             ensureStreamPool();
             if (!settingsSent_) [[unlikely]]
             {
@@ -752,7 +907,7 @@ namespace mynet::handler
                 if (http2::StreamHttp2<StreamHandler, HandlerInboundHttp2<StreamHandler>> *again = stream(id);
                     again != nullptr)
                 {
-                    if (requestCallback_)
+                    if (requestCallback_ || streamHandlerFactory_)
                     {
                         if (again->requestPaused || !again->requestEventsRegistered)
                         {
@@ -787,8 +942,17 @@ namespace mynet::handler
             onStreamHeaders(id, block);
             slot->request = http::requestFromHeaderBlock(2, *decoded);
             onHttpRequestHeaders(id, slot->request);
-            if (http2::StreamHttp2<StreamHandler, HandlerInboundHttp2<StreamHandler>> *again = stream(id);
-                again != nullptr && requestCallback_ && !again->localEnded && !again->responseContext)
+            if constexpr (requires(StreamHandler &h, const http::Request &request) { h.onHeaders(request); })
+            {
+                if (slot->handler != nullptr)
+                {
+                    slot->handler->onHeaders(slot->request);
+                }
+                collectResponses(id, *slot);
+            }
+            else if (http2::StreamHttp2<StreamHandler, HandlerInboundHttp2<StreamHandler>> *again = stream(id);
+                     again != nullptr && (requestCallback_ || again->appHandler) && !again->localEnded &&
+                         !again->responseContext)
             {
                 startRequestStream(id, *again);
             }
@@ -797,7 +961,7 @@ namespace mynet::handler
                 if (http2::StreamHttp2<StreamHandler, HandlerInboundHttp2<StreamHandler>> *again = stream(id);
                     again != nullptr)
                 {
-                    if (requestCallback_ && (again->requestPaused || !again->requestEventsRegistered))
+                    if ((requestCallback_ || streamHandlerFactory_) && (again->requestPaused || !again->requestEventsRegistered))
                     {
                         deferRequestEndStream(id, *again);
                     }
@@ -898,7 +1062,24 @@ namespace mynet::handler
             }
 
             onStreamData(frame.streamId, bytes);
-            if (requestCallback_)
+            if constexpr (requires(StreamHandler &h, std::string_view data, bool end) { h.onData(data, end); })
+            {
+                slot->handler->onData(bytes, frame.hasFlag(FrameFlags::kEndStream));
+                if (auto *again = stream(frame.streamId); again != nullptr)
+                {
+                    collectResponses(frame.streamId, *again);
+                    if (frame.hasFlag(FrameFlags::kEndStream))
+                    {
+                        endRemoteSide(frame.streamId, *again);
+                    }
+                    else
+                    {
+                        creditReceiveWindow(frame.streamId, *again);
+                    }
+                }
+                return;
+            }
+            if (requestCallback_ || streamHandlerFactory_)
             {
                 const bool endStream = frame.hasFlag(FrameFlags::kEndStream);
                 if (slot->requestPaused || !slot->requestEventsRegistered)
@@ -1225,6 +1406,57 @@ namespace mynet::handler
             }
             slot->initialize(this, id, handler, static_cast<int64_t>(peerSettings_.initialWindowSize),
                              streamRecvLimit_);
+            if (streamHandlerFactory_)
+            {
+                slot->appHandler = streamHandlerFactory_();
+            }
+            if constexpr (requires(StreamHandler &h, AuthCallback callback) { h.setAuthenticator(std::move(callback)); })
+            {
+                slot->handler->setAuthenticator(authCallback_);
+            }
+            if constexpr (requires(StreamHandler &h, typename StreamHandler::RequestCallback request,
+                                   std::function<bool(int, std::vector<http::Header>, bool)> head,
+                                   std::function<void()> ready, std::shared_ptr<::mynet::Stream> channel) {
+                              h.bindHttp2Stream(std::move(request), std::move(head), std::move(ready),
+                                                std::move(channel));
+                          })
+            {
+                slot->handler->bindHttp2Stream(
+                    [this, id](Handler &requestHandler, uint8_t command, const Address &target,
+                               std::shared_ptr<::mynet::Stream> channel)
+                    {
+                        proxyStreamId_ = id;
+                        requestHandler.setOnRequestChannel(requestChannelCallback_);
+                        notifyRequestChannel(requestHandler, command, target, std::move(channel));
+                    },
+                    [this, id](int statusCode, std::vector<http::Header> headers, bool endStream)
+                    {
+                        http::Response response;
+                        response.statusCode = statusCode;
+                        response.headers = std::move(headers);
+                        const bool sent = sendResponseHead(id, http::responseHeadFromResponse(response));
+                        if (sent && endStream)
+                        {
+                            if (auto *active = stream(id); active != nullptr)
+                            {
+                                active->localEnded = true;
+                                http2::ResponseSerializer::appendData(outScratch_, id, {}, true);
+                                (void)flushOut();
+                                active->finalSent = true;
+                            }
+                        }
+                        return sent;
+                    },
+                    [this, id]()
+                    {
+                        if (auto *active = stream(id); active != nullptr)
+                        {
+                            pumpStream(id, *active);
+                        }
+                        flushAsyncWrite();
+                    },
+                    std::shared_ptr<::mynet::Stream>(&*slot, [](::mynet::Stream *) {}));
+            }
             onStreamOpen(id);
             return slot;
         }
@@ -1240,7 +1472,7 @@ namespace mynet::handler
             if (http2::StreamHttp2<StreamHandler, HandlerInboundHttp2<StreamHandler>> *again = stream(id);
                 again != nullptr)
             {
-                if (requestCallback_)
+                if (requestCallback_ || streamHandlerFactory_)
                 {
                     completeRequestBody(id, *again);
                     again = stream(id);
@@ -1268,7 +1500,12 @@ namespace mynet::handler
             slot->invalidateResponse();
             if (slot->handler != nullptr)
             {
+                slot->handler->notifyExternalClosed();
                 streamPool_.release(slot->handler);
+            }
+            if (proxyStreamId_ == id)
+            {
+                proxyStreamId_ = 0;
             }
             streams_.erase(id);
             onStreamClose(id);
@@ -1313,11 +1550,22 @@ namespace mynet::handler
                                                          http::RequestHead, RequestReaderTraits>::create(context);
             auto sink = http::MessageSinkAdapter<HandlerInboundHttp2<StreamHandler>, ResponseContext,
                                                  http::ResponseHead, ResponseSinkTraits>::create(context);
-            requestCallback_(http::IncomingRequest{
+            http::IncomingRequest incoming{
                 .head = std::move(head),
                 .body = std::move(bodyReader),
                 .response = std::move(sink),
-            });
+                .transport = this,
+                .forward = {},
+                .streamHandler = slot.appHandler,
+            };
+            if (requestCallback_)
+            {
+                requestCallback_(std::move(incoming));
+            }
+            else if (slot.appHandler)
+            {
+                slot.appHandler->onRequest(std::move(incoming));
+            }
         }
 
         void deferRequestEndStream(uint32_t id,
@@ -1734,7 +1982,7 @@ namespace mynet::handler
             // responseCapacity × maxRequestBytes，128 流叠加可 OOM）。
             // 连接级窗口始终照常恢复：阻塞它会影响其他健康流。
             // 恢复点在 pumpStream：出站排空后补发 WINDOW_UPDATE。
-            if (!slot.readPaused && !slot.requestPaused && (!requestCallback_ || slot.requestEventsRegistered))
+            if (!slot.readPaused && !slot.requestPaused && (!(requestCallback_ || streamHandlerFactory_) || slot.requestEventsRegistered))
             {
                 if (streamCreditNeeded(slot))
                 {
@@ -1916,284 +2164,13 @@ namespace mynet::handler
             return true;
         }
 
-    private:
-        enum class ProxyStep : uint8_t
-        {
-            PREFACE,
-            FRAMES,
-            STREAMING,
-            ERROR
-        };
-
-        AuthCallback authCallback_{};
-        bool serverMode_{true};
-        ProxyStep proxyStep_{ProxyStep::PREFACE};
-        http2::Http2Parser proxyParser_{};
-        http2::HeaderBlockParser proxyHeaderParser_{};
-        http2::HpackDecoder proxyHpackDecoder_{};
-        http2::ProxyControlState proxyControl_{};
-
-        void sendProxyGoaway(http2::STREAM_ERROR code, std::string_view debugData = {})
-        {
-            std::string wire;
-            http2::appendGoaway(wire, proxyControl_.activeStreamId, code, debugData);
-            [[maybe_unused]] auto _ = pushResponse(std::move(wire));
-        }
-
-        void failProxy(http2::STREAM_ERROR code, const char *reason)
-        {
-            sendProxyGoaway(code, reason != nullptr ? std::string_view(reason) : std::string_view{});
-            onParseError(reason);
-            proxyStep_ = ProxyStep::ERROR;
-            setStage(InboundStage::ERROR);
-        }
-
-        [[nodiscard]] bool handleProxyControlFrame(const FrameView &incoming)
-        {
-            auto res = proxyControl_.handleControlFrame(incoming);
-            if (!res.wire.empty())
-            {
-                if (auto pushed = pushResponse(std::move(res.wire)); !pushed)
-                {
-                    failProxy(http2::STREAM_ERROR::INTERNAL_ERROR,
-                              "HandlerInboundHttp2: failed to queue proxy control frame");
-                    return false;
-                }
-            }
-            switch (res.action)
-            {
-            case http2::ProxyControlState::ControlAction::CONTINUE:
-                return true;
-            case http2::ProxyControlState::ControlAction::STREAM_RESET:
-                onParseError("HandlerInboundHttp2: proxy stream reset by peer");
-                proxyStep_ = ProxyStep::ERROR;
-                setStage(InboundStage::ERROR);
-                return false;
-            case http2::ProxyControlState::ControlAction::GOAWAY_REFUSED:
-                onParseError("HandlerInboundHttp2: proxy peer sent GOAWAY");
-                proxyStep_ = ProxyStep::ERROR;
-                setStage(InboundStage::ERROR);
-                return false;
-            case http2::ProxyControlState::ControlAction::FATAL:
-                failProxy(res.error.code, res.error.reason);
-                return false;
-            }
-            return true;
-        }
-
-        void sendProxyResponse(uint32_t streamId, int statusCode, std::vector<http::Header> extraHeaders = {})
-        {
-            http::Response response;
-            response.statusCode = statusCode;
-            response.headers = std::move(extraHeaders);
-            const auto headerFields = http::responseToHeaderBlock(response);
-            size_t listBytes = 0;
-            for (const auto &header : headerFields)
-            {
-                listBytes += header.name.size() + header.value.size() + http2::hpack::kEntryOverhead;
-            }
-            if (listBytes > proxyControl_.peerSettings.maxHeaderListSize)
-            {
-                failProxy(http2::STREAM_ERROR::ENHANCE_YOUR_CALM,
-                          "HandlerInboundHttp2: proxy response header list exceeds peer MAX_HEADER_LIST_SIZE");
-                return;
-            }
-            std::string wire;
-            http2::Http2Serializer<http::HTTP_MODE::RESPONSE>::appendHeaderBlock(
-                wire, streamId, http2::HpackEncoder::encode(headerFields), false,
-                proxyControl_.peerSettings.maxFrameSize);
-            if (auto pushed = pushResponse(std::move(wire)); !pushed)
-            {
-                onParseError("HandlerInboundHttp2: failed to queue proxy response");
-            }
-        }
-
-        void handleProxy()
-        {
-            if (proxyStep_ == ProxyStep::PREFACE)
-            {
-                auto preface = proxyParser_.consumePreface(requestBuffer_);
-                if (!preface)
-                {
-                    onParseError("HandlerInboundHttp2: invalid client preface");
-                    proxyStep_ = ProxyStep::ERROR;
-                    setStage(InboundStage::ERROR);
-                    return;
-                }
-                if (!*preface)
-                {
-                    return;
-                }
-                applyHeaderListLimit();
-
-                std::string settings;
-                appendFrame(settings,
-                            FrameView{.streamId = 0, .type = FRAME_TYPE::SETTINGS, .flags = 0, .payload = {}});
-                if (auto pushed = pushResponse(std::move(settings)); !pushed)
-                {
-                    onParseError("HandlerInboundHttp2: failed to queue proxy SETTINGS");
-                    proxyStep_ = ProxyStep::ERROR;
-                    setStage(InboundStage::ERROR);
-                    return;
-                }
-                proxyStep_ = ProxyStep::FRAMES;
-            }
-
-            if (proxyStep_ != ProxyStep::FRAMES && proxyStep_ != ProxyStep::STREAMING)
-            {
-                return;
-            }
-            while (requestBytes() >= frame::kHeaderBytes)
-            {
-                auto parsed = proxyParser_.nextFrame(requestBuffer_);
-                if (!parsed)
-                {
-                    failProxy(http2::STREAM_ERROR::PROTOCOL_ERROR, "HandlerInboundHttp2: frame error");
-                    return;
-                }
-                if (!parsed->has_value())
-                {
-                    return;
-                }
-
-                const auto &incoming = **parsed;
-                if (proxyHeaderParser_.awaitingContinuation())
-                {
-                    auto cont = proxyHeaderParser_.continueWith(incoming);
-                    if (!cont)
-                    {
-                        const std::string msg(cont.error().reason);
-                        failProxy(cont.error().code, msg.c_str());
-                        return;
-                    }
-                    if (!cont->has_value())
-                    {
-                        continue;
-                    }
-                    processProxyHeaderBlock(**cont);
-                    proxyHeaderParser_.releaseCompletedBlock();
-                    if (proxyStep_ == ProxyStep::STREAMING || proxyStep_ == ProxyStep::ERROR)
-                    {
-                        return;
-                    }
-                    continue;
-                }
-
-                if (http2::ProxyControlState::isControlFrame(incoming.type))
-                {
-                    if (!handleProxyControlFrame(incoming))
-                    {
-                        return;
-                    }
-                    continue;
-                }
-
-                if (proxyStep_ == ProxyStep::STREAMING)
-                {
-                    continue;
-                }
-
-                if (incoming.type != FRAME_TYPE::HEADERS)
-                {
-                    continue;
-                }
-
-                auto began = proxyHeaderParser_.begin(incoming);
-                if (!began)
-                {
-                    const std::string msg(began.error().reason);
-                    failProxy(began.error().code, msg.c_str());
-                    return;
-                }
-                if (!began->has_value())
-                {
-                    continue;
-                }
-                processProxyHeaderBlock(**began);
-                proxyHeaderParser_.releaseCompletedBlock();
-                if (proxyStep_ == ProxyStep::STREAMING || proxyStep_ == ProxyStep::ERROR)
-                {
-                    return;
-                }
-            }
-        }
-
-        void processProxyHeaderBlock(const http2::HeaderBlock &block)
-        {
-            if (proxyControl_.goawayReceived)
-            {
-                failProxy(http2::STREAM_ERROR::REFUSED_STREAM,
-                          "HandlerInboundHttp2: refusing proxy CONNECT after GOAWAY");
-                return;
-            }
-            proxyControl_.activeStreamId = block.streamId;
-            auto decoded = proxyHpackDecoder_.decode(block.block);
-            if (!decoded)
-            {
-                const auto err = decoded.error() == http2::HPACK_ERROR::HEADER_LIST_TOO_LARGE
-                                     ? http2::STREAM_ERROR::ENHANCE_YOUR_CALM
-                                     : http2::STREAM_ERROR::COMPRESSION_ERROR;
-                failProxy(err, decoded.error() == http2::HPACK_ERROR::HEADER_LIST_TOO_LARGE
-                                   ? "HandlerInboundHttp2: proxy request header list exceeds limit"
-                                   : "HandlerInboundHttp2: HPACK decode error");
-                return;
-            }
-            const auto request = http::requestFromHeaderBlock(2, *decoded);
-            if (request.method != "CONNECT" || request.authority.empty())
-            {
-                sendProxyResponse(proxyControl_.activeStreamId, 405);
-                proxyStep_ = ProxyStep::ERROR;
-                setStage(InboundStage::ERROR);
-                return;
-            }
-
-            if (authCallback_)
-            {
-                bool authorized = false;
-                const auto authHeader = http::findHeader(*decoded, "proxy-authorization");
-                if (authHeader && authHeader->starts_with("Basic "))
-                {
-                    std::string credentials;
-                    if (encoding::base64Decode(authHeader->substr(6), credentials))
-                    {
-                        const size_t separator = credentials.find(':');
-                        if (separator != std::string::npos)
-                        {
-                            authorized = authCallback_(std::string_view(credentials).substr(0, separator),
-                                                       std::string_view(credentials).substr(separator + 1));
-                        }
-                    }
-                }
-                if (!authorized)
-                {
-                    sendProxyResponse(proxyControl_.activeStreamId, 407,
-                                      {{"proxy-authenticate", "Basic realm=\"mynet-h2\""}});
-                    proxyStep_ = ProxyStep::ERROR;
-                    setStage(InboundStage::ERROR);
-                    return;
-                }
-            }
-
-            auto target = Address::parseHostPort(request.authority, 443);
-            if (!target)
-            {
-                failProxy(http2::STREAM_ERROR::PROTOCOL_ERROR, "HandlerInboundHttp2: malformed authority");
-                return;
-            }
-            setTarget(*target);
-            setCommand(http::proxy::kCmdConnect);
-            sendProxyResponse(proxyControl_.activeStreamId, 200);
-            if (proxyStep_ != ProxyStep::ERROR)
-            {
-                proxyStep_ = ProxyStep::STREAMING;
-                setStage(InboundStage::STREAMING);
-            }
-        }
-
     protected:
         ObjectPool<StreamHandler> streamPool_{};
         ::mynet::mux::StreamTable<http2::StreamHttp2<StreamHandler, HandlerInboundHttp2<StreamHandler>>> streams_{};
         RequestCallback requestCallback_{};
+        StreamHandlerFactory streamHandlerFactory_{};
+        AuthCallback authCallback_{};
+        uint32_t proxyStreamId_{0};
         http2::Http2Parser parser_{};
         http2::HpackDecoder hpackDecoder_{};
         http2::HpackEncoder hpackEncoder_{};

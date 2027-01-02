@@ -60,9 +60,7 @@ namespace mynet::test
         cfg.dns.port = 53;
         cfg.dns.ttlSecs = 300;
         cfg.dns.enableCache = true;
-        cfg.agent.enabled = true;
         cfg.agent.workspace = ".";
-        cfg.agent.model = "mynet-agent";
         cfg.agent.maxParallelToolCalls = 8;
         cfg.agent.maxContextTokens = 64000;
         cfg.agent.compactThresholdRatio = 0.80;

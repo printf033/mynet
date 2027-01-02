@@ -3,12 +3,12 @@
 #include "../configHolder.hpp"
 #include "../encoding.hpp"
 #include "../handler.hpp"
-#include "../http/message.hpp"
+#include "../http/common.hpp"
 #include "control.hpp"
 #include "frame.hpp"
 #include "hpack.hpp"
 #include "parser.hpp"
-#include "protocol.hpp"
+#include "common.hpp"
 #include "serializer.hpp"
 #include "stream.hpp"
 #include <algorithm>
@@ -357,10 +357,10 @@ namespace mynet::handler
             }
         }
 
-        void protocolFailure(http2::STREAM_ERROR errorCode, const char *reason)
+        void protocolFailure(http2::STREAM_ERROR errorCode, std::string_view reason)
         {
-            sendGoaway(errorCode, reason != nullptr ? std::string_view(reason) : std::string_view{});
-            onParseError(reason);
+            sendGoaway(errorCode, reason);
+            onParseError(reason.data());
         }
 
     public:
